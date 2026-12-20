@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Beetle PSX mednafen/psx/cpu_run.h at 0e58788ab10521f18a96c5b0a956589044a7c6c1.
 // Copyright (C) 2011-2016 Mednafen Team. See NOTICE-Beetle.
-use super::{Bus, Cpu, Exception, Flow, Outcome};
+use super::{Bus, Cpu, Exception, Flow, Instruction, Outcome};
 use retroflux_cpu::Word;
 
 // A read is a dependency. Finish evaluating the expression before retiring
@@ -27,15 +27,19 @@ fn integer<A: Alu>(alu: &mut A, plan: Plan) -> Option<A::Output> {
             alu.write(rd, |r| r.reg(rt).wrapping_shl(shift))
         }
         // The guest latches these operands and their dependencies together.
-        Beq("000100 ..... ..... ................") => alu.branch(plan.word(), |a, b| a == b),
-        Bne("000101 ..... ..... ................") => alu.branch(plan.word(), |a, b| a != b),
+        Beq("000100 ..... ..... ................") => {
+            alu.issue_cpu(plan.word(), |cpu, i| Ok(cpu.branch(i, i.a == i.b)))
+        }
+        Bne("000101 ..... ..... ................") => {
+            alu.issue_cpu(plan.word(), |cpu, i| Ok(cpu.branch(i, i.a != i.b)))
+        }
         Lw("100011 ..... ..... ................") => alu.load(plan.word()),
         Sw("101011 ..... ..... ................") => alu.store(plan.word()),
         _ => None,
     }
 }
 
-// Only arithmetic and its predicates can be recorded. Branches and memory
+// Only GPR arithmetic and its predicates can be recorded. Branches and memory
 // operations need the live machine, so a recorder declines them before issue.
 trait Alu {
     type Value: Word<Bits = u32>;
@@ -58,10 +62,13 @@ trait Alu {
         self.finish(dst, value, None)
     }
 
-    fn branch(
+    // For CPU-only effects with ordinary load retirement. Read sources
+    // from the snapshot, not the GPRs: the previous load has committed
+    // by the time run starts. Loads decide cancellation themselves.
+    fn issue_cpu(
         &mut self,
         _word: u32,
-        _taken: impl FnOnce(u32, u32) -> bool,
+        _run: impl FnOnce(&mut Cpu, Instruction) -> Outcome,
     ) -> Option<Self::Output> {
         None
     }
@@ -107,10 +114,14 @@ impl<B: Bus> Alu for Direct<'_, B> {
         Some(Ok(Flow::Next))
     }
 
-    fn branch(&mut self, word: u32, taken: impl FnOnce(u32, u32) -> bool) -> Option<Outcome> {
+    fn issue_cpu(
+        &mut self,
+        word: u32,
+        run: impl FnOnce(&mut Cpu, Instruction) -> Outcome,
+    ) -> Option<Outcome> {
         let i = self.cpu.latch(word);
         self.cpu.commit_load(None);
-        Some(Ok(self.cpu.branch(i, taken(i.a, i.b))))
+        Some(run(self.cpu, i))
     }
 
     fn load(&mut self, word: u32) -> Option<Outcome> {

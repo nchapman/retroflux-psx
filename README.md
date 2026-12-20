@@ -71,6 +71,13 @@ serialized CPU state with stock. A separate [test-only recorder](src/cpu/toolkit
 uses the shared `Word` operations for the five arithmetic rows and declines
 branches and memory accesses.
 
+For a CPU-only effect with ordinary load retirement, follow BEQ: use
+`issue_cpu` and read operands from the supplied snapshot. A pending load
+may already have changed the register file. Use the dedicated load and
+store paths for bus operations. Update the independent ownership matrix
+in `tests.rs` and add a focused behavior test. The matrix also checks
+recorder support and stale plans; there are no separate opcode lists for them.
+
 ```sh
 mise run test:cpu
 cargo build --locked --release -p retroflux-psx-libretro --features cpu-toolkit --target-dir target/pilot

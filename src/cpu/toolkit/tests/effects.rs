@@ -90,34 +90,22 @@ fn a_fault_or_irq_in_either_branch_slot_preserves_exception_context() {
     }
 }
 
-#[test]
-fn stale_plans_decline_before_any_dependency_or_bus_effect() {
-    for word in [
-        0x0022_1820,
-        0x0022_1821,
-        0x0022_1823,
-        0x2422_0001,
-        0x0002_1840,
-        0x1022_0001,
-        0x1422_0001,
-        0x8c22_0000,
-        0xac22_0000,
-    ] {
-        let plan = Plan::decode(word);
-        for changed in [word ^ (1 << 21), word ^ 1, 0xffff_ffff] {
-            let mut cpu = Cpu::default();
-            cpu.gpr[1] = 0x1f80_1100;
-            cpu.gpr[2] = 42;
-            cpu.overlap.fill(3);
-            cpu.load = Some(pending(2));
-            compare_with(cpu, changed, false, |direct, fetched| {
-                let before = direct.cpu.clone();
-                let events = direct.bus.events.len();
-                let result = plan.guarded(direct, fetched);
-                assert_same(changed, &before, direct.cpu);
-                assert_eq!(direct.bus.events.len(), events);
-                result
-            });
-        }
+// Exercise every claimed encoding from the independent dispatch matrix.
+pub(super) fn assert_stale_plan_is_inert(word: u32) {
+    let plan = Plan::decode(word);
+    for changed in [word ^ (1 << 21), word ^ 1, 0xffff_ffff] {
+        let mut cpu = Cpu::default();
+        cpu.gpr[1] = 0x1f80_1100;
+        cpu.gpr[2] = 42;
+        cpu.overlap.fill(3);
+        cpu.load = Some(pending(2));
+        compare_with(cpu, changed, false, |direct, fetched| {
+            let before = direct.cpu.clone();
+            let events = direct.bus.events.len();
+            let result = plan.guarded(direct, fetched);
+            assert_same(changed, &before, direct.cpu);
+            assert_eq!(direct.bus.events.len(), events);
+            result
+        });
     }
 }

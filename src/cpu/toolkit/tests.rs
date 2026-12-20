@@ -127,11 +127,16 @@ fn compare(cpu: Cpu, word: u32, expect_hit: bool) -> Cpu {
 fn pilot_claims_exactly_its_primary_and_special_encodings() {
     for op in 0..64 {
         for function in 0..64 {
-            for fields in [0, 0x0155_5540, 0x02aa_aa80, 0x03ff_ffc0] {
+            // Include r1/r2 for the MMIO address and pending load in the stale probe.
+            for fields in [0, 0x0022_0000, 0x0155_5540, 0x02aa_aa80, 0x03ff_ffc0] {
                 let word = op << 26 | fields | function;
-                let expected = matches!(op, 4 | 5 | 9 | 35 | 43)
-                    || (op == 0 && matches!(function, 0 | 32 | 33 | 35));
-                compare(Cpu::default(), word, expected);
+                let recordable = op == 9 || (op == 0 && matches!(function, 0 | 32 | 33 | 35));
+                let live_only = matches!(op, 4 | 5 | 35 | 43);
+                compare(Cpu::default(), word, recordable || live_only);
+                assert_eq!(prepared::can_record(word), recordable, "record {word:08x}");
+                if recordable || live_only {
+                    effects::assert_stale_plan_is_inert(word);
+                }
             }
         }
     }
