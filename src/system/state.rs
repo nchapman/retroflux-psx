@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
 

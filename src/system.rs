@@ -72,7 +72,7 @@ impl System {
         self.audio.clear();
         let bus = &mut self.bus;
         bus.devices.memory.reset();
-        bus.devices.gpu = Default::default();
+        bus.devices.gpu.reset();
         bus.devices.spu = Default::default();
         bus.devices.mdec = Default::default();
         bus.devices.cd = Default::default();
@@ -396,6 +396,35 @@ mod tests {
         }
         machine.serialize(&mut start).unwrap();
         assert!(expected == start);
+    }
+
+    #[test]
+    fn reset_clears_vram_but_preserves_unwritten_weave_rows() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let gpu = &mut machine.bus.devices.gpu;
+        const GP1: u32 = 0x1f80_1814;
+        for word in [0x0200_00ff, 0, 0x01ff_0300] {
+            gpu.write(GP1 - 4, word);
+        }
+        gpu.write(GP1, 0x0800_0027);
+        gpu.write(GP1, 0x0300_0000);
+        while gpu.frame_count() < 2 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        assert_eq!(gpu.frame().0[300 * 640], 0xf80000);
+        machine.reset();
+        let gpu = &mut machine.bus.devices.gpu;
+        while gpu.frame_count() < 1 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        gpu.write(GP1, 0x0800_0027);
+        gpu.write(GP1, 0x0300_0000);
+        while gpu.frame_count() < 2 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        let (pixels, w, _) = gpu.frame();
+        assert_eq!(pixels[300 * w] | pixels[301 * w], 0xf80000);
+        assert_eq!(pixels[300 * w] & pixels[301 * w], 0);
     }
 
     #[test]

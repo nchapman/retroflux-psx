@@ -122,14 +122,32 @@ impl Default for Scan {
             crop_start: 608,
             width: 0,
             height: 0,
-            pixels: Vec::new(),
+            pixels: vec![0; MAX_PIXELS],
             published: Vec::new(),
             published_width: 0,
         }
     }
 }
 
+impl Scan {
+    fn crop_origin(&self) -> usize {
+        // Supported dot divisors have disjoint cropped width ranges.
+        if self.width == 0 || self.width == 384 && self.lines > 263 {
+            return 0;
+        }
+        let div = 2800 / self.width as u32;
+        (self.crop_start / div - 488 / div) as usize
+    }
+}
+
 impl Gpu {
+    pub(crate) fn reset(&mut self) {
+        // PSX_Power clears GPU memory, not the frontend's software surface.
+        let mut fresh = Self::default();
+        std::mem::swap(&mut fresh.scan.pixels, &mut self.scan.pixels);
+        *self = fresh;
+    }
+
     // rhi_intf_set_display_mode suppresses timing changes for the first
     // twenty mode notifications (including GP1 reset and repeated writes).
     pub(super) fn update_display_timing(&mut self) {
@@ -263,9 +281,16 @@ impl Gpu {
             if pal {
                 s.width = 384;
             }
-            s.pixels.resize(s.width * s.height, 0);
-            if !interlace || pal {
-                s.pixels.fill(0);
+            // GPU_Update clears only the line-width sentinel columns. The
+            // remainder, including rows outside the current mode, can reappear.
+            for row in s
+                .pixels
+                .as_chunks_mut::<STRIDE>()
+                .0
+                .iter_mut()
+                .take(s.height)
+            {
+                row[..if pal { 384 } else { 2 }].fill(0);
             }
         }
         let entering = s.line == d.vertical[1] && !s.vblank;
@@ -302,7 +327,10 @@ impl Gpu {
                 };
             // Hidden rows still belong to the weave buffer for the next field.
             s.published.clear();
-            s.published.extend_from_slice(&s.pixels[..s.width * height]);
+            let x = s.crop_origin();
+            for row in s.pixels.as_chunks::<STRIDE>().0.iter().take(height) {
+                s.published.extend_from_slice(&row[x..x + s.width]);
+            }
             s.published_width = s.width;
             s.count = s.count.wrapping_add(1);
             s.started = false;
@@ -320,21 +348,14 @@ impl Gpu {
         }
         if s.line == start {
             (s.crop_start, s.width) = d.crop();
-            s.pixels.resize(s.width * s.height, 0);
         }
         let y = (((s.line - start) as usize) << s.interlace as usize) + usize::from(s.field);
         if y >= s.height {
             return;
         }
-        // Beetle's ScanoutRow writes only the live mode's surface width,
-        // even when blanked. The frontend crops that surface using the first
-        // row's mode. The 2560..=2800 clock crops have disjoint pixel widths,
-        // so integer division recovers its divisor without another latch.
-        let frame_div = 2800 / s.width as u32;
-        let origin = s.crop_start / frame_div - 488 / frame_div;
+        // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
-        let written = s.width.min((2800 / div - origin) as usize);
-        let dest = &mut s.pixels[y * s.width..][..written];
+        let dest = &mut s.pixels[y * STRIDE..][..(2800 / div) as usize];
         dest.fill(0);
         if d.off || s.vblank {
             return;
@@ -347,12 +368,12 @@ impl Gpu {
         };
         let first = from / div - 488 / div;
         let end = to.max(from) / div - 488 / div;
-        let skip = first.saturating_sub(origin) as usize;
-        let count = end.saturating_sub(origin) as usize;
+        let skip = first as usize;
+        let count = end as usize;
         let row = &self.vram[s.read_y as usize * 1024..][..1024];
         let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
         for (column, pixel) in dest.iter_mut().take(count).enumerate().skip(skip) {
-            let x = column + origin as usize - first as usize;
+            let x = column - skip;
             *pixel = if d.mode & 16 != 0 {
                 let i = 2 * d.x as usize + 3 * x;
                 (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2)
@@ -408,13 +429,14 @@ impl State for Display {
 }
 
 // 2800 clocks at the fastest pixel rate, two fields of 240 lines.
-const MAX_PIXELS: usize = 700 * 480;
+const STRIDE: usize = 700;
+const MAX_PIXELS: usize = STRIDE * 480;
 const FRAME_SIZE: usize = 2 * u16::SIZE + MAX_PIXELS * 3;
 
-fn write_frame(w: &mut Writer<'_>, width: usize, pixels: &[u32]) -> Result<()> {
+fn write_frame(w: &mut Writer<'_>, width: usize, height: usize, pixels: &[u32]) -> Result<()> {
     w.write(&(width as u16))?;
-    w.write(&((pixels.len() / width.max(1)) as u16))?;
-    for row in pixels.chunks(width.max(1)) {
+    w.write(&(height as u16))?;
+    for row in pixels.chunks(STRIDE) {
         let mut bytes = [0; 700 * 3];
         for (dst, pixel) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(row) {
             dst.copy_from_slice(&pixel.to_le_bytes()[..3]);
@@ -424,7 +446,7 @@ fn write_frame(w: &mut Writer<'_>, width: usize, pixels: &[u32]) -> Result<()> {
     super::state::pad(w, (MAX_PIXELS - pixels.len()) * 3)
 }
 
-fn read_frame(r: &mut Reader<'_>) -> Result<(usize, usize, Vec<u32>)> {
+fn read_frame(r: &mut Reader<'_>, surface: bool) -> Result<(usize, usize, Vec<u32>)> {
     let offset = r.position();
     let width = usize::from(r.read::<u16>()?);
     let height = usize::from(r.read::<u16>()?);
@@ -438,7 +460,7 @@ fn read_frame(r: &mut Reader<'_>) -> Result<(usize, usize, Vec<u32>)> {
             Kind::Invariant("invalid GPU frame geometry"),
         ));
     }
-    let len = width * height;
+    let len = if surface { MAX_PIXELS } else { width * height };
     let pixels = r
         .bytes(3 * len)?
         .as_chunks::<3>()
@@ -473,10 +495,15 @@ impl State for Scan {
         w.write(&self.count)?;
         w.write(&self.interlace)?;
         w.write(&self.crop_start)?;
-        write_frame(w, self.width, &self.pixels)?;
+        write_frame(w, self.width, self.height, &self.pixels)?;
         w.write(&self.startup_updates)?;
         w.write(&self.timing_interlaced)?;
-        write_frame(w, self.published_width, &self.published)
+        write_frame(
+            w,
+            self.published_width,
+            self.published.len() / self.published_width.max(1),
+            &self.published,
+        )
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -524,19 +551,27 @@ impl State for Scan {
                 Kind::Invariant("invalid GPU scan timing"),
             ));
         }
-        (s.width, s.height, s.pixels) = read_frame(r)?;
+        (s.width, s.height, s.pixels) = read_frame(r, true)?;
         s.startup_updates = r.read()?;
         s.timing_interlaced = r.read()?;
         let published_height;
-        (s.published_width, published_height, s.published) = read_frame(r)?;
-        if s.startup_updates > 20
+        (s.published_width, published_height, s.published) = read_frame(r, false)?;
+        let x = s.crop_origin();
+        if x + s.width > STRIDE
+            || s.startup_updates > 20
             || (s.startup_updates < 20 && !s.timing_interlaced)
             || (s.started && (s.width == 0 || s.line >= 256))
             || (!s.started
                 && (s.width != s.published_width
                     || (s.height != published_height
                         && !matches!((s.height, published_height), (239, 236) | (478, 472)))
-                    || !s.pixels.starts_with(&s.published)))
+                    || s.pixels
+                        .as_chunks::<STRIDE>()
+                        .0
+                        .iter()
+                        .take(published_height)
+                        .flat_map(|row| &row[x..x + s.width])
+                        .ne(&s.published)))
             || (s.count != 0 && s.published_width == 0)
             || (s.interlace && !s.height.is_multiple_of(2))
             || (!s.interlace && s.height > 240)
