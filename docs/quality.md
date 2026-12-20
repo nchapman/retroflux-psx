@@ -7,6 +7,30 @@ machine states. The [CHD reader](../src/media.rs) supplies sectors; the
 [CD controller](../src/cd.rs) handles guest-visible timing. See the
 [local SDK prerequisite](../README.md#building-locally) before building.
 
+## Interpreting the Wipeout mismatch
+
+The frozen `ntsc` suite targets stock behavior, but the Wipeout entry in
+lock `41f4f46e` resolves `beetle_psx_patch_scus94301_fastio=enabled`.
+The option is a per-title default, not an explicit plan setting. Reproduce
+with the trusted paths and private bundle from the [gameplay guide](../suites/gameplay/README.md):
+
+```sh
+mise run build:export
+mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case wipeout
+```
+
+At `5101920`, frame 890 matches. At 891 the first differing `system` byte
+is `0x19a7c` (reference `0x14`, candidate `0x7f`). Beetle `0e58788` registers
+`scus94301_xram_writes` for Fast I/O in `patch_manager/patch_manager.c`.
+Its 16 redirected calls account for all 48 differing RAM bytes. These are
+writes by the reference patch manager, not by the emulated CPU or DMA.
+
+A separate diagnostic replay with only Fast I/O disabled on the reference
+matched all five channels through frame 5,400. This does **not** pass the
+frozen case. Do not override the option for acceptance, filter the writes,
+or implement title detection in the machine. Resolving the conflict between
+the stock profile and the frozen reference requires a baseline-owner decision.
+
 ## RAM diagnostics
 
 With `--features diagnostics`, the SDK's observed step accepts a Retroflux
