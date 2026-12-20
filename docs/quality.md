@@ -54,7 +54,13 @@ compares the two adapters and exercises cross-restore at load and around a
 BIOS display mode change, then checks reset and cold reload. Set `PSX_OTHER_CHD`
 to the absolute path of a different supported US disc to also exercise
 concurrent native sessions and rejection of a foreign title’s state by both
-adapters. Neither test compares against Beetle PSX.
+adapters. Set `PSX_RECORDING` to the absolute path of the matching single-pad
+`.rfr` to additionally replay the whole route on both adapters. This checks
+video, stereo output and AV on each step, then branches twice at frame 921
+(during a CD DMA transfer on the Crash pilot), halfway through the recording
+and four frames before the end. Each branch compares four steps of output,
+full continuation state and card bytes with uninterrupted execution.
+Neither test compares against Beetle PSX.
 
 The lower-level [system tests](../src/system.rs) instead read the BIOS from
 `firmware/scph5501.bin` in the workspace, **not** `PSX_BIOS`. The RAM test

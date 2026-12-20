@@ -42,7 +42,7 @@ struct Output {
 thread_local! {
     static DIRECTORY: Cell<*const c_char> = const { Cell::new(ptr::null()) };
     static FRONTEND_AV: Cell<Option<sys::retro_system_av_info>> = const { Cell::new(None) };
-    static START: Cell<bool> = const { Cell::new(false) };
+    static PAD: Cell<u16> = const { Cell::new(0) };
     static OUTPUT: RefCell<Output> = RefCell::default();
 }
 
@@ -77,9 +77,9 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
 extern "C" fn poll() {}
 extern "C" fn input(port: u32, device: u32, index: u32, id: u32) -> i16 {
     i16::from(
-        START.get()
-            && (port, device, index, id)
-                == (0, sys::RETRO_DEVICE_JOYPAD, 0, Button::Start.control().id),
+        (port, device, index) == (0, sys::RETRO_DEVICE_JOYPAD, 0)
+            && id < 16
+            && PAD.get() & (1 << id) != 0,
     )
 }
 
@@ -179,6 +179,7 @@ struct Checkpoint {
     export: Vec<u8>,
     card: Vec<u8>,
     av: AvInfo,
+    pad: u16,
     output: Output,
 }
 
@@ -204,37 +205,52 @@ fn capture(host: &mut TestHost<Core>) -> Result<Checkpoint, CoreError> {
         export,
         card,
         av,
+        pad: PAD.get(),
         output: OUTPUT.take(),
     })
 }
 
 fn step(host: &mut TestHost<Core>, frame: usize) -> Result<Checkpoint, CoreError> {
-    START.set(frame % 2 == 1);
-    host.input
-        .push([((0, Button::Start.control()), i16::from(START.get()))].into());
+    let pad = ((frame % 2) as u16) << Button::Start.control().id;
+    advance(host, frame, pad)?;
+    capture(host)
+}
+
+fn advance(host: &mut TestHost<Core>, frame: usize, pad: u16) -> Result<(), CoreError> {
+    PAD.set(pad);
+    host.input.push(
+        Button::ALL
+            .into_iter()
+            .map(Button::control)
+            .filter(|c| pad & (1 << c.id) != 0)
+            .map(|c| ((0, c), 1))
+            .collect(),
+    );
     let samples = host.audio.samples().len();
     let presentations = host.video.presentations();
     assert_eq!(host.run_frames(1)?, Step::Continue);
     // SAFETY: synchronous owner-thread call with live callbacks and loaded game.
     unsafe { retro_run() };
-    let point = capture(host)?;
-    let out = &point.output;
+    let av = host.session().av_info();
+    assert_av(av, FRONTEND_AV.get().unwrap());
     assert_eq!(host.video.presentations(), presentations + 1);
-    assert_eq!(out.frames, 1);
-    let video = host.video.last_frame().unwrap();
-    assert_eq!(video.format, PixelFormat::Xrgb8888);
-    assert_eq!(out.raster, (video.width, video.height, video.pitch));
-    assert_eq!(
-        (video.width, video.height),
-        (point.av.geometry.width, point.av.geometry.height)
-    );
-    assert!(out.pixels == video.data, "video frame {frame}");
-    assert!(!out.audio.is_empty());
-    assert!(
-        out.audio == StereoSample::as_pairs(&host.audio.samples()[samples..]),
-        "audio frame {frame}"
-    );
-    Ok(point)
+    OUTPUT.with_borrow(|out| {
+        assert_eq!(out.frames, 1);
+        let video = host.video.last_frame().unwrap();
+        assert_eq!(video.format, PixelFormat::Xrgb8888);
+        assert_eq!(out.raster, (video.width, video.height, video.pitch));
+        assert_eq!(
+            (video.width, video.height),
+            (av.geometry.width, av.geometry.height)
+        );
+        assert!(out.pixels == video.data, "video frame {frame}");
+        assert!(!out.audio.is_empty());
+        assert!(
+            out.audio == StereoSample::as_pairs(&host.audio.samples()[samples..]),
+            "audio frame {frame}"
+        );
+    });
+    Ok(())
 }
 
 fn replay(
@@ -263,7 +279,8 @@ fn replay(
     set_card(host, &from.card)?;
     for (offset, expected) in future.iter().enumerate() {
         let n = frame + offset + 1;
-        let actual = step(host, n)?;
+        advance(host, n, expected.pad)?;
+        let actual = capture(host)?;
         assert_eq!(actual.av, expected.av);
         assert!(
             actual.output == expected.output,
@@ -272,6 +289,47 @@ fn replay(
         assert!(actual.card == expected.card, "replayed card frame {n}");
         assert!(actual.native == expected.native, "replayed state frame {n}");
     }
+    Ok(())
+}
+
+fn recorded_branches(
+    host: &mut TestHost<Core>,
+    path: &Path,
+    recording: &Path,
+) -> Result<(), CoreError> {
+    let mut inputs = retroflux_recording::Replay::open(recording)?;
+    let disc = std::fs::File::open(path)?;
+    inputs.check_content(retroflux_recording::content_id(Some(disc))?)?;
+    inputs.check_controllers(true)?;
+    let frames = usize::try_from(inputs.remaining_frames())?;
+    let mut n = 0;
+    // The first branch is during disc boot; exercise the middle and end of
+    // the frozen route too, with exact continuation state in both directions.
+    if frames < 2000 {
+        return Err("expected a full gameplay recording".into());
+    }
+    for at in [921, frames / 2, frames - 4] {
+        while n < at {
+            n += 1;
+            let [lo, hi, ..] = inputs.read_frame()?;
+            advance(host, n, u16::from_le_bytes([lo, hi]))?;
+            if n < at {
+                OUTPUT.take();
+            }
+        }
+        let origin = capture(host)?;
+        let mut future = Vec::new();
+        for _ in 0..4 {
+            n += 1;
+            let [lo, hi, ..] = inputs.read_frame()?;
+            advance(host, n, u16::from_le_bytes([lo, hi]))?;
+            future.push(capture(host)?);
+        }
+        for _ in 0..2 {
+            replay(host, at, &origin, &future)?;
+        }
+    }
+    assert_eq!(inputs.remaining_frames(), 0);
     Ok(())
 }
 
@@ -344,6 +402,12 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         replay(&mut fresh_host, 0, &initial, &early)?;
         // SAFETY: all snapshots are owned; the first game is no longer running.
         unsafe { retro_unload_game() };
+        if let Some(recording) = std::env::var_os("PSX_RECORDING") {
+            let mut gameplay = load(&path, &bios)?;
+            recorded_branches(&mut gameplay, &path, Path::new(&recording))?;
+            // SAFETY: no borrowed export state survives the replay.
+            unsafe { retro_unload_game() };
+        }
         // A rejected state ends the export session until deinit. Test it last.
         if let Some(other) = std::env::var_os("PSX_OTHER_CHD") {
             let mut second = load(Path::new(&other), &bios)?;

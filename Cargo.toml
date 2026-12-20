@@ -8,6 +8,7 @@ retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "b5
 retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "b5cae4e0379d8a4cb0605c0075e32b31d393edf2" }
 retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "b5cae4e0379d8a4cb0605c0075e32b31d393edf2" }
 retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "b5cae4e0379d8a4cb0605c0075e32b31d393edf2" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "b5cae4e0379d8a4cb0605c0075e32b31d393edf2" }
 retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "b5cae4e0379d8a4cb0605c0075e32b31d393edf2" }
 
 [workspace.package]

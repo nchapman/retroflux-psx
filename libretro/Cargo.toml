@@ -16,5 +16,6 @@ retroflux-libretro-export.workspace = true
 workspace = true
 
 [dev-dependencies]
+retroflux-recording.workspace = true
 retroflux-sdk.workspace = true
 retroflux-test-host.workspace = true
