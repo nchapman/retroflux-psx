@@ -207,40 +207,46 @@ impl SystemBus {
     fn advance(&mut self, mut elapsed: u32) -> io::Result<()> {
         while elapsed > 0 {
             let step = elapsed.min(self.next_event());
-            let d = &mut self.devices;
             debug_assert!(step > 0);
             elapsed -= step;
             self.timers.advance(step);
-            let dots = d.gpu.dot_clocks();
-            let blank = d.gpu.hblank();
-            d.gpu.advance(u64::from(step));
-            self.timers
-                .add_dot_clocks((d.gpu.dot_clocks() - dots) as u32);
-            if blank != d.gpu.hblank() {
-                self.timers.set_hretrace(!blank);
-                if !blank {
-                    self.timers.clock_hretrace();
-                } else {
-                    self.timers.set_vblank(d.gpu.vblank());
-                    self.interrupts.set(1, d.gpu.vblank());
-                }
-            }
-            if let Some(disc) = self.disc.as_mut() {
-                d.cd.advance(step, disc)?;
-            }
-            d.spu.advance_with_cd(step, || d.cd.audio_sample());
-            d.mdec.advance(step);
-            self.dma_elapsed += step;
-            if self.dma_elapsed == self.dma.next_event_in() {
-                self.service_dma();
-            }
-            self.serial.advance(step);
-            self.sample_lines();
+            self.advance_peripherals(step)?;
         }
         Ok(())
     }
 
+    fn advance_peripherals(&mut self, step: u32) -> io::Result<()> {
+        let d = &mut self.devices;
+        let dots = d.gpu.dot_clocks();
+        let blank = d.gpu.hblank();
+        d.gpu.advance(u64::from(step));
+        self.timers
+            .add_dot_clocks((d.gpu.dot_clocks() - dots) as u32);
+        if blank != d.gpu.hblank() {
+            self.timers.set_hretrace(!blank);
+            if !blank {
+                self.timers.clock_hretrace();
+            } else {
+                self.timers.set_vblank(d.gpu.vblank());
+                self.interrupts.set(1, d.gpu.vblank());
+            }
+        }
+        if let Some(disc) = self.disc.as_mut() {
+            d.cd.advance(step, disc)?;
+        }
+        d.spu.advance_with_cd(step, || d.cd.audio_sample());
+        d.mdec.advance(step);
+        self.dma_elapsed += step;
+        if self.dma_elapsed == self.dma.next_event_in() {
+            self.service_dma();
+        }
+        self.serial.advance(step);
+        self.sample_lines();
+        Ok(())
+    }
+
     fn service_dma(&mut self) {
+        self.devices.gpu.service_draw();
         self.dma
             .advance(std::mem::take(&mut self.dma_elapsed), &mut self.devices);
     }
@@ -276,6 +282,14 @@ impl Bus for CpuPort<'_> {
     fn read(&mut self, address: u32, width: u32) -> u32 {
         if self.result.is_err() {
             return 0;
+        }
+        if (0x1f80_1100..=0x1f80_113f).contains(&address) {
+            // TIMER_Read sees its own clock now, but not coincident GPU edges.
+            self.bus.timers.advance(1);
+            let value = self.bus.read(address, width);
+            self.result = self.bus.advance_peripherals(1);
+            self.now += 1;
+            return value;
         }
         self.bus.read(address, width)
     }
@@ -382,6 +396,19 @@ mod tests {
         }
         machine.serialize(&mut start).unwrap();
         assert!(expected == start);
+    }
+
+    #[test]
+    fn timer_read_precedes_retrace_at_the_end_of_its_wait() {
+        let mut machine = System::from_memory(Memory::with_program(&[0x3c08_1f80, 0x9509_1110, 0]));
+        machine.bus.timers.write(0x1f80_1114, 0x100);
+        let first_retrace = (3212u32 << 16).div_ceil(103_896);
+        machine.bus.advance(first_retrace - 13).unwrap();
+        for _ in 0..3 {
+            machine.step().unwrap();
+        }
+        assert_eq!(machine.cpu.reg(9), 0);
+        assert_eq!(machine.bus.timers.read(0x1f80_1110), 1);
     }
 
     #[test]

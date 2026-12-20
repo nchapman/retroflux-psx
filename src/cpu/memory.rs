@@ -130,7 +130,11 @@ impl Cpu {
         self.cycles += u64::from(latency);
         if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
             // The final load-use delay follows the device's own read strobe.
-            bus.synchronize(self.cycles - if cop { 1 } else { 2 });
+            let strobe = self.cycles - if cop { 1 } else { 2 };
+            // The root counters charge their own final register clock after
+            // dispatching other events. SPU reads dispatch through the wait.
+            let timer = (0x1f80_1100..=0x1f80_113f).contains(&address);
+            bus.synchronize(strobe - u64::from(timer));
         }
         let value = if address == BIU {
             self.cache.control

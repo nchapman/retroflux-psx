@@ -1,5 +1,17 @@
 use super::Gpu;
 
+#[test]
+fn idle_status_observes_serviced_credit_not_elapsed_scan_clocks() {
+    let mut gpu = Gpu {
+        credit: -32,
+        ..Default::default()
+    };
+    gpu.advance(32);
+    assert_eq!(gpu.status() & (1 << 26), 0);
+    gpu.advance(96);
+    assert_ne!(gpu.status() & (1 << 26), 0);
+}
+
 const GP0: u32 = 0x1f80_1810;
 const GP1: u32 = 0x1f80_1814;
 
@@ -531,7 +543,8 @@ fn reject_invalid_command_cursor_fifo_and_scan_state() {
         (17, 0),                           // no remaining rows
         (super::Pending::SIZE, 17),        // upload FIFO overflow
         (scan + 8, 0),                     // zero service interval would hang advance()
-        (scan + 59, 1),                    // invalid working width
+        (scan + 12, 129),                  // more unserviced drawing clocks than elapsed
+        (scan + 63, 1),                    // invalid working width
         (scan + super::Scan::SIZE - 1, 1), // unused frame data
     ] {
         let saved = bytes[offset];

@@ -71,6 +71,7 @@ pub(super) struct Scan {
     remaining: u32,
     fraction: u32,
     grid: u32,
+    draw_elapsed: u32,
     dots: u64,
     dot_phase: u32,
     hblank: bool,
@@ -101,6 +102,7 @@ impl Default for Scan {
             remaining: 3212,
             fraction: 0,
             grid: 128,
+            draw_elapsed: 0,
             dots: 0,
             dot_phase: 0,
             hblank: false,
@@ -191,13 +193,22 @@ impl Gpu {
         u64::from(boundary.min(s.grid))
     }
 
+    // GPU_UpdatePassive pays drawing time without rephasing the scan event.
+    pub(crate) fn service_draw(&mut self) {
+        let elapsed = std::mem::take(&mut self.scan.draw_elapsed);
+        if elapsed != 0 {
+            self.credit = (self.credit + 2 * elapsed as i32).min(256);
+            self.issue();
+        }
+    }
+
     /// Run drawing and scanout for `cycles` elapsed CPU clocks.
     pub fn advance(&mut self, mut cycles: u64) {
         while cycles != 0 {
             let step = cycles.min(self.cycles_until_event()) as u32;
             cycles -= u64::from(step);
-            self.credit = (self.credit + 2 * step as i32).min(256);
             let s = &mut self.scan;
+            s.draw_elapsed += step;
             let ticks = s.fraction + step * CLOCK_RATIO;
             s.fraction = ticks & 0xffff;
             s.grid -= step;
@@ -209,7 +220,7 @@ impl Gpu {
             s.dot_phase %= divisor;
             if s.grid == 0 || clocks >= s.remaining {
                 s.grid = 128;
-                self.issue();
+                self.service_draw();
             }
             if clocks >= self.scan.remaining {
                 let carry = clocks - self.scan.remaining;
@@ -315,23 +326,33 @@ impl Gpu {
         if y >= s.height {
             return;
         }
-        let dest = &mut s.pixels[y * s.width..(y + 1) * s.width];
+        // Beetle's ScanoutRow writes only the live mode's surface width,
+        // even when blanked. The frontend crops that surface using the first
+        // row's mode. The 2560..=2800 clock crops have disjoint pixel widths,
+        // so integer division recovers its divisor without another latch.
+        let frame_div = 2800 / s.width as u32;
+        let origin = s.crop_start / frame_div - 488 / frame_div;
+        let div = d.divisor();
+        let written = s.width.min((2800 / div - origin) as usize);
+        let dest = &mut s.pixels[y * s.width..][..written];
         dest.fill(0);
         if d.off || s.vblank {
             return;
         }
         let [left, right] = d.horizontal;
-        let div = d.divisor();
         let (from, to) = if left < 938 {
             (s.crop_start, s.crop_start + right.saturating_sub(left))
         } else {
             (left, right.saturating_sub(1))
         };
-        let first = (from / div).saturating_sub(s.crop_start / div) as usize;
-        let end = (to / div).saturating_sub(s.crop_start / div) as usize;
+        let first = from / div - 488 / div;
+        let end = to.max(from) / div - 488 / div;
+        let skip = first.saturating_sub(origin) as usize;
+        let count = end.saturating_sub(origin) as usize;
         let row = &self.vram[s.read_y as usize * 1024..][..1024];
         let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
-        for (x, pixel) in dest.iter_mut().take(end).skip(first).enumerate() {
+        for (column, pixel) in dest.iter_mut().take(count).enumerate().skip(skip) {
+            let x = column + origin as usize - first as usize;
             *pixel = if d.mode & 16 != 0 {
                 let i = 2 * d.x as usize + 3 * x;
                 (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2)
@@ -430,12 +451,13 @@ fn read_frame(r: &mut Reader<'_>) -> Result<(usize, usize, Vec<u32>)> {
 }
 
 impl State for Scan {
-    const SIZE: usize = 9 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
+    const SIZE: usize = 10 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.remaining)?;
         w.write(&self.fraction)?;
         w.write(&self.grid)?;
+        w.write(&self.draw_elapsed)?;
         w.write(&self.dots)?;
         w.write(&self.dot_phase)?;
         w.write(&self.hblank)?;
@@ -463,6 +485,7 @@ impl State for Scan {
             remaining: r.read()?,
             fraction: r.read()?,
             grid: r.read()?,
+            draw_elapsed: r.read()?,
             dots: r.read()?,
             dot_phase: r.read()?,
             hblank: r.read()?,
@@ -485,6 +508,7 @@ impl State for Scan {
         if !(1..=if s.hblank { 200 } else { 3213 }).contains(&s.remaining)
             || s.fraction > 0xffff
             || !(1..=128).contains(&s.grid)
+            || s.draw_elapsed > 128 - s.grid
             || s.dot_phase >= 10
             || !matches!(
                 (s.lines, s.interlace),
@@ -567,6 +591,50 @@ mod tests {
         present(&mut restored);
         restored.write(GP1, 0x0800_0000);
         assert!(!restored.timing_interlaced());
+    }
+
+    #[test]
+    fn reversed_horizontal_range_blanks_the_row() {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0600_0400);
+        gpu.write(GP1, 0x0300_0000);
+        gpu.vram.fill(31);
+        present(&mut gpu);
+        assert!(gpu.frame().0.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn narrower_scanlines_overwrite_only_their_part_of_the_woven_surface() {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0800_0027);
+        gpu.write(GP1, 0x0300_0000);
+        gpu.vram.fill(31);
+        present(&mut gpu);
+        present(&mut gpu);
+        while gpu.scanline() != 100 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        let field = usize::from(gpu.scan.field);
+        gpu.write(GP1, 0); // Reset disables output and selects 256-dot mode.
+        while gpu.scanline() != 101 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        gpu.vram.fill(0x7c00);
+        gpu.write(GP1, 0x0300_0000);
+        present(&mut gpu);
+        let (pixels, w, h) = gpu.frame();
+        assert_eq!((w, h), (640, 480));
+        let rows = |line: usize| {
+            let start = (2 * (line - 16) + field) * w;
+            &pixels[start..start + w]
+        };
+        // The 640-dot crop starts at surface column 30. A narrow row
+        // ends at column 280, with active pixels ending at column 268.
+        assert!(rows(101)[..250].iter().all(|&p| p == 0));
+        assert!(rows(101)[250..].iter().all(|&p| p == 0xf80000));
+        assert!(rows(102)[..238].iter().all(|&p| p == 0xf8));
+        assert!(rows(102)[238..250].iter().all(|&p| p == 0));
+        assert!(rows(102)[250..].iter().all(|&p| p == 0xf80000));
     }
 
     #[test]
