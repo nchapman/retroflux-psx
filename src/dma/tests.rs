@@ -1,0 +1,264 @@
+use super::*;
+use std::collections::BTreeMap;
+
+const DPCR: u32 = BASE + 0x70;
+const DICR: u32 = BASE + 0x74;
+const GPU_BASE: u32 = BASE + 0x20;
+const GPU_IRQ: u32 = 1 << 18;
+const GPU_FLAG: u32 = 1 << 26;
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+struct Bus {
+    ram: BTreeMap<u32, u32>,
+    gpu: Vec<(u32, u32)>,
+    gpu_capacity: usize,
+    mdec: Vec<u32>,
+    spu: Vec<u32>,
+    cd: u32,
+}
+
+impl DmaBus for Bus {
+    fn ram_read(&mut self, address: u32) -> u32 {
+        self.ram[&address]
+    }
+    fn ram_write(&mut self, address: u32, value: u32) {
+        self.ram.insert(address, value);
+    }
+    fn mdec_can_write(&self) -> bool {
+        true
+    }
+    fn mdec_can_read(&self) -> bool {
+        !self.mdec.is_empty()
+    }
+    fn mdec_write(&mut self, value: u32) {
+        self.mdec.push(value);
+    }
+    fn mdec_read(&mut self) -> (u32, u32) {
+        (self.mdec.pop().unwrap(), u32::MAX)
+    }
+    fn gpu_can_write(&self) -> bool {
+        self.gpu.len() < self.gpu_capacity
+    }
+    fn gpu_write(&mut self, address: u32, value: u32) {
+        self.gpu.push((address, value));
+    }
+    fn gpu_read(&mut self) -> u32 {
+        0xfeed
+    }
+    fn cd_read(&mut self) -> u32 {
+        self.cd += 1;
+        self.cd
+    }
+    fn spu_write(&mut self, value: u32) {
+        self.spu.push(value);
+    }
+    fn spu_read(&mut self) -> u32 {
+        self.spu.pop().unwrap()
+    }
+}
+
+fn start(dma: &mut Dma, bus: &mut Bus, index: usize, addr: u32, block: u32, mode: u32) {
+    let base = BASE + 16 * index as u32;
+    dma.write(base, addr);
+    dma.write(base + 4, block);
+    dma.write(base + 8, mode | START);
+    dma.advance(0, bus);
+}
+
+#[test]
+fn mmio_lanes_aliases_and_reserved_bits() {
+    let mut dma = Dma::default();
+    assert_eq!(dma.read(DPCR), 0);
+    dma.write(BASE, 0xaabb_ccdd);
+    assert_eq!(dma.read(BASE + 1), 0xbbcc);
+    dma.write(BASE + 5, 0x1234);
+    assert_eq!(dma.read(BASE + 4), 0x123400);
+    dma.write(BASE + 12, u32::MAX);
+    assert_eq!(dma.read(BASE + 8), 0x7177_0703);
+    dma.write(BASE + 0x68, u32::MAX);
+    assert_eq!(dma.read(BASE + 0x6c), 0x5100_0002);
+    dma.write(DICR, u32::MAX);
+    assert_eq!(dma.read(DICR), 0x80ff_803f);
+    dma.write(DPCR + 8, 123);
+    assert_eq!(dma.read(DPCR + 8), 0);
+}
+
+#[test]
+fn otc_requires_trigger_and_enable_and_links_backwards() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    start(&mut dma, &mut bus, OTC, 0x20_0008, 3, 0);
+    dma.write(DPCR, 0x0800_0000);
+    dma.advance(128, &mut bus);
+    assert!(bus.ram.is_empty());
+    dma.write(DPCR, 0);
+    dma.write(BASE + 0x68, START | TRIGGER);
+    dma.advance(0, &mut bus);
+    assert!(bus.ram.is_empty());
+    dma.write(DPCR, 0x0800_0000);
+    dma.advance(128, &mut bus);
+    assert_eq!(bus.ram, BTreeMap::from([(8, 4), (4, 0), (0, ADDRESS)]));
+    assert_eq!(dma.read(BASE + 0x68), 2);
+    assert!(!dma.may_write_ram());
+}
+
+#[test]
+fn gpu_backpressure_checkpoint_and_same_tick_ack() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram.extend([(0, 1), (4, 2), (8, 3), (12, 4)]);
+    dma.write(DPCR, 0x800);
+    dma.write(DICR, MASTER_IRQ | GPU_IRQ);
+    start(&mut dma, &mut bus, GPU, 0, 0x20002, BLOCK | FROM_RAM);
+    assert!(!dma.cpu_halted(&bus));
+    bus.gpu_capacity = 1;
+    assert!(dma.cpu_halted(&bus));
+    dma.advance(128, &mut bus);
+    assert_eq!(bus.gpu, [(0, 1), (4, 2)]);
+    assert_eq!(dma.read(GPU_BASE), 8);
+    assert_eq!(dma.read(GPU_BASE + 4), 0x10002);
+    assert!(!dma.irq());
+    let mut branch = (dma.clone(), bus.clone());
+    dma.advance(128, &mut bus);
+    assert!(dma.gpu_busy());
+    for (d, b) in [(&mut dma, &mut bus), (&mut branch.0, &mut branch.1)] {
+        b.gpu_capacity = 4;
+        d.advance(128, b);
+        assert!(d.irq());
+        assert!(!d.gpu_busy());
+        assert_eq!(d.read(DICR), 0x8000_0000 | GPU_FLAG | GPU_IRQ | MASTER_IRQ);
+        d.write(DICR, GPU_FLAG | GPU_IRQ | MASTER_IRQ);
+        assert!(!d.irq());
+    }
+    assert_eq!((dma, bus), branch);
+}
+
+#[test]
+fn list_headers_charge_time_but_empty_nodes_do_not_transfer_words() {
+    let mut dma = Dma::default();
+    let mut bus = Bus {
+        gpu_capacity: 1,
+        ..Bus::default()
+    };
+    for a in (0..20).step_by(4) {
+        bus.ram.insert(a, a + 4);
+    }
+    bus.ram.extend([(20, 0x02ff_ffff), (24, 111), (28, 222)]);
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+    assert_eq!(dma.read(GPU_BASE), ADDRESS);
+    assert!(bus.gpu.is_empty());
+    dma.advance(1, &mut bus);
+    assert!(bus.gpu.is_empty());
+    dma.advance(2, &mut bus);
+    assert_eq!(bus.gpu, [(24, 111), (28, 222)]);
+    assert!(!dma.gpu_busy());
+    assert_eq!(dma.next_event_in(), 125);
+}
+
+#[test]
+fn empty_list_completes_but_invalid_header_forces_irq() {
+    let mut dma = Dma::default();
+    let mut bus = Bus {
+        gpu_capacity: 1,
+        ..Bus::default()
+    };
+    dma.write(DPCR, 0x800);
+    dma.write(DICR, GPU_IRQ);
+    start(&mut dma, &mut bus, GPU, ADDRESS, 0, LIST | FROM_RAM);
+    assert_eq!(dma.read(DICR), GPU_IRQ | GPU_FLAG);
+    assert!(!dma.irq());
+    dma.write(DICR, MASTER_IRQ);
+    assert!(dma.irq());
+    dma.write(DICR, GPU_FLAG);
+    start(&mut dma, &mut bus, GPU, 0x80_0000, 0, LIST | FROM_RAM);
+    assert_eq!(dma.read(DICR), 0x8000_8000);
+    dma.write(DICR, 0);
+    assert!(!dma.irq());
+}
+
+#[test]
+fn cd_zero_count_wraps_and_chopping_exposes_progress_without_halt() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    dma.write(DPCR, 0x8000);
+    start(&mut dma, &mut bus, CD, 0, 0, CHOP);
+    assert_eq!(bus.cd, 8);
+    assert_eq!(dma.read(BASE + 0x30), 32);
+    assert_eq!(dma.read(BASE + 0x34), 0xfff8);
+    assert!(!dma.cpu_halted(&bus));
+    assert!(dma.may_write_ram());
+    dma.advance(8, &mut bus);
+    assert_eq!(bus.cd, 8);
+    dma.advance(1, &mut bus);
+    assert_eq!(bus.ram[&32], 9);
+}
+
+#[test]
+fn spu_restart_drains_old_direction_then_uses_new_registers() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram.extend([(0, 11), (4, 22), (8, 33)]);
+    dma.write(DPCR, 0x80000);
+    start(&mut dma, &mut bus, SPU, 0, 3, FROM_RAM);
+    assert_eq!(bus.spu, [11, 22]);
+    assert!(dma.cpu_halted(&bus));
+    start(&mut dma, &mut bus, SPU, 16, 1, 0);
+    assert_eq!(bus.spu, [11, 22]);
+    assert_eq!(bus.ram[&16], 33);
+    assert!(!dma.cpu_halted(&bus));
+}
+
+#[test]
+fn simultaneous_mdec_channels_run_in_order_and_scatter_output() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram.insert(0, 42);
+    start(&mut dma, &mut bus, MDEC_OUT, 12, 1, 0);
+    start(&mut dma, &mut bus, MDEC_IN, 0, 1, FROM_RAM);
+    dma.write(DPCR, 0x8f);
+    dma.advance(128, &mut bus);
+    assert_eq!(bus.ram[&8], 42);
+    assert!(!dma.may_write_ram());
+}
+
+#[test]
+fn gpu_read_steals_cycles_and_completes_on_last_word() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0x10040, BLOCK);
+    assert_eq!(bus.ram.len(), 57);
+    assert_eq!(dma.cycle_steal(&bus), 63);
+    dma.advance(7, &mut bus);
+    assert_eq!(bus.ram[&252], 0xfeed);
+    assert_eq!(dma.cycle_steal(&bus), 0);
+    assert!(!dma.gpu_busy());
+}
+
+#[test]
+fn forced_stop_finishes_only_in_flight_block_without_completion_irq() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    dma.write(DPCR, 0x8000);
+    dma.write(DICR, MASTER_IRQ | (1 << 19));
+    start(&mut dma, &mut bus, CD, 0, 0x2000a, BLOCK);
+    assert_eq!(bus.cd, 8);
+    dma.write(BASE + 0x38, FROM_RAM);
+    dma.advance(0, &mut bus);
+    dma.advance(128, &mut bus);
+    assert_eq!(bus.cd, 10);
+    assert_eq!(dma.read(BASE + 0x34), 0x1000a);
+    assert!(!dma.irq());
+}
+
+#[test]
+fn unsupported_expansion_channel_stays_pending() {
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    dma.write(DPCR, 0x0080_0000);
+    start(&mut dma, &mut bus, 5, 0, 1, TRIGGER);
+    dma.advance(128, &mut bus);
+    assert_eq!(dma.read(BASE + 0x58), START | TRIGGER);
+    assert!(bus.ram.is_empty());
+}

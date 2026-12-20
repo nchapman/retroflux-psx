@@ -2,9 +2,14 @@
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod cpu;
+pub mod dma;
+pub mod frontio;
 mod machine;
 #[cfg(feature = "profile")]
 pub mod profile;
+pub mod system;
+pub mod timers;
 
 use machine::{HEIGHT, Machine, WIDTH};
 use retroflux_sdk::{

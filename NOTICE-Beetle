@@ -4,7 +4,8 @@ Emulation Module), libretro/beetle-psx-libretro, revision
 https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1
 
 Reference sources: libretro.c (memory map and system control),
-mednafen/psx/psx_mem.h and mednafen/psx/irq.c (interrupt controller).
+mednafen/psx/{psx_mem.h,irq.c,timer.c,frontio.c,dma.c} and the interpreter
+in mednafen/psx/{cpu.c,cpu.h,cpu_run.h} (Copyright (C) 2011-2016 Mednafen Team).
 Credit to the Mednafen Team and Beetle PSX/libretro contributors.
 The emulator port is distributed under the GNU General Public License,
 version 2 or (at your option) any later version. See COPYING. There is

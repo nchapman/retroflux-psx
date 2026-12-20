@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+use super::*;
+
+#[test]
+fn invalid_widths_have_no_serial_side_effects() {
+    let mut io = FrontIo::default();
+    for width in [0, 5, u32::MAX] {
+        io.write(CONTROL, width, 7);
+        assert_eq!(io.read(DATA, width), 0);
+        assert_eq!(io.read(CONTROL, 2), 0);
+        assert_eq!(io.next_event(), None);
+    }
+}
+
+const PERIOD: u32 = 136;
+const BYTE: u32 = 8 * PERIOD;
+const SELECT: u32 = 0x1003;
+
+fn select(io: &mut FrontIo, control: u32) {
+    io.write(CONTROL, 2, 0x40);
+    io.write(MODE, 2, 0xd);
+    io.write(BAUD, 2, PERIOD);
+    io.write(CONTROL, 2, control);
+    assert_eq!(io.read(DATA, 1), 0);
+}
+
+fn transfer(io: &mut FrontIo, input: u8, delay: u32) -> u8 {
+    io.write(DATA, 1, input.into());
+    assert_eq!(io.read(STATUS, 2), 0);
+    io.advance(BYTE - 1);
+    assert_eq!(io.read(STATUS, 2), 0);
+    io.advance(1);
+    assert_eq!(io.read(STATUS, 2), 3);
+    let byte = io.read(DATA, 1) as u8;
+    if delay != 0 {
+        assert_eq!(io.next_event(), Some(delay));
+        io.advance(delay - 1);
+        assert!(!io.irq());
+        io.advance(1);
+        assert!(io.irq());
+        assert_eq!(io.read(STATUS, 2), 0x281);
+        io.write(CONTROL, 2, SELECT | 0x10);
+        io.advance(31);
+        assert_eq!(io.read(STATUS, 2), 0x81);
+        io.advance(1);
+    }
+    assert_eq!(io.next_event(), None);
+    assert_eq!(io.read(STATUS, 2), 1);
+    byte
+}
+
+#[test]
+fn digital_poll_latches_at_command_and_stops_acknowledging() {
+    let mut io = FrontIo::default();
+    select(&mut io, SELECT);
+    assert_eq!(transfer(&mut io, 1, 64), 0xff);
+    io.set_buttons(0x4008);
+    assert_eq!(transfer(&mut io, 0x42, 64), 0x41);
+    io.set_buttons(0);
+    assert_eq!(transfer(&mut io, 0, 64), 0x5a);
+    assert_eq!(transfer(&mut io, 0, 64), 0xf7);
+    assert_eq!(transfer(&mut io, 0, 0), 0xbf);
+    assert_eq!(transfer(&mut io, 1, 0), 0xff);
+}
+
+#[test]
+fn disconnected_second_port_and_unsupported_commands() {
+    let mut io = FrontIo::default();
+    for device in [1, 0x81] {
+        select(&mut io, SELECT | 0x2000);
+        assert_eq!(transfer(&mut io, device, 0), 0xff);
+        assert_eq!(transfer(&mut io, 0x42, 0), 0xff);
+        select(&mut io, SELECT);
+        transfer(&mut io, device, if device == 1 { 64 } else { 256 });
+        transfer(&mut io, 0x53, 0);
+        assert_eq!(transfer(&mut io, 1, 0), 0xff);
+    }
+}
+
+#[test]
+fn divider_masks_completion_irqs_and_receive_replication() {
+    for irq in [0x400, 0x800] {
+        let mut io = FrontIo::default();
+        io.write(MODE, 2, 0xfffe);
+        assert_eq!(io.read(MODE, 2), 0x13e);
+        io.write(BAUD, 2, 3);
+        io.write(DATA, 1, 1);
+        io.read(DATA, 1);
+        io.write(CONTROL, 2, irq | 3);
+        assert_eq!(io.next_event(), Some(48));
+        io.advance(48 * 8);
+        assert_eq!(io.read(STATUS, 2), 0x203);
+        assert_eq!(io.read(DATA, 4), u32::MAX);
+        io.write(CONTROL, 2, 0x40);
+        assert_eq!(io.read(STATUS, 2), 1);
+        assert_eq!(io.next_event(), None);
+        io.write(CONTROL, 2, 4);
+        io.read(DATA, 1);
+        assert_eq!(io.next_event(), Some(32));
+        io.advance(256);
+        assert_eq!(io.read(DATA, 2), 0xffff);
+    }
+}
+
+#[test]
+fn formatted_card_matches_reference_load_sha256() {
+    // Use the standard library of the project's Python tooling, not a second
+    // implementation of SHA-256 in the emulator.
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let io = FrontIo::default();
+    assert_eq!(io.card().len(), 131072);
+    let mut digest = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    digest.stdin.take().unwrap().write_all(io.card()).unwrap();
+    let result = digest.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        result.stdout,
+        b"78b6d4ac9ab4d23caf7e5f04f83539bf5d994cccfb0a709d14ac53d05c8e21ef\n"
+    );
+}
+
+fn card(io: &mut FrontIo, command: u8, sector: u16, flag: u8) {
+    select(io, SELECT);
+    let [hi, lo] = sector.to_be_bytes();
+    let header = [0x81, command, 0, 0, hi, lo].map(|input| transfer(io, input, 256));
+    assert_eq!(header, [0xff, flag, 0x5a, 0x5d, 0, hi]);
+}
+
+fn stage(io: &mut FrontIo, sector: u16, xor: u8) {
+    card(io, b'W', sector, 8);
+    let mut echo = sector as u8;
+    for byte in (0..127).chain([0xfe]) {
+        assert_eq!(transfer(io, byte, 256), echo);
+        echo = byte;
+    }
+    assert_eq!(transfer(io, xor, 256), 0xfe);
+    assert_eq!(transfer(io, 0, 256), 0x5c);
+}
+
+#[test]
+fn serial_write_commits_at_final_ack_then_reads_back_with_checksum() {
+    let mut io = FrontIo::default();
+    stage(&mut io, 1023, 0x7d);
+    io.write(DATA, 1, 0);
+    io.advance(BYTE - 1);
+    let checkpoint = io.serial_state();
+    let mut branch = io.clone();
+    assert_eq!(io.card()[CARD_SIZE - 1], 0);
+    io.advance(1);
+    assert_eq!(io.card()[CARD_SIZE - 1], 0xfe);
+    assert_eq!(io.card_changes(), 1);
+    assert_eq!(io.read(DATA, 1), 0x5d);
+    io.advance(288);
+    io.write(CONTROL, 2, SELECT | 0x10);
+    assert_eq!(transfer(&mut io, 0, 0), b'G');
+    branch.card_mut()[0] = 42;
+    branch.write(CONTROL, 2, 0);
+    branch.advance(1);
+    assert_eq!(branch.card()[CARD_SIZE - 1], 0);
+    branch.restore_serial(checkpoint.clone());
+    branch.advance(1);
+    assert_eq!(branch.card()[0], 42);
+    assert_eq!(&branch.card()[1..], &io.card()[1..]);
+    // Replaying against already-committed host RAM must not dirty it twice.
+    branch.restore_serial(checkpoint);
+    branch.advance(1);
+    assert_eq!(branch.card_changes(), 1);
+    card(&mut io, b'R', 1023, 0);
+    for expected in [0x5c, 0x5d, 3, 0xff]
+        .into_iter()
+        .chain(0..127)
+        .chain([0xfe, 0x7d])
+    {
+        assert_eq!(transfer(&mut io, 0, 256), expected);
+    }
+    assert_eq!(transfer(&mut io, 0, 0), b'G');
+}
+
+#[test]
+fn invalid_checksum_and_out_of_range_access_do_not_mutate_card() {
+    let mut io = FrontIo::default();
+    let initial = io.card().to_vec();
+    for (sector, xor, status) in [(0, 1, b'N'), (1024, 0x85, 0xff)] {
+        stage(&mut io, sector, xor);
+        assert_eq!(transfer(&mut io, 0, 256), 0x5d);
+        assert_eq!(transfer(&mut io, 0, 0), status);
+        assert_eq!(io.card(), initial);
+        assert_eq!(io.card_changes(), 0);
+    }
+    card(&mut io, b'R', 1024, 8);
+    for byte in [0x5c, 0x5d, 0xff] {
+        assert_eq!(transfer(&mut io, 0, 256), byte);
+    }
+    assert_eq!(transfer(&mut io, 0, 0), 0xff);
+}

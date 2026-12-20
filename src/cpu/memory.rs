@@ -1,0 +1,202 @@
+use super::{Bus, Cpu, Exception, Flow, Instruction, Load, Outcome, SR};
+
+const BIU: u32 = 0xfffe_0130;
+const ENABLE: u32 = 0x800;
+const SCRATCH: u32 = 0x1f80_0000;
+
+fn physical(address: u32) -> u32 {
+    match address >> 29 {
+        4 | 5 => address & 0x1fff_ffff,
+        _ => address,
+    }
+}
+
+fn mask(width: u32) -> u32 {
+    u32::MAX >> (32 - width * 8)
+}
+
+// Stock PSX_MemRead costs before dynamic DMA contention and the CPU load tail.
+fn wait(address: u32, width: u32) -> u8 {
+    match address {
+        0..=0x007f_ffff => 3,
+        0x1f80_1c00..=0x1f80_1fff if width == 4 => 36,
+        0x1f80_1c00..=0x1f80_1fff => 16,
+        0x1f80_1800..=0x1f80_180f => match width {
+            1 => 6,
+            2 => 12,
+            _ => 24,
+        },
+        0x1f80_1000..=0x1f80_1023
+        | 0x1f80_1040..=0x1f80_105f
+        | 0x1f80_1070..=0x1f80_1077
+        | 0x1f80_1080..=0x1f80_113f
+        | 0x1f80_1810..=0x1f80_1827 => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Line {
+    tag: u32,
+    valid: u32,
+    words: [u32; 4],
+}
+
+#[derive(Clone)]
+pub(super) struct Cache {
+    control: u32,
+    lines: [Line; 256],
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            control: 0,
+            lines: [Line::default(); 256],
+        }
+    }
+}
+
+impl Cache {
+    fn isolate(&mut self, address: u32, value: u32) {
+        if self.control & ENABLE == 0 {
+            return;
+        }
+        let line = &mut self.lines[(address >> 4 & 255) as usize];
+        let shifted = value << (8 * (address & 3));
+        if self.control & 7 == 0 {
+            line.words[(address >> 2 & 3) as usize] = shifted;
+        } else {
+            line.tag = address & !15;
+            line.valid = if self.control & 4 != 0 {
+                shifted & 15
+            } else {
+                0
+            };
+        }
+    }
+}
+
+impl Cpu {
+    fn stop_overlap(&mut self) {
+        self.overlap[self.active] = 0;
+        self.active = 0;
+    }
+
+    pub(super) fn fetch(&mut self, bus: &mut impl Bus) -> u32 {
+        let pc = self.pc;
+        let index = (pc >> 4 & 255) as usize;
+        let offset = (pc >> 2 & 3) as usize;
+        let line = &self.cache.lines[index];
+        let enabled = self.cache.control & ENABLE != 0;
+        if enabled && line.tag == pc & !15 && line.valid & (1 << offset) != 0 {
+            return line.words[offset];
+        }
+        self.stop_overlap();
+        if pc >= 0xa000_0000 || !enabled {
+            self.cycles += 4;
+            return bus.read(physical(pc), 4);
+        }
+        // Only the requested word through the end of the line become valid.
+        let line = &mut self.cache.lines[index];
+        line.tag = pc & !15;
+        line.valid = (15 << offset) & 15;
+        self.cycles += 3;
+        for n in offset..4 {
+            self.cycles += 1;
+            line.words[n] = bus.read(physical(line.tag + 4 * n as u32), 4);
+        }
+        line.words[offset]
+    }
+
+    pub(super) fn read_data(
+        &mut self,
+        bus: &mut impl Bus,
+        address: u32,
+        width: u32,
+        consecutive: bool,
+        cop: bool,
+    ) -> (u32, u8) {
+        self.stop_overlap();
+        let address = physical(address);
+        let latency = if (SCRATCH..SCRATCH + 1024).contains(&address) {
+            0
+        } else {
+            if !consecutive {
+                self.cycles += 2;
+            }
+            self.dma_steal + wait(address, width) + if cop { 1 } else { 2 }
+        };
+        self.cycles += u64::from(latency);
+        let value = if address == BIU {
+            self.cache.control
+        } else {
+            bus.read(address, width)
+        };
+        (value & mask(width), latency)
+    }
+
+    pub(super) fn load_memory(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
+        let address = i.a.wrapping_add(i.imm);
+        let lane = address & 3;
+        let (start, width) = match i.op {
+            32 | 36 => (address, 1),
+            33 | 37 if lane & 1 == 0 => (address, 2),
+            35 if lane == 0 => (address, 4),
+            34 => (address & !3, lane + 1),
+            38 => (address, 4 - lane),
+            _ => {
+                self.commit_load(None);
+                return Err(Exception::Load(address));
+            }
+        };
+        let consecutive = self.load.is_some();
+        let previous = self.commit_load(Some(i.rt)).unwrap_or(i.b);
+        let (data, latency) = self.read_data(bus, start, width, consecutive, false);
+        let value = match i.op {
+            32 => data as i8 as u32,
+            33 => data as i16 as u32,
+            34 => {
+                let shift = 8 * (3 - lane);
+                (previous & !(mask(width) << shift)) | (data << shift)
+            }
+            38 => (previous & !mask(width)) | data,
+            _ => data,
+        };
+        self.load = Some(Load {
+            reg: i.rt,
+            value,
+            latency,
+        });
+        Ok(Flow::Next)
+    }
+
+    pub(super) fn store_memory(
+        &mut self,
+        bus: &mut impl Bus,
+        i: Instruction,
+    ) -> Result<(), Exception> {
+        let address = i.a.wrapping_add(i.imm);
+        let lane = address & 3;
+        let (start, width, value) = match i.op {
+            40 => (address, 1, i.b),
+            41 if lane & 1 == 0 => (address, 2, i.b),
+            43 if lane == 0 => (address, 4, i.b),
+            42 => (address & !3, lane + 1, i.b >> (8 * (3 - lane))),
+            46 => (address, 4 - lane, i.b),
+            _ => return Err(Exception::Store(address)),
+        };
+        let value = value & mask(width);
+        if self.cop0[SR] & 0x10000 != 0 {
+            self.cache.isolate(start, value);
+            if self.cache.control & 0x81 == 0x80 {
+                bus.write(SCRATCH | (start & 1023), width, value);
+            }
+        } else if start == BIU {
+            self.cache.control = value & !0x440;
+        } else {
+            bus.write(physical(start), width, value);
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,372 @@
+//! Stock PSX DMA, ported from Mednafen / Beetle PSX `mednafen/psx/dma.c`
+//! (libretro/beetle-psx-libretro 0e58788ab10521f18a96c5b0a956589044a7c6c1,
+//! GPL-2.0-or-later). No patch-memory lanes, PGXP or dynarec hooks.
+//!
+//! The machine advances the GPU and MDEC first, then calls [`Dma::advance`]
+//! at each DMA event and immediately before DMA register writes. After each
+//! write call `advance(0, bus)` to commit same-tick bus work before sampling
+//! CPU lines or doing another transaction. Reads do not run the controller.
+
+#[cfg(test)]
+mod tests;
+
+const BASE: u32 = 0x1f80_1080;
+const EVENT_CLOCKS: u32 = 128;
+// Beetle allows a bounded burst to retire an in-flight block at a CHCR rewrite.
+const DRAIN_CLOCKS: u32 = 128 * 16;
+const START: u32 = 1 << 24;
+const TRIGGER: u32 = 1 << 28;
+const FROM_RAM: u32 = 1;
+const CHOP: u32 = 1 << 8;
+const BLOCK: u32 = 1 << 9;
+const LIST: u32 = 1 << 10;
+const ADDRESS: u32 = 0xff_ffff;
+const RAM_MASK: u32 = 0x1f_ffff;
+const FORCE_IRQ: u32 = 1 << 15;
+const MASTER_IRQ: u32 = 1 << 23;
+const MDEC_IN: usize = 0;
+const MDEC_OUT: usize = 1;
+const GPU: usize = 2;
+const CD: usize = 3;
+const SPU: usize = 4;
+const OTC: usize = 6;
+
+/// Borrowed machine resources. RAM addresses are aligned byte offsets in
+/// standard 2 MiB RAM. Device accesses must use their real DMA/FIFO paths.
+pub trait DmaBus {
+    /// Fetch a list header or outgoing word.
+    fn ram_read(&mut self, address: u32) -> u32;
+    /// Commit a word to main RAM.
+    fn ram_write(&mut self, address: u32, value: u32);
+    /// MDEC input request line.
+    fn mdec_can_write(&self) -> bool;
+    /// MDEC output request line.
+    fn mdec_can_read(&self) -> bool;
+    /// Supply compressed data to MDEC.
+    fn mdec_write(&mut self, value: u32);
+    /// Return decoded data and its wrapping destination offset **in words**.
+    fn mdec_read(&mut self) -> (u32, u32);
+    /// Whether the GPU can accept another block or list node.
+    fn gpu_can_write(&self) -> bool;
+    /// Submit GP0 data with its original 24-bit source address.
+    fn gpu_write(&mut self, address: u32, value: u32);
+    /// Read GPU transfer data.
+    fn gpu_read(&mut self) -> u32;
+    /// Consume a word from the CD data FIFO.
+    fn cd_read(&mut self) -> u32;
+    /// Write to the SPU transfer port.
+    fn spu_write(&mut self, value: u32);
+    /// Read from the SPU transfer port.
+    fn spu_read(&mut self) -> u32;
+}
+
+/// All controller continuation state, including outstanding word costs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dma {
+    channels: [Channel; 7],
+    control: u32,
+    irq_control: u32,
+    irq_flags: u8,
+    phase: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Channel {
+    transfer: Transfer,
+    drain: Option<Transfer>,
+    kick: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Transfer {
+    base: u32,
+    block: u32,
+    control: u32,
+    cursor: u32,
+    remaining: u16,
+    clocks: i64,
+}
+
+impl Dma {
+    /// Read a physical MMIO register, shifted down to the requested lane.
+    pub fn read(&mut self, address: u32) -> u32 {
+        let offset = address.wrapping_sub(BASE);
+        let value = match offset & !3 {
+            0x70 => self.control,
+            0x74 => {
+                self.irq_control | (u32::from(self.irq_flags) << 24) | (u32::from(self.irq()) << 31)
+            }
+            0..=0x6c => {
+                let t = &self.channels[(offset >> 4) as usize].transfer;
+                match offset & 12 {
+                    0 => t.base,
+                    4 => t.block,
+                    _ => t.control,
+                }
+            }
+            _ => 0,
+        };
+        value >> (8 * (offset & 3))
+    }
+
+    /// Latch a physical MMIO write. Beetle shifts rather than merging lanes.
+    /// Follow with `advance(0, bus)` for immediate CHCR effects.
+    pub fn write(&mut self, address: u32, value: u32) {
+        let offset = address.wrapping_sub(BASE);
+        let value = value << (8 * (offset & 3));
+        match offset & !3 {
+            0x70 => self.control = value,
+            0x74 => {
+                self.irq_control = value & 0x00ff_803f;
+                self.irq_flags &= !(value >> 24) as u8;
+            }
+            0..=0x6c => {
+                let index = (offset >> 4) as usize;
+                let channel = &mut self.channels[index];
+                match offset & 12 {
+                    0 => channel.transfer.base = value & ADDRESS,
+                    4 => channel.transfer.block = value,
+                    _ => channel.set_control(index, value),
+                }
+            }
+            _ => (),
+        }
+    }
+
+    /// DMA interrupt line to feed the machine's interrupt controller.
+    pub fn irq(&self) -> bool {
+        self.irq_control & FORCE_IRQ != 0
+            || (self.irq_control & MASTER_IRQ != 0 && self.irq_flags != 0)
+    }
+
+    /// Stock CPU clocks until the next periodic update. Writes do not rephase it.
+    pub fn next_event_in(&self) -> u32 {
+        EVENT_CLOCKS - self.phase
+    }
+
+    /// Run one update with elapsed stock CPU clocks. Stop at each event or
+    /// register write; do not call once per instruction or batch across events.
+    pub fn advance(&mut self, clocks: u32, bus: &mut impl DmaBus) {
+        self.phase = (self.phase + clocks % EVENT_CLOCKS) % EVENT_CLOCKS;
+        // Beetle grants independent budgets in channel order, not DPCR priority order.
+        for (index, channel) in self.channels.iter_mut().enumerate() {
+            let enabled = self.control & (8 << (4 * index)) != 0;
+            if let Some(mut old) = channel.drain.take() {
+                if old.run(index, enabled, DRAIN_CLOCKS, bus) == Outcome::Fault {
+                    self.irq_control |= FORCE_IRQ;
+                }
+                if !channel.kick {
+                    old.remaining = 0;
+                    old.control = channel.transfer.control;
+                    channel.transfer = old;
+                }
+            }
+            let t = &mut channel.transfer;
+            let mut outcome = Outcome::Pending;
+            if std::mem::take(&mut channel.kick) {
+                outcome = t.run(index, enabled, EVENT_CLOCKS / 2, bus);
+            }
+            if clocks != 0 {
+                let later = t.run(index, enabled, clocks, bus);
+                if later != Outcome::Pending {
+                    outcome = later;
+                }
+            }
+            match outcome {
+                Outcome::Fault => self.irq_control |= FORCE_IRQ,
+                Outcome::Complete if self.irq_control & (1 << (16 + index)) != 0 => {
+                    self.irq_flags |= 1 << index;
+                }
+                _ => (),
+            }
+        }
+    }
+
+    /// Whether GPU DMA is started or still inside a packet.
+    pub fn gpu_busy(&self) -> bool {
+        self.channels[GPU].transfer.busy()
+    }
+
+    /// Whether a pending transfer may modify main RAM.
+    pub fn may_write_ram(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|c| c.transfer.busy() && c.transfer.control & FROM_RAM == 0)
+    }
+
+    /// CPU halt request after servicing the current tick.
+    pub fn cpu_halted(&self, bus: &impl DmaBus) -> bool {
+        let gpu = &self.channels[GPU].transfer;
+        self.channels
+            .iter()
+            .any(|c| c.transfer.control & (START | 0x700) == START && c.transfer.remaining != 0)
+            || (gpu.control & (START | 0x701) == START | BLOCK | FROM_RAM
+                && (gpu.remaining != 0 || (self.control & 0x800 != 0 && bus.gpu_can_write())))
+    }
+
+    /// Additional CPU read cycles while a GPU read block can run.
+    pub fn cycle_steal(&self, bus: &impl DmaBus) -> u32 {
+        let gpu = &self.channels[GPU].transfer;
+        if !self.cpu_halted(bus)
+            && gpu.control & (START | 0x700) == START | BLOCK
+            && self.control & 0x800 != 0
+            && gpu.ready(GPU, bus)
+        {
+            (gpu.block & 0xffff).saturating_sub(1)
+        } else {
+            0
+        }
+    }
+}
+
+impl Channel {
+    fn set_control(&mut self, index: usize, value: u32) {
+        let t = &mut self.transfer;
+        if t.control & START != 0 {
+            // On stop or restart, finish at most the current block under the
+            // old mode. A restart keeps the newly programmed MADR and BCR.
+            t.control &= !START;
+            self.drain = Some(*t);
+        }
+        t.control = if index == OTC {
+            (value & 0x5100_0000) | 2
+        } else {
+            value & 0x7177_0703
+        };
+        self.kick = t.control & START != 0;
+        if self.kick {
+            t.remaining = 0;
+            t.clocks = 0;
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Outcome {
+    Pending,
+    Complete,
+    Fault,
+}
+
+impl Transfer {
+    fn busy(&self) -> bool {
+        self.control & START != 0 || self.remaining != 0
+    }
+
+    fn ready(&self, index: usize, bus: &impl DmaBus) -> bool {
+        match index {
+            MDEC_IN => bus.mdec_can_write(),
+            MDEC_OUT => bus.mdec_can_read(),
+            GPU => self.control & FROM_RAM == 0 || bus.gpu_can_write(),
+            CD | SPU => true,
+            OTC => self.control & TRIGGER != 0,
+            _ => false,
+        }
+    }
+
+    fn run(&mut self, index: usize, enabled: bool, clocks: u32, bus: &mut impl DmaBus) -> Outcome {
+        self.clocks += i64::from(clocks);
+        let mut outcome = Outcome::Pending;
+        while self.clocks > 0 && self.busy() {
+            // Request lines gate a whole packet, not each payload word.
+            let reload = self.remaining == 0;
+            if reload && (!enabled || !self.ready(index, bus)) {
+                break;
+            }
+            let header = reload && self.control & LIST != 0;
+            if reload || self.control & CHOP != 0 {
+                self.cursor = self.base;
+                if !header {
+                    self.remaining = self.block as u16;
+                }
+            }
+            if header && self.cursor == ADDRESS {
+                outcome = Outcome::Complete;
+                break;
+            }
+            if reload && !header && self.control & BLOCK != 0 {
+                self.block = self.block.wrapping_sub(1 << 16);
+                if index == GPU {
+                    self.clocks -= 7;
+                }
+            }
+            if self.cursor & 0x80_0000 != 0 {
+                outcome = Outcome::Fault;
+                break;
+            }
+            if header {
+                let word = bus.ram_read(self.cursor & RAM_MASK & !3);
+                self.cursor = (self.cursor + 4) & ADDRESS;
+                self.remaining = (word >> 24) as u16;
+                self.base = word & ADDRESS;
+                self.clocks -= if self.remaining == 0 { 10 } else { 15 };
+            } else {
+                self.payload(index, bus);
+            }
+            if self.control & CHOP != 0 {
+                self.base = self.cursor;
+                self.block = (self.block & 0xffff_0000) | u32::from(self.remaining);
+            }
+            // Signal completion even if the last word exhausted the budget.
+            if self.remaining == 0 && self.control & START != 0 && self.at_end() {
+                outcome = Outcome::Complete;
+                break;
+            }
+        }
+        if outcome != Outcome::Pending {
+            self.control &= !(START | TRIGGER);
+        }
+        // Only debt survives a stall or idle interval.
+        self.clocks = self.clocks.min(0);
+        outcome
+    }
+
+    fn at_end(&mut self) -> bool {
+        if self.control & LIST != 0 {
+            self.base == ADDRESS
+        } else if self.control & BLOCK != 0 {
+            self.base = self.cursor;
+            self.block >> 16 == 0
+        } else {
+            true
+        }
+    }
+
+    fn payload(&mut self, index: usize, bus: &mut impl DmaBus) {
+        let outgoing = self.control & FROM_RAM != 0;
+        if outgoing {
+            let word = bus.ram_read(self.cursor & RAM_MASK & !3);
+            match index {
+                MDEC_IN => bus.mdec_write(word),
+                GPU => bus.gpu_write(self.cursor, word),
+                SPU => bus.spu_write(word),
+                _ => (),
+            }
+        } else {
+            let (word, offset) = match index {
+                MDEC_OUT => bus.mdec_read(),
+                GPU => (bus.gpu_read(), 0),
+                CD => (bus.cd_read(), 0),
+                SPU => (bus.spu_read(), 0),
+                OTC if self.remaining == 1 => (ADDRESS, 0),
+                OTC => (self.cursor.wrapping_sub(4) & RAM_MASK, 0),
+                _ => (0, 0),
+            };
+            bus.ram_write(self.cursor.wrapping_add(offset << 2) & RAM_MASK & !3, word);
+        }
+        let overhead = match index {
+            SPU => 47,
+            CD if !outgoing => 8,
+            _ if self.control & CHOP != 0 => 7,
+            _ => 0,
+        };
+        self.clocks -= 1 + overhead;
+        self.cursor = if self.control & 2 != 0 {
+            self.cursor.wrapping_sub(4)
+        } else {
+            self.cursor + 4
+        } & ADDRESS;
+        // BCR zero denotes 65536 words; zero-sized list nodes skip payload instead.
+        self.remaining = self.remaining.wrapping_sub(1);
+    }
+}
