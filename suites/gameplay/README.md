@@ -10,9 +10,42 @@ not parity with this emulator.
 - `compatibility/`: broader frozen comparisons, including known differences.
 - `diagnostics/`: live observations with explicit blockers, not parity claims.
 
-## Review the disc path before the pilot
+## Required Lab and reference
 
-Proposed case: **Crash Bandicoot (US)**, from full BIOS boot to movement
+The project launcher builds the pinned release Lab with single-pad recording
+support. Every case connects a digital P1 and disconnects P2. Keep
+`single_pad` enabled when replaying the suite.
+
+The macOS ARM64 reference is **Beetle PSX**, not PSX HW, from the
+[official nightly directory](https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/).
+It reports version 0.9.44.1 [0e58788](https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1).
+The directory is mutable; verify the extracted library against `retroflux.toml`.
+Build flags are not independently known. Retain upstream licensing and notices;
+no core, BIOS or game data is distributed with this project.
+
+## Frozen coverage
+
+The `ntsc` acceptance suite contains 20 distinct reviewed games, 21 observed
+milestones and 113,280 frames. All matched the pinned reference offline on
+`video,audio,av,system,save` with 59 reference options. This is not candidate
+parity. Follow [verification](#verify) using the standard project tasks.
+
+## Reviewed pilot
+
+Crash Bandicoot (US) starts at full BIOS boot, reaches the island map and
+enters N. Sanity Beach. At frame 4,200 Crash is airborne beyond the first
+crates; at 4,680 he is back at the crates after losing a life. The 4,920-frame
+reference self-replay matched video, audio, AV metadata, system RAM and save
+RAM. The reference did not expose VRAM at load. This is not candidate parity.
+
+Use the firmware pin and reference options in the plan: US BIOS, software
+1× rendering, stock clocks and CD speed, interpreter, no PGXP, no multitaps
+and no second card. Use an empty save directory; do not inject an existing
+card. The pilot does not prove card writes survive a restart.
+
+## Disc path checks for future recordings
+
+Pilot: **Crash Bandicoot (US)**, from full BIOS boot to movement
 and a jump under player control in the opening level. The intro, title
 screen and attract mode do not count. Target 20 distinct US single-disc
 games; include later cases with streamed audio, movies and card writes.
@@ -21,7 +54,7 @@ games; include later cases with streamed audio, movies and card writes.
    actually accepts it. Reject playlists and multi-disc sets. A CUE digest
    alone does not identify BIN track data; do not substitute it.
 2. Prove a disc larger than 256 MiB can reach both the native candidate
-   and its export. At SDK `19eada9`, the export requests in-memory content
+   and its export. At SDK `b7f3b5d`, the export requests in-memory content
    and the Retroflux loader caps that path at 256 MiB. A full-path reference
    load alone cannot validate the candidate. Use a synthetic large file to
    test bounded reads, content identity, truncation and reopen after reset.
@@ -38,8 +71,18 @@ games; include later cases with streamed audio, movies and card writes.
 
 ## Capture and promote
 
-Only after the mode, preset, trusted paths and approved decision service
-are ready, set `MODE`, `CASE`, a fresh `TRIAL` name and `DECISION_URL` locally:
+Checkpoint previews diverged at BIOS frame 96 on the pilot: the restored
+frame was 640×239 instead of 640×236. Use standalone Lab `playtest` with
+`--single-pad --player model --env-file .env --preview replay` and the
+pinned firmware and options for the initial segment. `--preview-jobs` only
+parallelizes isolated emulation workers, not decisions. Continue a verified
+AI recording with `--prefix-input` and the same content and settings. After
+frame 2,640, checkpoint previews worked for the pilot; retry any divergence
+with replay previews in a fresh trial. Inspect the **complete** route from
+power-on. A menu-only prefix does not count as a game.
+
+For project trials when checkpoint previews are stable, set `MODE`, `CASE`,
+a fresh `TRIAL` name and `DECISION_URL` locally:
 
 ```sh
 mise run lab -- --local retroflux.local.toml suite generate --mode "$MODE" \
@@ -50,15 +93,32 @@ mise run lab -- --local retroflux.local.toml suite inspect --trial "$TRIAL"
 Watch the replay and record the observed event and frame. Retry menu-only
 runs in a fresh trial. Freeze only after review, then replay offline on the
 reference. Freezing does not promote a trial; follow the
-[project workflow](https://github.com/nchapman/retroflux/blob/19eada9736986bad05ca0400e7838cba22669ae2/docs/projects.md#prepare-a-new-trial)
+[project workflow](https://github.com/nchapman/retroflux/blob/b7f3b5d229bfaa876a7c912f379677645ccb850d/docs/projects.md#prepare-a-new-trial)
 to install and pin the reviewed inputs.
 
 ## Verify
 
-Configure `retroflux.toml` and keep actual inputs and locks in `.retroflux/`.
-From the project root, `mise run lab -- suite list` starts empty. Once you
-have public plans and pins, run `mise run doctor:public` to validate them.
-This checks no private data and fails if no suites are configured.
+Implementation agents use frozen inputs, **not generation**. The release
+target is 20 NTSC-U single-disc games. Expected suite IDs: `ntsc`.
+Check `mise run lab -- suite list` and `mise run doctor:public`. An empty
+project or missing manifest means the handoff is incomplete. Do not turn
+a pilot into a passing release gate by itself.
+
+For each suite, obtain the matching private bundle from the recording owner:
+
+```text
+.retroflux/gameplay/<suite>/
+  lock.json
+  recordings/<case>.rfr
+  roms/<exact content name from plan>
+```
+
+The `roms` directory can link to the authorized collection for that mode.
+A content root in local configuration does not substitute for the recorded
+workspace. Keep filenames, recording checksums and lock bytes intact. Check
+the public plan and lock against `suites/gameplay/acceptance/<suite>.sha256`
+from the project root with `shasum -a 256 -c`. Stop on any difference.
+Never repair a missing private input by changing a pin.
 
 For acceptance, review the trusted paths in `retroflux.local.toml` first.
 The following local checks require real pins, private inputs and trusted
@@ -68,8 +128,19 @@ the release export and executes both cores for frozen acceptance replay.
 ```sh
 mise run build:export
 mise run doctor
+mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case crash-bandicoot
 mise run verify
+mise run lab -- --local retroflux.local.toml suite transitions --group acceptance
 ```
+
+Run transitions **after** complete gameplay parity. Check per-probe
+counts, not only exit status: reset and full-context replay must cover
+every route. The project sets host-owned saves and checks `system,save`
+on restore and during replay. For suites with measured save coverage and
+a configured save minimum, run `mise run lab -- --local retroflux.local.toml suite saves --suite NAME`
+and require the write, state ownership and cold restart to be exercised.
+If frozen gameplay never writes a save, use a separate authorized persistence
+fixture and report that gap; do not relabel skipped probes as successes.
 
 No synthetic route counts as game coverage. Keep setup instructions,
 measured results and resolved investigations separate.

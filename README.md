@@ -2,7 +2,7 @@
 
 Level 0: a synthetic moving bar and stereo tone, not a system emulator.
 `src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/19eada9736986bad05ca0400e7838cba22669ae2/CORE_SDK.md),
+[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b7f3b5d229bfaa876a7c912f379677645ccb850d/CORE_SDK.md),
 and `libretro/` exports the same implementation. No ROM or reference required.
 
 Install mise and a C compiler/linker (on Linux also install `pkg-config`,

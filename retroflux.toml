@@ -4,17 +4,24 @@ version = 1
 name = "retroflux-psx"
 system = "Sony PlayStation (PSX)"
 
-# Enable after selecting a trusted reference binary and reviewing its digest.
-# [reference]
-# name = "beetle-psx-libretro"
-# sha256 = "<64 lowercase hex digits>"
+[transitions]
+host_owned_saves = true
+replay_memory = ["system", "save"]
+replay_length = 60
 
-# [modes.default]
-# presets = "suites/gameplay/presets/default.json"
+[reference]
+name = "beetle-psx-libretro"
+revision = "0.9.44.1 0e58788"
+sha256 = "534feef47358eeff193f8c257c0140b306120b52f9f5a5633af40e1ca4f98986"
 
-# [suites.default]
-# mode = "default"
-# group = "acceptance"
-# plan = "suites/gameplay/acceptance/default.json"
-# workspace = "gameplay/default"
-# pins = "suites/gameplay/acceptance/default.sha256"
+[modes.ntsc]
+content = "PS"
+presets = "suites/gameplay/presets/ntsc.json"
+player = "model"
+
+[suites.ntsc]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/ntsc.json"
+pins = "suites/gameplay/acceptance/ntsc.sha256"
+workspace = "gameplay/ntsc"

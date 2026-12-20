@@ -1,0 +1,572 @@
+{
+  "version": 1,
+  "firmware": {
+    "scph5501.bin": {
+      "size": 524288,
+      "blake3": "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805"
+    }
+  },
+  "reference_options": [
+    "beetle_psx_cpu_freq_scale=100%",
+    "beetle_psx_enable_8mb_ram=disabled",
+    "beetle_psx_gpu_overclock=1x(native)",
+    "beetle_psx_gte_overclock=disabled",
+    "beetle_psx_cd_access_method=sync",
+    "beetle_psx_cd_fastload=2x(native)",
+    "beetle_psx_skip_bios=disabled",
+    "beetle_psx_override_bios=disabled",
+    "beetle_psx_region=ntsc-u",
+    "beetle_psx_internal_resolution=1x(native)",
+    "beetle_psx_dither_mode=1x(native)",
+    "beetle_psx_pgxp_mode=disabled",
+    "beetle_psx_pgxp_2d_tol=disabled",
+    "beetle_psx_pgxp_nclip=disabled",
+    "beetle_psx_pgxp_texture=disabled",
+    "beetle_psx_pgxp_depth_buffer=disabled",
+    "beetle_psx_display_internal_fps=disabled",
+    "beetle_psx_display_osd=enabled",
+    "beetle_psx_analog_calibration=disabled",
+    "beetle_psx_analog_toggle=disabled",
+    "beetle_psx_analog_toggle_combo=l1+r1+select",
+    "beetle_psx_analog_toggle_hold=1",
+    "beetle_psx_enable_multitap_port1=disabled",
+    "beetle_psx_enable_multitap_port2=disabled",
+    "beetle_psx_gun_input_mode=lightgun",
+    "beetle_psx_gun_cursor=cross",
+    "beetle_psx_crosshair_color_p1=red",
+    "beetle_psx_crosshair_color_p2=blue",
+    "beetle_psx_mouse_sensitivity=100%",
+    "beetle_psx_negcon_response=linear",
+    "beetle_psx_negcon_deadzone=0%",
+    "beetle_psx_use_mednafen_memcard0_method=libretro",
+    "beetle_psx_enable_memcard1=disabled",
+    "beetle_psx_shared_memory_cards=disabled",
+    "beetle_psx_memcard_left_index=0",
+    "beetle_psx_memcard_right_index=1",
+    "beetle_psx_line_render=disabled",
+    "beetle_psx_widescreen_hint=disabled",
+    "beetle_psx_widescreen_mode_type=auto",
+    "beetle_psx_spu_silent_voice=disabled",
+    "beetle_psx_cpu_dynarec=disabled",
+    "beetle_psx_dynarec_invalidate=full",
+    "beetle_psx_dynarec_op_cycles=2",
+    "beetle_psx_dynarec_eventcycles=128",
+    "beetle_psx_dynarec_spu_samples=1",
+    "beetle_psx_dynarec_spgp_opt=disabled",
+    "beetle_psx_compatibility_settings=enabled",
+    "beetle_psx_core_timing_fps=auto_toggle",
+    "beetle_psx_deinterlacer=weave",
+    "beetle_psx_frame_duping=disabled",
+    "beetle_psx_pal_video_timing_override=disabled",
+    "beetle_psx_aspect_ratio=corrected",
+    "beetle_psx_crop_overscan=smart",
+    "beetle_psx_image_crop=disabled",
+    "beetle_psx_image_offset=disabled",
+    "beetle_psx_initial_scanline=0",
+    "beetle_psx_last_scanline=239",
+    "beetle_psx_initial_scanline_pal=0",
+    "beetle_psx_last_scanline_pal=287"
+  ],
+  "cases": [
+    {
+      "id": "crash-bandicoot",
+      "single_pad": true,
+      "content": "roms/Crash Bandicoot (USA).chd",
+      "recording": "recordings/crash-bandicoot.rfr",
+      "goal": "Play Crash Bandicoot. At title select START with B (Cross). When island map says N. SANITY BEACH at the top, PRESS B (Cross) immediately to enter the first level, release with idle and try B again if still on the map. Do NOT wait on that map, it is a level selection screen. When Crash is on the sandy beach, run UP away from camera, jump with up+b, spin with up+y. Never pause during action.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up+b",
+        "up+y"
+      ],
+      "decisions": 82,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": true,
+      "milestones": [
+        {
+          "frame": 4200,
+          "label": "Crash has passed the first crates and is airborne on N. Sanity Beach."
+        },
+        {
+          "frame": 4680,
+          "label": "Crash respawns beside the opening crates after losing a life."
+        }
+      ]
+    },
+    {
+      "id": "tekken2",
+      "single_pad": true,
+      "content": "roms/Tekken 2 (USA) (Rev 1).chd",
+      "recording": "recordings/tekken2.rfr",
+      "goal": "Play Tekken 2. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Choose Arcade, select fighter, move right and attack. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "y",
+        "right+a"
+      ],
+      "decisions": 78,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3060,
+          "label": "Jun closes in on Jack-2 in Stage 1; Jack-2 falls back onto the pavement."
+        }
+      ]
+    },
+    {
+      "id": "bloodyroar",
+      "single_pad": true,
+      "content": "roms/Bloody Roar (USA).chd",
+      "recording": "recordings/bloodyroar.rfr",
+      "goal": "Play Bloody Roar. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Arcade mode, choose default fighter, approach and attack. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "right+y",
+        "a"
+      ],
+      "decisions": 78,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3180,
+          "label": "Yugo reaches Alice with an extended punch in the fenced Stage 1 arena."
+        }
+      ]
+    },
+    {
+      "id": "tekken3",
+      "single_pad": true,
+      "content": "roms/Tekken 3 (USA).chd",
+      "recording": "recordings/tekken3.rfr",
+      "goal": "Play Tekken 3. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Choose Arcade and a fighter, close in and strike repeatedly. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "right+b"
+      ],
+      "decisions": 78,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3600,
+          "label": "Xiaoyu advances into close range of Yoshimitsu in Round 1 on the forest stage."
+        }
+      ]
+    },
+    {
+      "id": "rtype",
+      "single_pad": true,
+      "content": "roms/R-Type Delta (USA).chd",
+      "recording": "recordings/rtype.rfr",
+      "goal": "Play R-Type Delta. Skip the intro movie with Start then fly up and down shooting enemies with B (Cross). Never pause in the stage.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "y",
+        "right+b",
+        "up+b",
+        "down+b"
+      ],
+      "decisions": 104,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5940,
+          "label": "The ship has climbed to the top of the city playfield as a wave of pink enemies enters in 1st Contact."
+        }
+      ]
+    },
+    {
+      "id": "einhander",
+      "single_pad": true,
+      "content": "roms/Einhaender (USA).chd",
+      "recording": "recordings/einhander.rfr",
+      "goal": "Play Einhaender. Fly UP and DOWN to dodge and shoot the enemy fighters using B (Cross) and Y (Square).",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "y",
+        "up+b",
+        "down+b"
+      ],
+      "decisions": 91,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 4920,
+          "label": "The fighter climbs above an enemy formation toward the upper left of the city corridor; the score reads 200."
+        }
+      ]
+    },
+    {
+      "id": "thps",
+      "single_pad": true,
+      "content": "roms/Tony Hawk's Pro Skater (USA).chd",
+      "recording": "recordings/thps.rfr",
+      "goal": "Play Tony Hawk's Pro Skater. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Choose Single Session, default skater and warehouse. Skate and do tricks. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up+b",
+        "up+y"
+      ],
+      "decisions": 85,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 4860,
+          "label": "The skater breaks the first warehouse box and the HUD displays 1 OF 5 BOXES."
+        }
+      ]
+    },
+    {
+      "id": "megamanx4",
+      "single_pad": true,
+      "content": "roms/Mega Man X4 (USA).chd",
+      "recording": "recordings/megamanx4.rfr",
+      "goal": "Play Mega Man X4 as Zero. Press Start to skip dialogue, or alternate B and idle for text. Once the stage starts move right, attack with Right+Y and jump with Right+B. Do not pause.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "right+y",
+        "right+b"
+      ],
+      "decisions": 113,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5640,
+          "label": "Zero advances right in Sky Lagoon toward the round enemy as flying enemies enter from above."
+        }
+      ]
+    },
+    {
+      "id": "gdarius",
+      "single_pad": true,
+      "content": "roms/G. Darius (USA).chd",
+      "recording": "recordings/gdarius.rfr",
+      "goal": "Play G. Darius. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Begin a one player game, shoot enemies and avoid hazards. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up+b",
+        "down+b",
+        "y"
+      ],
+      "decisions": 78,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3480,
+          "label": "The 1P ship fires a line of yellow shots across the hillside at the first wave in Green Globe."
+        }
+      ]
+    },
+    {
+      "id": "darkstalkers",
+      "single_pad": true,
+      "content": "roms/Darkstalkers 3 (USA).chd",
+      "recording": "recordings/darkstalkers.rfr",
+      "goal": "Play Darkstalkers 3. Confirm Demitri with Y (Square) and B (Cross) separated by idle. Approach and attack with right+A and Y.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "y",
+        "right+a"
+      ],
+      "decisions": 108,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 6240,
+          "label": "FIRST ATTACK appears as Demitri closes on the opposing fighter beneath the tower."
+        }
+      ]
+    },
+    {
+      "id": "wipeout",
+      "single_pad": true,
+      "content": "roms/WipEout (USA).chd",
+      "recording": "recordings/wipeout.rfr",
+      "goal": "Play Wipeout. Resume with B after a pause. Accelerate with B held. Steer with Left+B or Right+B. Avoid Start which pauses the race.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "left+b",
+        "right+b",
+        "y"
+      ],
+      "decisions": 90,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 4800,
+          "label": "The racer accelerates past the FEISAR banner into the first left bend in eighth place on lap one."
+        }
+      ]
+    },
+    {
+      "id": "jetmoto",
+      "single_pad": true,
+      "content": "roms/Jet Moto (USA).chd",
+      "recording": "recordings/jetmoto.rfr",
+      "goal": "Play Jet Moto. Start to skip movies and begin, B (Cross) to confirm. Release with idle between presses. Choose single race and default rider. Race using B and steer. Do not pause during gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "left+b",
+        "right+b"
+      ],
+      "decisions": 87,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5100,
+          "label": "The rider emerges from the tunnel onto open water beside the yellow buoys on lap one of Joyride."
+        }
+      ]
+    },
+    {
+      "id": "raycrisis",
+      "single_pad": true,
+      "content": "roms/RayCrisis - Series Termination (USA).chd",
+      "recording": "recordings/raycrisis.rfr",
+      "goal": "Play RayCrisis. Steer left and right, shoot enemies with B (Cross) and lock on with Y.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "left+b",
+        "right+b",
+        "y"
+      ],
+      "decisions": 101,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5940,
+          "label": "The player ship fires blue shots up the right side as green beams cross the enemy wave over the city."
+        }
+      ]
+    },
+    {
+      "id": "alphathree",
+      "single_pad": true,
+      "content": "roms/Street Fighter Alpha 3 (USA).chd",
+      "recording": "recordings/alphathree.rfr",
+      "goal": "Play Street Fighter Alpha 3 as E. Honda. Move in toward Guy, strike with Right+A and Y repeatedly.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "y",
+        "right+a"
+      ],
+      "decisions": 100,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5760,
+          "label": "Guy strikes E. Honda from the left with an orange impact flash in the first round."
+        }
+      ]
+    },
+    {
+      "id": "twisted",
+      "single_pad": true,
+      "content": "roms/Twisted Metal 2 (USA).chd",
+      "recording": "recordings/twisted.rfr",
+      "goal": "Play Twisted Metal 2. PRESS B (Cross) now on the rotating Roadkill car selection to choose it and start. Drive with Up and fire with R. Do not pause.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up",
+        "up+b",
+        "r"
+      ],
+      "decisions": 113,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 6240,
+          "label": "Roadkill drives off the grass into the concrete channel in Los Angeles; the target switches to Sweet Tooth."
+        }
+      ]
+    },
+    {
+      "id": "devildice",
+      "single_pad": true,
+      "content": "roms/Devil Dice (USA).chd",
+      "recording": "recordings/devildice.rfr",
+      "goal": "Play Devil Dice. Choose the default one player mode pressing Start and B (Cross) to confirm. Move the character up and right to roll dice. Do not pause in gameplay.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up",
+        "right"
+      ],
+      "decisions": 84,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3000,
+          "label": "The red character runs right from the center across the tops of the dice on the Level 01 board."
+        }
+      ]
+    },
+    {
+      "id": "klonoa",
+      "single_pad": true,
+      "content": "roms/Klonoa - Door to Phantomile (USA).chd",
+      "recording": "recordings/klonoa.rfr",
+      "goal": "Play Klonoa. Confirm screen position with B (Cross). On options bottom row press Right until END is selected, then B. Skip dialogue and movies with Start. Walk right, jump with Right+Y for Type C controls.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "right+b",
+        "right+y"
+      ],
+      "decisions": 120,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 6360,
+          "label": "Klonoa advances along the white fence to meet a red enemy in Vision 1-1, The Beginnings of Gale."
+        }
+      ]
+    },
+    {
+      "id": "driller",
+      "single_pad": true,
+      "content": "roms/Mr. Driller (USA).chd",
+      "recording": "recordings/driller.rfr",
+      "goal": "Play Mr. Driller. Drill straight DOWN with Down+B (Cross), then Down+Y (Square). Alternate these to dig as deep as possible through the center column. Air is running out!",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "down+b",
+        "right+b",
+        "y",
+        "down+y"
+      ],
+      "decisions": 92,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 5280,
+          "label": "The driller descends the right edge of the field to depth 10 m and the score reaches 20."
+        }
+      ]
+    },
+    {
+      "id": "tekken",
+      "single_pad": true,
+      "content": "roms/Tekken (USA).chd",
+      "recording": "recordings/tekken.rfr",
+      "goal": "Play Tekken. Press Start to skip intros. Choose Arcade, confirm character with B (Cross), release with idle between presses. Move in and punch with Right+Y in the fight. Do not pause.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "right",
+        "right+y"
+      ],
+      "decisions": 78,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 3180,
+          "label": "Kazuya closes on Michelle on the stadium field; a green impact flash appears between them in Round 1."
+        }
+      ]
+    },
+    {
+      "id": "spyro",
+      "single_pad": true,
+      "content": "roms/Spyro the Dragon (USA).chd",
+      "recording": "recordings/spyro.rfr",
+      "goal": "Play Spyro the Dragon in Artisans. Nestor has just flown off. Run forward across the grass, jump using Up+B and charge enemies using Up+Y.",
+      "choices": [
+        "idle",
+        "start",
+        "b",
+        "up",
+        "up+b",
+        "up+y"
+      ],
+      "decisions": 128,
+      "hold": 60,
+      "compare": "video,audio,av,system,save",
+      "fast": false,
+      "milestones": [
+        {
+          "frame": 7380,
+          "label": "Spyro jumps beside the path toward a green enemy in Artisans; the gem counter shows 2."
+        }
+      ]
+    }
+  ]
+}
