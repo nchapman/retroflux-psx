@@ -24,6 +24,11 @@ pub trait Bus {
     fn read(&mut self, address: u32, width: u32) -> u32;
     /// Write the low `width` bytes in one transaction.
     fn write(&mut self, address: u32, width: u32, value: u32);
+    /// RAM store with pre-translation provenance for physical byte watches.
+    #[cfg(feature = "diagnostics")]
+    fn write_ram(&mut self, physical: u32, _logical: u32, _pc: u32, width: u32, value: u32) {
+        self.write(physical, width, value);
+    }
 }
 
 #[derive(Clone, Copy)]

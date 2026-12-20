@@ -14,6 +14,8 @@ pub(super) struct Devices {
     pub mdec: Mdec,
     pub spu: Spu,
     pub cd: Drive,
+    #[cfg(feature = "diagnostics")]
+    pub watch: Option<retroflux_trace::watch::Watch>,
 }
 
 impl Devices {
@@ -24,7 +26,39 @@ impl Devices {
             mdec: Mdec::default(),
             spu: Spu::default(),
             cd: Drive::default(),
+            #[cfg(feature = "diagnostics")]
+            watch: None,
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub fn write_ram(
+        &mut self,
+        physical: u32,
+        logical: u32,
+        pc: Option<u32>,
+        width: u32,
+        value: u32,
+    ) {
+        let Some(watch) = self.watch.as_mut() else {
+            return self.memory.write(physical, width, value);
+        };
+        let target = watch.target();
+        let base = u64::from(physical & 0x1f_ffff);
+        let lane = target.offset.wrapping_sub(base);
+        if lane >= u64::from(width) {
+            return self.memory.write(physical, width, value);
+        }
+        let before = self.memory.ram()[target.offset as usize];
+        self.memory.write(physical, width, value);
+        let after = self.memory.ram()[target.offset as usize];
+        watch.store(
+            target,
+            u64::from(logical) + lane,
+            pc.map(u64::from),
+            before,
+            after,
+        );
     }
 
     pub fn read_spu(&mut self, address: u32, width: u32) -> u32 {
@@ -49,7 +83,10 @@ impl DmaBus for Devices {
         self.memory.read(address, 4)
     }
     fn ram_write(&mut self, address: u32, value: u32) {
-        self.memory.write(address, 4, value)
+        #[cfg(feature = "diagnostics")]
+        self.write_ram(address, address, None, 4, value);
+        #[cfg(not(feature = "diagnostics"))]
+        self.memory.write(address, 4, value);
     }
     fn mdec_can_write(&self) -> bool {
         self.mdec.dma_can_write()

@@ -205,6 +205,10 @@ impl Cpu {
             self.cache.control = value & !0x440;
         } else {
             let address = physical(start);
+            #[cfg(feature = "diagnostics")]
+            if address < 0x80_0000 {
+                return bus.write_ram(address, start, self.pc, width, value);
+            }
             if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
                 bus.synchronize(self.cycles);
             }

@@ -14,12 +14,14 @@ retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev =
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "GPL-2.0-or-later"
 
 [package]
 name = "retroflux-psx"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lib]
 name = "native_retroflux_psx"

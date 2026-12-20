@@ -84,6 +84,11 @@ impl System {
         bus.dma_elapsed = 0;
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn watch(&mut self) -> &mut Option<retroflux_trace::watch::Watch> {
+        &mut self.bus.devices.watch
+    }
+
     /// Non-consuming CPU inspection.
     pub fn cpu(&self) -> &Cpu {
         &self.cpu
@@ -251,6 +256,15 @@ struct CpuPort<'a> {
 }
 
 impl Bus for CpuPort<'_> {
+    #[cfg(feature = "diagnostics")]
+    fn write_ram(&mut self, physical: u32, logical: u32, pc: u32, width: u32, value: u32) {
+        if self.result.is_ok() {
+            self.bus
+                .devices
+                .write_ram(physical, logical, Some(pc), width, value);
+        }
+    }
+
     fn synchronize(&mut self, cycle: u64) {
         self.accessed = true;
         if self.result.is_ok() {
@@ -315,6 +329,37 @@ impl SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn watch_follows_mirrored_cpu_and_dma_store_lanes_without_affecting_state() {
+        use crate::dma::DmaBus;
+        use retroflux_trace::watch::Watch;
+        // lui t0, 8020; ori t1, zero, abcd; sw t1, 0(t0)
+        let program = [0x3c08_8020, 0x3409_abcd, 0xad09_0000];
+        let mut machine = System::from_memory(Memory::with_program(&program));
+        let mut watch = Watch::new(retroflux_sdk::Location {
+            region: "system",
+            offset: 1,
+        });
+        watch.begin_frame();
+        *machine.watch() = Some(watch);
+        for _ in program {
+            machine.step().unwrap();
+        }
+        let store = machine.watch().unwrap().last_store().unwrap();
+        assert_eq!(
+            (store.address, store.pc, store.before, store.after),
+            (0x8020_0001, Some(0xbfc0_0008), 0, 0xab)
+        );
+        machine.bus.devices.ram_write(0, 0x5500);
+        let store = machine.watch().take().unwrap().last_store().unwrap();
+        assert_eq!(
+            (store.address, store.pc, store.before, store.after),
+            (1, None, 0xab, 0x55)
+        );
+        assert_eq!(machine.ram()[1], 0x55);
+    }
 
     #[test]
     fn deadline_batches_match_single_issue_through_timer_and_audio_edges() {

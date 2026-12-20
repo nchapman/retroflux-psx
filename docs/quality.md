@@ -1,9 +1,19 @@
 # Checking retroflux-psx
 
-The starter machine in `src/machine.rs` generates a moving bar. The SDK
-adapter in `src/lib.rs` owns host callbacks; `libretro/` exports it. Replace
-the fixture and the no-content benchmark together. Document the CPU, bus,
-clock, cartridge, state codec and option owners as you add them.
+The [SDK adapter](../src/lib.rs) handles media, firmware and host callbacks.
+The [libretro export](../libretro/src/lib.rs) wraps that adapter. Both use
+[System](../src/system.rs) for console execution, device scheduling and
+machine states. The [CHD reader](../src/media.rs) supplies sectors; the
+[CD controller](../src/cd.rs) handles guest-visible timing. See the
+[local SDK prerequisite](../README.md#building-locally) before building.
+
+## RAM diagnostics
+
+With `--features diagnostics`, the SDK's observed step accepts a Retroflux
+`Watch` targeting a physical byte in `system` RAM. CPU writes preserve the
+logical alias and instruction PC. DMA writes report the RAM address without
+a CPU PC. The watch observes committed bytes, including unchanged stores;
+it is not part of the saved machine or the normal export.
 
 ## Public checks
 
@@ -25,64 +35,67 @@ window and at the first event that must stop it.
   unpublished packages, including this workspace and the pinned SDK. Review
   those manually and resolve distribution rights separately.
 
-## Comparing throughput
+## Opt-in BIOS tests
 
-From the root of a trusted Git checkout with a committed lockfile:
+`mise run check` includes all-feature workspace tests but skips ignored tests.
+The public [headless tests](../tests/headless.rs) cover missing or invalid
+firmware and reject no-content and byte-backed loads. To exercise a real boot,
+set `PSX_CHD` and `PSX_BIOS` in your private shell to absolute paths to a
+supported US disc and the pinned `scph5501.bin`. From the workspace root:
+
+```sh
+cargo test --release --locked -p retroflux-psx --test headless --features profile -- --ignored
+cargo test --release --locked -p retroflux-psx-libretro -- --ignored
+```
+
+The first compares native output with direct machine execution and checks
+card ownership, restore, reset and counters. The [export test](../libretro/src/parity.rs)
+compares the two adapters and exercises cross-restore at load and around a
+BIOS display mode change. Neither compares against Beetle PSX.
+
+The lower-level [system tests](../src/system.rs) instead read the BIOS from
+`firmware/scph5501.bin` in the workspace, **not** `PSX_BIOS`. The RAM test
+needs only that file. The disc test uses `PSX_DISC` and defaults to two frames;
+set `PSX_FRAMES` for a longer run with checkpoint replay at selected frames.
+
+```sh
+cargo test --release --locked -p retroflux-psx --lib boot_rom_initializes_ram -- --ignored
+PSX_DISC="$PSX_CHD" PSX_FRAMES=120 cargo test --release --locked -p retroflux-psx --lib boot_disc -- --ignored
+```
+
+## Comparing boot throughput
+
+Keep `PSX_CHD` and `PSX_BIOS` set to the same private files for both runs.
+The [native benchmark](../examples/bench.rs) times the first 120 frames
+without pad input or warm-up, excluding load time. It reports per-frame
+percentiles and the slowest individual frame. A fresh untimed pass hashes
+video, audio, AV parameters and final system and save RAM, not a full state.
 
 ```sh
 mise run bench:native
 mise run bench:compare -- HEAD --pairs 4 --json
 ```
 
-This executes both revisions. Use Python 3, Git and tar on an idle machine.
-The [driver](../tools/bench_compare.py) builds the same current
-[probe](../examples/bench.rs) against the selected commit and worktree
-in separate release directories. It alternates order and reports the median
-paired change (negative is faster). Each process warms up for 30 steps and
-times 600 more with counting sinks. A fresh, untimed pass digests AV
-configuration, frames, audio, final machine state and persistent memory.
-Case order, step counts and digests must agree across trials. Check p95,
-p99 and the slowest 60-step window as well as throughput. Profile a slow
-window before optimizing; compare the optimized path with a simple stepper
-at boundary cases. A matching digest is not a hardware correctness test.
+The [comparison driver](../tools/bench_compare.py) needs Python 3, Git and
+tar. It executes both revisions, so choose a trusted base with a compatible
+`examples/common` and committed lockfile. It copies the current `bench.rs`
+into the base, builds separate release binaries and alternates trial order.
+Frame counts and digests must agree. A negative median paired change means
+less elapsed time. This checks repeatability, not hardware accuracy. The probe
+accepts no `--workload`; Lab's `bench:suite` workload v1 cannot supply the BIOS.
 
-## Profiling without release overhead
+## Profiling boot work
 
-The [synthetic profile example](../examples/profile.rs) uses separate
-release builds to time steps and count work. Generate a capture with no ROM:
+With the same environment, collect [per-frame counters](../src/profile.rs)
+separately from timing. Keep the output private:
 
 ```sh
-mise run lock
 umask 077
 mkdir -p target
-cargo run --release --locked --example profile > target/timing.json
-cargo run --release --locked --example profile --features profile -- target/timing.json > target/capture.json
+cargo run --release --locked --example profile --features profile > target/boot.jsonl
 ```
 
-Render the capture with the pinned Lab:
-
-```sh
-mise run lab -- profile report --input target/capture.json --output target/report.json --html target/profile.html
-```
-
-Open the HTML locally. This single synthetic trial demonstrates the format,
-not a performance claim. For a real core, keep a small set of counters at
-actual CPU, video, audio and scheduling events. Count zeroes and drain once
-per host step; keep the hooks and storage behind `#[cfg(feature = "profile")]`.
-Normal exports must not enable `profile`. Use frozen routes for performance
-comparisons, keep captures private, and treat work counts as leads, not time.
-
-## Extending the fixture
-
-- The [adapter](../src/lib.rs) decodes and validates the one-byte column
-  before committing it. Pin exact bytes, reject invalid values, and replay
-  after a checkpoint as in [the headless tests](../tests/headless.rs).
-  Keep host-owned battery data out of snapshots.
-- `mise run test` also enables `diagnostics`. The display watch records
-  one real store per step. For a CPU, observe at the bus, resolve physical
-  aliases at access time, and leave unknown instruction PCs absent. Keep
-  `retroflux-trace` optional; never ship a diagnostic build as the export.
-- The no-content probe rejects cartridge inputs. When the core can load a
-  cartridge, add `--workload` to the probe with the [bounded reader](https://github.com/nchapman/retroflux/blob/b7f3b5d229bfaa876a7c912f379677645ccb850d/docs/native-workloads.md).
-  Supply a bounded ZIP resolver matching Lab. Use `bench:suite` on frozen,
-  verified routes for gameplay timing. Never commit workload JSON.
+The [profile example](../examples/profile.rs) emits 120 JSON lines, each
+with a one-based `frame` and `counts` for `video.frames`, `cpu.cycles` and
+`audio.samples` (stereo pairs). These are work counts, not wall-clock times
+or a Lab `profile report` capture. Leave `profile` off for normal exports.

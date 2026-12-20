@@ -1,5 +1,6 @@
 /target/
 .retroflux/
+/.pi/
 retroflux.local.toml
 mise.local.toml
 .env

@@ -167,10 +167,13 @@ impl Emulator for Core {
         frame.copy_save_ram_into(self.system.card_mut())?;
         #[cfg(feature = "profile")]
         let start = self.system.cpu().cycles();
+        // Beetle applies the previous frame's timing at retro_run entry,
+        // but the crop window follows this frame's display writes.
+        let (_, interlaced) = self.system.display_timing();
         self.system.run_frame(buttons(frame.joypad(0)))?;
         frame.copy_save_ram_from(self.system.card())?;
         let (pixels, width, height) = self.system.frame();
-        let (clocks, interlaced) = self.system.display_timing();
+        let (clocks, _) = self.system.display_timing();
         let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
         if next != self.av {
             if !frame.configure(next) {
@@ -190,6 +193,25 @@ impl Emulator for Core {
 
     fn reset(&mut self) {
         self.system.reset();
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
+    fn run_observed(
+        &mut self,
+        frame: &mut FrameContext<'_>,
+        watch: &mut retroflux_trace::watch::Watch,
+    ) -> Result<Step, CoreError> {
+        let target = watch.target();
+        if target.region != "system" || target.offset >= self.system.ram().len() as u64 {
+            return Err("expected a physical system RAM byte".into());
+        }
+        watch.begin_frame();
+        *self.system.watch() = Some(*watch);
+        let result = self.run_frame(frame);
+        *watch = self.system.watch().take().ok_or("missing system watch")?;
+        result
     }
 }
 

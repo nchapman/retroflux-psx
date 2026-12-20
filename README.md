@@ -1,62 +1,77 @@
 # retroflux-psx
 
-Level 0: a synthetic moving bar and stereo tone, not a system emulator.
-`src/machine.rs` owns deterministic state, `src/lib.rs` adapts it to the
-[Retroflux SDK](https://github.com/nchapman/retroflux/blob/b7f3b5d229bfaa876a7c912f379677645ccb850d/CORE_SDK.md),
-and `libretro/` exports the same implementation. No ROM or reference required.
+**Incomplete Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
+and [libretro export](libretro/) run the same [PlayStation machine](src/system.rs).
+The port executes BIOS code and produces video and stereo audio, but gameplay
+compatibility and parity with the pinned software reference are not established.
 
-Install mise and a C compiler/linker (on Linux also install `pkg-config`,
-`libasound2-dev` and `libudev-dev`). Review `mise.toml`, then run:
+The target is single-disc NTSC-U with full BIOS boot, an interpreter, stock
+clocks and disc speed, 1× software rendering, a digital pad on port 1, port 2
+disconnected and one memory card in slot 1. Other regions, analog controllers,
+disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
+[acceptance requirements](ROADMAP.md).
+
+Loading requires both:
+
+- A full path to a self-contained CHD v5 CD image (raw Mode 2 and audio
+  tracks). No byte-backed or no-content launch is supported.
+- The pinned US `scph5501.bin` (512 KiB, checked by name, size and BLAKE3).
+  Supply it separately to the SDK or in the libretro system directory.
+
+The core exposes 2 MiB of system RAM and 128 KiB of card save RAM. Machine
+states are separate from host-managed card data. Restore both to replay a
+checkpoint with its original card.
+
+## Building locally
+
+**The SDK pin `b5cae4e` is unpublished.** It is a local commit in the sibling
+`../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
+it must already have the revision cached or be configured to fetch it from
+that checkout. A fresh fetch from the public URL alone is insufficient.
+[Lab](tools/lab.sh) remains pinned separately to `b7f3b5d`; the wrapper builds
+and caches it on first use unless `RETROFLUX_LAB` selects a trusted executable.
+
+With that SDK available, install mise and a C compiler/linker (on Linux also
+install `pkg-config`, `libasound2-dev` and `libudev-dev`). Review `mise.toml`
+before trusting it. The following needs no BIOS, disc or reference core:
 
 ```sh
 mise trust
 mise install
-mise tasks
 mise run check
 mise run build:export
 ```
 
-Run `mise run lab -- suite list` to see gameplay suites. The first Lab run
-builds the pinned release with Cargo and caches it across projects. No global
-install or sibling checkout is needed. For a trusted development build, set
-`RETROFLUX_LAB` to its executable path.
-
-The first check resolves dependencies. Commit the resulting `Cargo.lock`.
-See [quality checks](docs/quality.md) for coverage, dependency audits,
-advisory lints and ROM-free benchmark comparisons.
-`mise run build:export` builds the locked workspace in release mode. Try the
-export with the Retroflux frontend on PATH (Linux: use `.so`):
-
-```sh
-retroflux run --core target/release/libretroflux_psx_libretro.dylib --headless --frames 60
-```
-
-Exercise the built library and generate its RetroArch metadata with the
-pinned Lab (Linux: use `.so`):
+Generate RetroArch metadata from the trusted release library (use `.so` on
+Linux). Lab executes native code in-process to read the exported name,
+version, extensions and full-path flag. This does not boot a game.
 
 ```sh
 core=target/release/libretroflux_psx_libretro.dylib
-mise run lab -- conformance --core "$core"
 mise run lab -- core-info --core "$core" --metadata libretro/core-info.toml --output-dir target
+cat target/retroflux_psx_libretro.info
 ```
 
-Update the declarations as your core changes. These commands execute native
-code in-process and do not qualify a release or prove RetroArch support.
+## Verification
 
-Read [PLAN.md](PLAN.md) and [ROADMAP.md](ROADMAP.md) before implementing devices.
-Once suites are configured, `mise run doctor:public` checks public plans and
-pins without local files. CI skips this step while there are no suites; the
-task itself fails on an empty project. Neither CI nor `check` proves parity.
+See [quality checks](docs/quality.md) for opt-in BIOS tests, native/export
+cross-restore, boot benchmarks and profiling. Lab's standalone `conformance`
+uses an empty system directory, so even with `--content` it cannot supply the
+required BIOS. Metadata generation is not a conformance test.
 
-For acceptance, copy `retroflux.local.example.toml` to `retroflux.local.toml`
-and review every path before authorizing it. After `build:export`, run
-`mise run doctor` to check local readiness without loading cores.
-`mise run verify` rebuilds the candidate and runs all frozen acceptance suites.
-Keep binaries, firmware, content, saves, recordings and credentials private.
-Loading a core runs native code; use only trusted libraries.
-See [gameplay verification](suites/gameplay/README.md) for project commands.
+`mise run doctor:public` checks public plans and pins. For private replay,
+follow the [gameplay guide](suites/gameplay/README.md). Review every path in
+your untracked `retroflux.local.toml` against the example before authorizing
+native code. After `build:export`, `mise run doctor` checks local readiness;
+`mise run verify` rebuilds and replays the acceptance suites. Only a full
+comparison on every required channel can establish gameplay parity.
 
-`NOTICE-Retroflux` covers the Retroflux starter material, not your emulator.
-Choose and document a license for your work separately. Review dependencies,
-reference provenance and redistribution rights before copying or publishing
-anything. Both packages start with publishing disabled.
+Keep firmware, disc images, saves, recordings, binaries, captures, local
+paths and credentials private. No firmware or games are supplied.
+
+## License
+
+The emulator port is **GPL-2.0-or-later**. See [COPYING](COPYING) and
+[NOTICE-Beetle](NOTICE-Beetle) for the license and pinned upstream provenance.
+[NOTICE-Retroflux](NOTICE-Retroflux) covers the original starter material
+separately.
