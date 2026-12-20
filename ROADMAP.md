@@ -2,10 +2,12 @@
 
 [Architecture](PLAN.md) · [Required Lab and replay guide](suites/gameplay/README.md)
 
-**Reference pilot reproduced; candidate synthetic.** Target 20 distinct US
-single-disc games. Use public hardware/API documentation, original tests and
-black-box observations only. No reference source, disassembly, game-specific
-output patches or recorded-state shortcuts. Replay offline, not with a player.
+**Port Beetle PSX into Rust. This is not a clean-room project.** Read the
+[pinned upstream source](suites/gameplay/README.md) for device behavior,
+timing and quirks. Follow [the port policy](AGENTS.md) for provenance and
+licensing. Build the candidate now; use existing frozen inputs to find the
+first divergence and probe specific uncertainties. No game-specific output
+patches or recorded-state shortcuts. Target 20 distinct US single-disc games.
 
 ## One supported configuration
 

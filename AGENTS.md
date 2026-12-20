@@ -1,5 +1,15 @@
 # Porting Sony PlayStation (PSX)
 
+**Emulator ports are NOT clean-room reimplementations.** Read the pinned
+upstream emulator source and use it to port behavior into idiomatic Rust.
+The frontend research policy does not apply to emulator cores. Record the
+revision, license and attribution; respect file-specific terms and notices.
+Do not copy reference code.
+
+Start implementing a working power-on path early. Use targeted probes and
+frozen replay to check the implementation, not as a prerequisite to understanding
+every device. Reuse existing pilots; don't wait for a full recording campaign.
+
 Read [PLAN.md](PLAN.md) for scope and [ROADMAP.md](ROADMAP.md) for the next
 milestone. Keep one Rust machine behind the native SDK and libretro export.
 The starter bar and tone test the wiring, not the target hardware.
@@ -40,5 +50,5 @@ special-case a game, weaken comparisons or change pins to make a test pass.
 - Report revision, lock digest and matched/differing/blocked counts. Give the
   first mismatch and replay command for failures. Missing coverage is blocked.
 
-Don’t copy reference code. Keep ROMs, saves, recordings, binaries, private
-paths, endpoints and credentials out of Git.
+Keep ROMs, saves, recordings, binaries, private paths, endpoints and
+credentials out of Git.

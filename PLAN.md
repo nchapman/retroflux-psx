@@ -1,5 +1,9 @@
 # PlayStation architecture
 
+**This is a source-informed port of Beetle PSX, not a clean-room rewrite.**
+Read the pinned source alongside implementation. Use the reference binary to
+verify the Rust machine. See [port policy](AGENTS.md).
+
 Design a deterministic Rust machine behind the native SDK and one thin
 libretro export. Match the observable behavior of the pinned **Beetle PSX
 software** build, including full BIOS boot. The [roadmap](ROADMAP.md) defines
