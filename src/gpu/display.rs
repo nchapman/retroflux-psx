@@ -211,6 +211,12 @@ impl Gpu {
         u64::from(boundary.min(s.grid))
     }
 
+    // ForceEventUpdates schedules the next GPU event from the retired CPU
+    // timestamp, which can be later than the scan edge that ended the frame.
+    pub(crate) fn rephase_draw(&mut self) {
+        self.scan.grid = 128;
+    }
+
     // GPU_UpdatePassive pays drawing time without rephasing the scan event.
     pub(crate) fn service_draw(&mut self) {
         let elapsed = std::mem::take(&mut self.scan.draw_elapsed);
@@ -312,6 +318,11 @@ impl Gpu {
         if !s.vblank {
             s.offset = (s.offset + 1) & 511;
         }
+        // Beetle requests presentation at line 256 but still scans that line.
+        // Later visible lines update the surface for the next presentation.
+        if !pal {
+            Self::scan_row(s, d, &self.vram);
+        }
         if s.started && (s.line == 256 || (entering && s.line >= 232)) {
             // The software frontend trims the startup window at presentation,
             // testing the live range against the height latched at line zero.
@@ -334,19 +345,15 @@ impl Gpu {
             s.published_width = s.width;
             s.count = s.count.wrapping_add(1);
             s.started = false;
-        } else if s.started && !pal {
-            self.scan_row();
         }
     }
 
-    fn scan_row(&mut self) {
-        let d = &self.display;
-        let s = &mut self.scan;
+    fn scan_row(s: &mut Scan, d: &Display, vram: &[u16]) {
         let (start, lines) = d.vertical_window();
         if !(start..start + lines).contains(&s.line) {
             return;
         }
-        if s.line == start {
+        if s.started && s.line == start {
             (s.crop_start, s.width) = d.crop();
         }
         let y = (((s.line - start) as usize) << s.interlace as usize) + usize::from(s.field);
@@ -370,7 +377,7 @@ impl Gpu {
         let end = to.max(from) / div - 488 / div;
         let skip = first as usize;
         let count = end as usize;
-        let row = &self.vram[s.read_y as usize * 1024..][..1024];
+        let row = &vram[s.read_y as usize * 1024..][..1024];
         let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
         for (column, pixel) in dest.iter_mut().take(count).enumerate().skip(skip) {
             let x = column - skip;
@@ -556,6 +563,8 @@ impl State for Scan {
         s.timing_interlaced = r.read()?;
         let published_height;
         (s.published_width, published_height, s.published) = read_frame(r, false)?;
+        // Even between presentations and line zero, later scanlines can
+        // change the working pixels independently of the published image.
         let x = s.crop_origin();
         if x + s.width > STRIDE
             || s.startup_updates > 20
@@ -564,14 +573,7 @@ impl State for Scan {
             || (!s.started
                 && (s.width != s.published_width
                     || (s.height != published_height
-                        && !matches!((s.height, published_height), (239, 236) | (478, 472)))
-                    || s.pixels
-                        .as_chunks::<STRIDE>()
-                        .0
-                        .iter()
-                        .take(published_height)
-                        .flat_map(|row| &row[x..x + s.width])
-                        .ne(&s.published)))
+                        && !matches!((s.height, published_height), (239, 236) | (478, 472)))))
             || (s.count != 0 && s.published_width == 0)
             || (s.interlace && !s.height.is_multiple_of(2))
             || (!s.interlace && s.height > 240)
@@ -626,6 +628,46 @@ mod tests {
         present(&mut restored);
         restored.write(GP1, 0x0800_0000);
         assert!(!restored.timing_interlaced());
+    }
+
+    fn late_visible_window() -> Gpu {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0700_0000 | (258 << 10) | 24);
+        gpu.write(GP1, 0x0300_0000);
+        gpu.vram.fill(31);
+        present(&mut gpu);
+        gpu
+    }
+
+    #[test]
+    fn presentation_includes_the_scanline_that_requested_it() {
+        let gpu = late_visible_window();
+        let (pixels, width, height) = gpu.frame();
+        assert_eq!(height, 234);
+        assert_eq!(pixels[232 * width], 0xf80000);
+        assert_eq!(pixels[233 * width], 0);
+    }
+
+    #[test]
+    fn post_presentation_scanout_survives_restore_for_the_next_picture() {
+        use retroflux_state::{State, decode, encode};
+
+        let mut gpu = late_visible_window();
+        let width = gpu.frame().1;
+        while gpu.scanline() != 257 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        assert_eq!(gpu.frame().0[233 * width], 0);
+        let mut bytes = vec![0; Gpu::SIZE];
+        encode(&gpu, &mut bytes).unwrap();
+        let mut restored: Gpu = decode(&bytes).unwrap();
+        gpu.vram.fill(0x7c00);
+        restored.vram.fill(0x7c00);
+        present(&mut gpu);
+        present(&mut restored);
+        assert_eq!(gpu.frame(), restored.frame());
+        assert_eq!(gpu.frame().0[233 * width], 0xf80000);
+        assert_eq!(gpu.frame().0[232 * width], 0xf8);
     }
 
     #[test]

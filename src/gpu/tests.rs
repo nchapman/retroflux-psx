@@ -573,3 +573,25 @@ fn restore_retains_texture_and_palette_hits_after_vram_changes() {
     }
     assert!(snapshot(&gpu) == snapshot(&branch));
 }
+
+#[test]
+fn polygon_clipping_stops_each_half_before_wrapping_back_into_range() {
+    // A +16 Y offset straddles the signed 11-bit wrap. The visible clip
+    // ends at 511. Only rows approaching the clip cost two clocks each.
+    for (points, rows) in [
+        // From the middle vertex: scan down from 1022 (stop immediately),
+        // then up through 1021 and 1020.
+        ([(4, 1004), (0, 1006), (4, 1012)], 2),
+        // From the bottom: the lower half stops at wrapped row -1021.
+        // The upper half still starts afresh at row 1021.
+        ([(4, 1004), (6, 1006), (0, 1012)], 2),
+        // From the top: the second half starts after the wrap, so all
+        // three of its rows approach the clip despite the first stopping.
+        ([(0, 1004), (6, 1009), (4, 1012)], 3),
+    ] {
+        let mut gpu = ready();
+        send(&mut gpu, &[0xe407_ffff, 0xe500_8000, 0x2000_00ff]);
+        send(&mut gpu, &points.map(|(x, y)| x | (y << 16)));
+        assert_eq!(gpu.credit, 256 - 2 - 82 - 2 * rows, "{points:?}");
+    }
+}

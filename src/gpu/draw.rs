@@ -354,13 +354,16 @@ impl Gpu {
             )
         });
         let [left, top, right, bottom] = self.drawing.bounds();
-        // Scan away from the core, lower half first when the core is not at the top.
-        for raw_y in (core.y..c.y).chain((a.y..core.y).rev()) {
-            let y = signed(raw_y as u32);
+        let mut halves = [(a.y, b.y), (b.y, c.y)];
+        if core.y != a.y {
+            halves.reverse();
+        }
+        for (raw_y, y) in halves
+            .into_iter()
+            .flat_map(|(lo, hi)| triangle_rows(lo, hi, core.y, top, bottom))
+        {
             if y < top || y >= bottom {
-                if (raw_y >= core.y) == (y < top) {
-                    self.credit -= 2;
-                }
+                self.credit -= 2;
                 continue;
             }
             if self.skip_row(y as u32) {
@@ -398,6 +401,24 @@ impl Gpu {
             }
         }
     }
+}
+
+// Each half scans away from the core vertex. Beetle stops that half at
+// the far clip edge, even if a later row would wrap in signed 11-bit Y.
+fn triangle_rows(
+    lo: i32,
+    hi: i32,
+    core: i32,
+    top: i32,
+    bottom: i32,
+) -> impl Iterator<Item = (i32, i32)> {
+    let upward = hi <= core;
+    (0..hi - lo)
+        .map(move |i| {
+            let raw = if upward { hi - 1 - i } else { lo + i };
+            (raw, signed(raw as u32))
+        })
+        .take_while(move |&(_, y)| if upward { y >= top } else { y < bottom })
 }
 
 // 32.32 edge steps round away from zero. The bias keeps integer endpoints

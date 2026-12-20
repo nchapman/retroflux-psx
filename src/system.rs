@@ -136,6 +136,7 @@ impl System {
         }
         // Beetle forces outstanding device work before exposing frame RAM.
         self.bus.service_dma();
+        self.bus.devices.gpu.rephase_draw();
         self.bus.sample_lines();
         self.audio.clear();
         self.audio.extend(self.bus.devices.spu.drain_samples());
@@ -399,6 +400,24 @@ mod tests {
         }
         machine.serialize(&mut start).unwrap();
         assert!(expected == start);
+    }
+
+    #[test]
+    fn presentation_restarts_gpu_service_grid_after_instruction_overrun() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let presentation = ((3412_u64 * 519 + 259) << 16).div_ceil(103_896);
+        // The five-clock BIOS fetch straddles the scan boundary by three clocks.
+        machine.bus.devices.gpu.advance(presentation - 2);
+        machine.run_frame(0).unwrap();
+        assert_eq!(machine.cpu.cycles(), 5);
+        assert_eq!(machine.bus.devices.gpu.cycles_until_event(), 128);
+        assert_eq!(machine.bus.dma.next_event_in(), 123);
+        // The passive draw update must have paid the three extra clocks
+        // before the grid was restarted, including in the saved scan state.
+        let mut bytes = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut bytes).unwrap();
+        machine.unserialize(&bytes).unwrap();
+        assert_eq!(machine.bus.devices.gpu.cycles_until_event(), 128);
     }
 
     #[test]
