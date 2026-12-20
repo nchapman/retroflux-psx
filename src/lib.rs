@@ -121,7 +121,17 @@ impl Emulator for Core {
     )];
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &PORTS;
     const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
-    const STATE_BYTES: usize = 0;
+    const STATE_BYTES: usize = System::STATE_BYTES;
+
+    fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {
+        Ok(self.system.serialize(bytes)?)
+    }
+
+    fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
+        // The SDK keeps its negotiated mode until the next frame callback.
+        // The restored GPU, not the discarded future, supplies that frame's mode.
+        Ok(self.system.unserialize(bytes)?)
+    }
 
     fn load(_: Content<'_>) -> Result<Self, CoreError> {
         Err("a full-path CHD and scph5501.bin are required".into())

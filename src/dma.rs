@@ -7,6 +7,8 @@
 //! write call `advance(0, bus)` to commit same-tick bus work before sampling
 //! CPU lines or doing another transaction. Reads do not run the controller.
 
+mod state;
+
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +16,9 @@ const BASE: u32 = 0x1f80_1080;
 const EVENT_CLOCKS: u32 = 128;
 // Beetle allows a bounded burst to retire an in-flight block at a CHCR rewrite.
 const DRAIN_CLOCKS: u32 = 128 * 16;
+const IRQ_MASK: u32 = 0x00ff_803f;
+const OTC_MASK: u32 = 0x5100_0000;
+const CHANNEL_MASK: u32 = 0x7177_0703;
 const START: u32 = 1 << 24;
 const TRIGGER: u32 = 1 << 28;
 const FROM_RAM: u32 = 1;
@@ -117,7 +122,7 @@ impl Dma {
         match offset & !3 {
             0x70 => self.control = value,
             0x74 => {
-                self.irq_control = value & 0x00ff_803f;
+                self.irq_control = value & IRQ_MASK;
                 self.irq_flags &= !(value >> 24) as u8;
             }
             0..=0x6c => {
@@ -229,9 +234,9 @@ impl Channel {
             self.drain = Some(*t);
         }
         t.control = if index == OTC {
-            (value & 0x5100_0000) | 2
+            (value & OTC_MASK) | 2
         } else {
-            value & 0x7177_0703
+            value & CHANNEL_MASK
         };
         self.kick = t.control & START != 0;
         if self.kick {

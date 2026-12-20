@@ -1,4 +1,5 @@
 //! The ADSR and volume sweep units share the same rate generator.
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Default)]
 struct Divider(u32);
@@ -93,10 +94,10 @@ impl Sweep {
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Phase {
     #[default]
-    Attack,
-    Decay,
-    Sustain,
-    Release,
+    Attack = 0,
+    Decay = 1,
+    Sustain = 2,
+    Release = 3,
 }
 
 #[derive(Clone, Default)]
@@ -145,5 +146,73 @@ impl Envelope {
         if self.phase == Decay && self.level < sustain_threshold {
             self.phase = Sustain;
         }
+    }
+}
+
+impl State for Divider {
+    const SIZE: usize = u16::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&(self.0 as u16))
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let value = r.read::<u16>()?;
+        if value >= 0x8000 {
+            return Err(Error::new(
+                r.position() - 2,
+                Kind::Invariant("invalid SPU divider"),
+            ));
+        }
+        Ok(Self(u32::from(value)))
+    }
+}
+
+impl State for Sweep {
+    const SIZE: usize = u16::SIZE + Divider::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.current)?;
+        w.write(&self.divider)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            current: r.read()?,
+            divider: r.read()?,
+        })
+    }
+}
+
+impl State for Envelope {
+    const SIZE: usize = u8::SIZE + u16::SIZE + Divider::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&(self.phase as u8))?;
+        w.write(&self.level)?;
+        w.write(&self.divider)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let phase = match r.read()? {
+            0 => Phase::Attack,
+            1 => Phase::Decay,
+            2 => Phase::Sustain,
+            3 => Phase::Release,
+            value => {
+                return Err(Error::new(
+                    r.position() - 1,
+                    Kind::Invalid {
+                        field: "ADSR phase",
+                        value,
+                    },
+                ));
+            }
+        };
+        Ok(Self {
+            phase,
+            level: r.read()?,
+            divider: r.read()?,
+        })
     }
 }

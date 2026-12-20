@@ -17,6 +17,7 @@
 mod audio;
 mod command;
 mod sector;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -64,16 +65,18 @@ pub trait Disc {
     fn read_sector(&mut self, lba: u32) -> io::Result<[u8; 2352]>;
 }
 
+// Discriminants are part of the fixed state layout.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum Motion {
-    Stopped,
-    Paused,
-    Standby,
-    Physical,
-    Logical,
-    Verify,
-    Playing,
-    Reading,
+    Stopped = 0,
+    Paused = 1,
+    Standby = 2,
+    Physical = 3,
+    Logical = 4,
+    Verify = 5,
+    Playing = 6,
+    Reading = 7,
 }
 
 impl Motion {

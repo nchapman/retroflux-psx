@@ -2,6 +2,8 @@
 //! at 0e58788ab10521f18a96c5b0a956589044a7c6c1 (GPL-2.0-or-later).
 //! Advance to each bus or GPU event before applying it, then drain IRQ pulses.
 
+mod state;
+
 const BASE: u32 = 0x1f80_1100;
 const RESET_AT_TARGET: u32 = 0x008;
 const TARGET_IRQ: u32 = 0x010;
@@ -424,5 +426,48 @@ mod tests {
         t.set_vblank(false);
         t.advance(10);
         assert_eq!(t.read(T1), 0);
+    }
+
+    #[test]
+    fn snapshot_resumes_blank_edges_pending_irq_and_divider() {
+        use retroflux_state::{State, decode, encode};
+        let mut timers = Timers::default();
+        timers.write(T0 + TARGET, 3);
+        timers.write(T0 + MODE, 3 | TARGET_IRQ);
+        timers.write(T1 + MODE, 7);
+        timers.write(T2 + TARGET, 1);
+        timers.write(T2 + MODE, DIVIDE_BY_8 | TARGET_IRQ);
+        timers.advance(5);
+        timers.set_hretrace(true);
+        timers.set_vblank(true);
+        let mut bytes = [0; Timers::SIZE];
+        encode(&timers, &mut bytes).unwrap();
+        let mut branch: Timers = decode(&bytes).unwrap();
+        for t in [&mut timers, &mut branch] {
+            assert_eq!(t.take_irqs(), 0x10);
+            assert_eq!(t.next_event_in(), 3);
+            t.set_hretrace(false);
+            t.set_vblank(false);
+            t.advance(3);
+            assert_eq!(t.read(T0), 3);
+            assert_eq!(t.read(T1), 3);
+            assert_eq!(t.take_irqs(), 0x40);
+        }
+        encode(&timers, &mut bytes).unwrap();
+        let mut resumed = [0; Timers::SIZE];
+        encode(&branch, &mut resumed).unwrap();
+        assert_eq!(bytes, resumed);
+    }
+
+    #[test]
+    fn snapshot_rejects_reserved_mode_invalid_gate_and_divider() {
+        use retroflux_state::{State, decode, encode};
+        let mut bytes = [0; Timers::SIZE];
+        encode(&Timers::default(), &mut bytes).unwrap();
+        for (offset, value) in [(0, 2), (3, 0x80), (9, 3), (9, 1), (28, 8)] {
+            let mut bad = bytes;
+            bad[offset] = value;
+            assert!(decode::<Timers>(&bad).is_err(), "offset {offset}");
+        }
     }
 }

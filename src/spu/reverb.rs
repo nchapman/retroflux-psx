@@ -1,6 +1,7 @@
 //! Alternating left/right half-rate reverb engine. Reads (and their IRQs)
 //! continue when the control register disables work-area writes.
 use super::{RAM_MASK, Ram, sat};
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const FIR: [i32; 20] = [
     -1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246, 10246, -2960, 1332, -616, 266, -103, 35,
@@ -110,5 +111,36 @@ impl Reverb {
         pair[ch ^ 1] = self.output[ch ^ 1][(start + 9) & 31];
         self.pos = (self.pos + 1) & 63;
         pair
+    }
+}
+
+impl Reverb {
+    pub(super) const SIZE: usize = 32 * u16::SIZE + u32::SIZE + 6 * 32 * i16::SIZE;
+
+    pub(super) fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.regs)?;
+        w.write(&(self.cursor as u32))?;
+        w.write(&self.input)?;
+        w.write(&self.output)
+    }
+
+    pub(super) fn decode(r: &mut Reader<'_>, base: usize, capture: usize) -> Result<Self> {
+        let regs = r.read()?;
+        let cursor = r.read::<u32>()? as usize;
+        if !(base..=RAM_MASK).contains(&cursor) {
+            return Err(Error::new(
+                r.position() - 4,
+                Kind::Invariant("invalid SPU reverb cursor"),
+            ));
+        }
+        // The FIR and capture rings both advance exactly once per sample.
+        Ok(Self {
+            regs,
+            base,
+            cursor,
+            pos: capture & 63,
+            input: r.read()?,
+            output: r.read()?,
+        })
     }
 }

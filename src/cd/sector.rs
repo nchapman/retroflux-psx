@@ -124,7 +124,7 @@ impl Drive {
                 self.lba = (self.lba - 9).max(-150);
             }
         } else {
-            self.sectors_read += 1;
+            self.sectors_read = self.sectors_read.wrapping_add(1);
         }
         Ok(())
     }

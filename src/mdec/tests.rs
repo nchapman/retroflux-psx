@@ -136,3 +136,112 @@ fn table_upload_transform_packing_and_scatter_match_beetle() {
         assert_eq!(digest, expected, "mode {mode}");
     }
 }
+
+fn snapshot(m: &Mdec) -> Vec<u8> {
+    use retroflux_state::State;
+    let mut bytes = vec![0xff; Mdec::SIZE];
+    retroflux_state::encode(m, &mut bytes).unwrap();
+    bytes
+}
+
+fn restored(m: &Mdec) -> Mdec {
+    let branch = retroflux_state::decode(&snapshot(m)).unwrap();
+    assert_eq!(m, &branch);
+    branch
+}
+
+#[test]
+fn state_resumes_table_upload_and_partial_coefficients() {
+    let mut m = Mdec::default();
+    m.write(STATUS, RESET_DMA);
+    m.write(DATA, 0x6000_0000);
+    for i in 0..19 {
+        m.dma_write(i * 0x123456);
+    }
+    let mut branch = restored(&m); // queued input before Start has credit
+    for device in [&mut m, &mut branch] {
+        device.advance(128);
+    }
+    assert_eq!(m, branch);
+    branch = restored(&m);
+    for device in [&mut m, &mut branch] {
+        for i in 19..32 {
+            device.dma_write(i * 0x123456);
+        }
+        device.write(DATA, 0x2800_0002);
+        device.dma_write(0x0bf8_1007);
+    }
+    assert_eq!(m, branch);
+    branch = restored(&m);
+    for device in [&mut m, &mut branch] {
+        device.dma_write(0xfe00_0004);
+        for _ in 0..5 {
+            device.advance(128);
+        }
+    }
+    assert_eq!(m, branch);
+    for _ in 0..16 {
+        assert_eq!(m.dma_read(), branch.dma_read());
+    }
+    assert_eq!(restored(&m), branch);
+}
+
+#[test]
+fn state_resumes_transform_debt_and_blocked_rgb24_drain() {
+    let mut m = Mdec::default();
+    load_tables(&mut m);
+    m.write(DATA, 0x3000_0004);
+    for i in 0..4 {
+        m.dma_write(0xfe00_1007 + i);
+    }
+    let mut branch = restored(&m);
+    for _ in 0..12 {
+        m.advance(128);
+        branch.advance(128);
+    }
+    assert_eq!(m, branch);
+    assert!(m.is_blocked());
+    for _ in 0..7 {
+        m.dma_read();
+    }
+    m.read(DATA); // CPU read makes space without advancing the scatter cursor
+    branch = restored(&m);
+    for _ in 0..10 {
+        m.advance(128);
+        branch.advance(128);
+        while m.read(STATUS) >> 31 == 0 {
+            assert_eq!(m.dma_read(), branch.dma_read());
+        }
+    }
+    assert_eq!(m, branch);
+    assert_eq!(snapshot(&m), snapshot(&branch));
+}
+
+#[test]
+fn state_rejects_invalid_phase_queues_clocks_and_table_progress() {
+    let mut m = Mdec::default();
+    m.write(DATA, 0x4000_0000);
+    m.advance(1);
+    m.dma_write(0x1234_5678);
+    let bytes = snapshot(&m);
+    let decoder = 19 + 3 + (32 + 32 + 48) * 4;
+    for (offset, value) in [
+        (8, 5),
+        (9, 129),
+        (17, 31),
+        (19, 33),
+        (20, 1),
+        (decoder, 32),       // upload cursor cannot fit the remaining words
+        (decoder + 130, 16), // IDCT matrix outside signed 13-bit range
+        (decoder + 257, 64), // scale
+        (decoder + 386, 64), // coefficient position
+        (decoder + 387, 6),  // block
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        assert!(
+            retroflux_state::decode::<Mdec>(&bad).is_err(),
+            "offset {offset}"
+        );
+    }
+}

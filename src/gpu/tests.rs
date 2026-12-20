@@ -435,3 +435,128 @@ fn programmable_vblank_can_precede_presentation() {
     assert_eq!(gpu.frame_count(), 2);
     assert_eq!(gpu.frame().2, 224);
 }
+
+fn snapshot(gpu: &Gpu) -> Vec<u8> {
+    use retroflux_state::State;
+    let mut bytes = vec![0xff; Gpu::SIZE];
+    retroflux_state::encode(gpu, &mut bytes).unwrap();
+    bytes
+}
+
+fn restored(gpu: &Gpu) -> Gpu {
+    retroflux_state::decode(&snapshot(gpu)).unwrap()
+}
+
+#[test]
+fn resume_wrapping_transfer_with_queued_commands_and_distinct_read_latches() {
+    let mut gpu = ready();
+    let origin = 0x01ff_03ff;
+    gpu.write(GP1, 0x1000_0007);
+    send(
+        &mut gpu,
+        &[0xa000_0000, origin, 0x20003, 0xaaaa_1111, 0xbbbb_2222],
+    );
+    let mut branch = restored(&gpu);
+    for g in [&mut gpu, &mut branch] {
+        send(g, &[0xcccc_3333, 0xc000_0000, origin, 0x20003, 0x1f00_0000]);
+        assert_eq!(g.read(GP0), 0xaaaa_1111);
+    }
+    assert!(snapshot(&gpu) == snapshot(&branch));
+    let mut branch = restored(&gpu);
+    for g in [&mut gpu, &mut branch] {
+        g.write(GP1, 0x1000_0002);
+        assert_eq!(g.read(GP0), 0xbbbb_2222);
+        assert_eq!(g.read(GP0), 0xcccc_3333);
+        assert_eq!(g.read(GP0), 0xaaa0_0000);
+        g.advance(128);
+        assert!(g.irq_pending());
+    }
+    assert!(snapshot(&gpu) == snapshot(&branch));
+}
+
+#[test]
+fn resume_partial_primitive_packets() {
+    for (first, rest) in [
+        (&[0x6800_00ff][..], &[1][..]),
+        (&[0x2800_00ff, 0, 2, 0x20000], &[0x20002]),
+        (&[0x5800_00ff, 0, 0xff00, 1, 0xff0000], &[3, 0x5000_5000]),
+    ] {
+        let mut gpu = ready();
+        gpu.write(GP0, 0xe407_ffff);
+        send(&mut gpu, first);
+        let mut branch = restored(&gpu);
+        for g in [&mut gpu, &mut branch] {
+            send(g, rest);
+            g.advance(512);
+            assert!(g.vram[1] != 0);
+        }
+        assert!(snapshot(&gpu) == snapshot(&branch));
+    }
+}
+
+#[test]
+fn restore_retains_published_and_partially_scanned_frames_across_mode_change() {
+    let mut gpu = Gpu::default();
+    gpu.write(GP1, 0x0300_0000);
+    gpu.vram[0] = 31;
+    gpu.advance(at_line(519));
+    gpu.write(GP1, 0x0800_0001);
+    gpu.vram[0] = 0x7c00;
+    gpu.advance(at_line(542) - at_line(519));
+    gpu.vram[0] = 0;
+    let mut branch = restored(&gpu);
+    assert_eq!(gpu.frame(), branch.frame());
+    for g in [&mut gpu, &mut branch] {
+        assert_eq!(g.frame().0[0], 0xf80000);
+        assert_eq!(g.frame().1, 256);
+        g.advance(at_line(782) - at_line(542));
+        assert_eq!(g.frame().0[0], 0xf8);
+        assert_eq!(g.frame().1, 320);
+    }
+    assert!(snapshot(&gpu) == snapshot(&branch));
+}
+
+#[test]
+fn reject_invalid_command_cursor_fifo_and_scan_state() {
+    use retroflux_state::{State, decode};
+    let mut gpu = ready();
+    send(&mut gpu, &[0xa000_0000, 0, 0x20003, 0xaaaa_1111]);
+    let mut bytes = snapshot(&gpu);
+    let scan = Gpu::SIZE - 1024 * 512 * 2 - super::Scan::SIZE;
+    for (offset, value) in [
+        (0, 5),                            // unknown command
+        (0, 3),                            // quad with invalid opcode
+        (5, 0),                            // zero transfer width
+        (9, 1),                            // cursor between halfwords
+        (17, 0),                           // no remaining rows
+        (super::Pending::SIZE, 17),        // upload FIFO overflow
+        (scan + 8, 0),                     // zero service interval would hang advance()
+        (scan + 59, 1),                    // invalid working width
+        (scan + super::Scan::SIZE - 1, 1), // unused frame data
+    ] {
+        let saved = bytes[offset];
+        bytes[offset] = value;
+        assert!(decode::<Gpu>(&bytes).is_err(), "accepted offset {offset}");
+        bytes[offset] = saved;
+    }
+    assert!(decode::<Gpu>(&bytes).is_ok());
+}
+
+#[test]
+fn restore_retains_texture_and_palette_hits_after_vram_changes() {
+    let mut gpu = ready();
+    gpu.vram[64] = 1;
+    gpu.vram[129] = 0x7c00;
+    send(
+        &mut gpu,
+        &[0xe407_ffff, 0xe100_0001, 0x6d00_0000, 0, 0x80000],
+    );
+    gpu.vram[64] = 0;
+    gpu.vram[129] = 0;
+    let mut branch = restored(&gpu);
+    for g in [&mut gpu, &mut branch] {
+        send(g, &[0x6d00_0000, 1, 0x80000]);
+        assert_eq!(g.vram[1], 0x7c00);
+    }
+    assert!(snapshot(&gpu) == snapshot(&branch));
+}

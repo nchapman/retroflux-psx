@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Digital pad and card protocols from Mednafen / Beetle PSX `frontio.c`.
 
+mod state;
+
 use super::{CARD_SIZE, Card};
 
 const SECTOR: usize = 128;

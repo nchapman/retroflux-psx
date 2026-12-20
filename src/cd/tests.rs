@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::{Disc, Drive, Track, sector};
+use retroflux_state::{State, decode, encode};
 use std::io;
+
+fn checkpoint(d: &Drive) -> Vec<u8> {
+    let mut bytes = vec![0xa5; Drive::SIZE];
+    encode(d, &mut bytes).unwrap();
+    bytes
+}
+
+fn restored(d: &Drive) -> Drive {
+    let bytes = checkpoint(d);
+    let branch = decode(&bytes).unwrap();
+    assert_eq!(checkpoint(&branch), bytes);
+    branch
+}
 
 #[derive(Default)]
 struct Image {
@@ -165,6 +179,7 @@ fn sector_delivery_waits_for_ack_and_cpu_dma_share_cursor() {
     assert_eq!(image.reads, [16, 17, 18]);
     d.write(0, 1);
     assert_eq!(d.peek(3), 0xe3);
+    d = restored(&d); // pending sector IRQ and both queued raw sectors
     d.write(3, 7); // acknowledge before draining status
     d.advance(1999, &mut image).unwrap();
     assert_eq!(d.peek(3), 0xe0);
@@ -256,6 +271,7 @@ fn cdda_volume_commit_mute_and_virtual_gap() {
     d.write(2, 64);
     d.write(3, 128);
     assert_eq!(d.audio_sample(), [1000, -100]);
+    d = restored(&d); // partly consumed CD-DA and uncommitted volume
     d.write(0, 3);
     d.write(3, 32);
     assert_eq!(d.audio_sample(), [500, 901]);
@@ -290,7 +306,7 @@ fn xa_filter_and_checkpoint_preserve_resampler_phase() {
     for _ in 0..17 {
         d.audio_sample();
     }
-    let mut branch = d.clone();
+    let mut branch = restored(&d);
     for _ in 17..2352 {
         let pair = d.audio_sample();
         assert!(pair[0] > 0 && pair[1] < 0);
@@ -310,7 +326,7 @@ fn batched_pause_resume_matches_deadline_steps_with_partial_dma() {
     assert_eq!(d.dma_read().to_le_bytes(), [0, 2, 0, 2]);
     issue(&mut d, 9, &[]);
     assert_eq!(receive(&mut d, &mut image, 3), [0x22]);
-    let mut branch = d.clone();
+    let mut branch = restored(&d);
     let mut reopened = Image::default();
     let mut elapsed = 0;
     while d.peek(0) & 32 == 0 {
@@ -338,4 +354,71 @@ fn batched_pause_resume_matches_deadline_steps_with_partial_dma() {
         assert_eq!(drive.dma_read().to_le_bytes(), [0, 2, 0, 2]);
     }
     assert_eq!(d.next_event(), branch.next_event());
+}
+
+#[test]
+fn checkpoint_mid_argument_retains_latch_fifo_and_future_deadlines() {
+    let mut d = Drive::default();
+    let mut image = Image::default();
+    issue(&mut d, 2, &[0x01, 0x02, 0x16]);
+    // One argument received, one in the latch, one queued.
+    d.advance(13452 + 1815 + 123, &mut image).unwrap();
+    let mut branch = restored(&d);
+    for drive in [&mut d, &mut branch] {
+        assert_eq!(drive.next_event(), Some(1815 - 123));
+        assert_eq!(receive(drive, &mut image, 3), [0x10]);
+        assert_eq!(drive.location, 4516);
+        issue(drive, 3, &[]);
+        receive(drive, &mut image, 3);
+        drive.advance(40_000_000, &mut image).unwrap();
+    }
+    assert_eq!(checkpoint(&d), checkpoint(&branch));
+}
+
+#[test]
+fn checkpoint_rejects_bad_tags_cursors_and_padding() {
+    use super::{Audio, Command, Jitter, Response};
+    let original = checkpoint(&Drive::default());
+    let result = 1 + Command::SIZE + Jitter::SIZE;
+    let motion = result + Response::SIZE + 6 + 1 + Response::SIZE + 4;
+    let pipe = motion + 5 + 1 + 5 * 4;
+    let audio = Drive::SIZE - 10 - Audio::SIZE;
+    for (offset, value) in [
+        (0, 4),   // register bank
+        (6, 4),   // command phase
+        (26, 33), // received argument count
+        (result + 17, 16),
+        (motion, 8),
+        (motion, 3), // seek with no deadline
+        (pipe, 3),
+        (pipe + 1, 1),                // absent raw sector
+        (audio - 4, 1),               // DMA pos > end
+        (audio + 10, 0xff),           // oversized audio queue
+        (audio + 14, 7),              // XA phase
+        (audio + Audio::SIZE - 1, 1), // unused sample
+    ] {
+        let mut bytes = original.clone();
+        bytes[offset] = value;
+        assert!(decode::<Drive>(&bytes).is_err(), "accepted byte {offset}");
+    }
+    assert!(decode::<Drive>(&original[1..]).is_err());
+}
+
+#[test]
+fn checkpoint_audio_queue_limits_and_double_speed_alignment() {
+    let mut d = Drive::default();
+    let mut raw = [0; 2352];
+    raw[19] = 4; // mono 4-bit XA, 18.9 kHz
+    d.audio.xa(&raw);
+    let mut branch = restored(&d);
+    for _ in 0..9408 {
+        assert_eq!(branch.audio_sample(), d.audio_sample());
+    }
+    d.audio.cdda(&raw, true);
+    d.audio_sample();
+    let mut bytes = checkpoint(&d);
+    let audio = Drive::SIZE - 10 - super::Audio::SIZE;
+    assert_eq!(bytes[audio + 11], 2);
+    bytes[audio + 11] = 3; // final two-sample step would overrun the buffer
+    assert!(decode::<Drive>(&bytes).is_err());
 }

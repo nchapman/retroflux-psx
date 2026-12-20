@@ -339,6 +339,20 @@ fn cached_load_overlaps_until_register_dependency() {
 }
 
 #[test]
+fn empty_load_slot_redirects_cached_read_overlap() {
+    // LW, delay slot, two independent instructions. The first independent
+    // instruction absorbs a cycle, then the dummy writeback selects r4|2 or r6|2.
+    for (lw, expected) in [(0x8c04_0010, 32), (0x8c06_0010, 31)] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        bus.put(0, &[lw, 0, 0, 0]);
+        run(&mut cpu, &mut bus, 3);
+        assert_eq!(cpu.cycles(), 31);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles(), expected);
+    }
+}
+
+#[test]
 fn biu_masks_control_and_isolation_redirects_to_scratchpad() {
     let (mut cpu, mut bus) = cached(0xa000_0000, 0xcc0);
     bus.put(0, &[0x8c24_0000, 0, 0xac02_0440]);
@@ -375,13 +389,17 @@ fn cop2_transfers_latch_sources_and_replace_pending_loads() {
 
 #[test]
 fn cop2_commands_serialize_and_cached_reads_absorb_the_wait() {
-    let (mut cpu, mut bus) = cached(0, 0x800);
-    cpu.cop0[SR] |= CU2;
-    bus.put(0, &[0x4a00_0006, 0x4804_c000, 0, 0]); // NCLIP, mfc2 r4,MAC0
-    cpu.step(&mut bus);
-    assert_eq!(cpu.cycles(), 23);
-    run(&mut cpu, &mut bus, 3);
-    assert_eq!(cpu.cycles(), 31); // wait until 30, delay slot, then overlap
+    // Unlike a memory read, MFC2 leaves the dummy selector bit set. Only
+    // r6 still selects its own wait after the delay slot commits the load.
+    for (mfc2, expected) in [(0x4804_c000, 32), (0x4806_c000, 31)] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        cpu.cop0[SR] |= CU2;
+        bus.put(0, &[0x4a00_0006, mfc2, 0, 0]); // NCLIP, mfc2 rt,MAC0
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cycles(), 23);
+        run(&mut cpu, &mut bus, 3);
+        assert_eq!(cpu.cycles(), expected);
+    }
 
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= CU2;

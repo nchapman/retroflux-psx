@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! CD-DA and XA decoder and post-resampling volume matrix.
+use super::state::{check, padding};
+use retroflux_state::{Reader, Result, State, Writer};
 
 // First four phases of Beetle's CDADPCMImpulse (cdc.c); phases 4..6
 // are the reversed kernels of phases 2..0.
@@ -46,7 +48,7 @@ impl Default for Audio {
             pending: unity,
             volume: unity,
             muted: false,
-            samples: Vec::with_capacity(4032),
+            samples: Vec::with_capacity(MAX_PAIRS),
             pos: 0,
             rate: 0,
             previous: [[0; 2]; 2],
@@ -169,4 +171,68 @@ fn adpcm(bits: u8, control: u8, history: &mut [i32; 2]) -> i16 {
     let sample = clip(value + ((history[0] * a) >> 6) + ((history[1] * b) >> 6));
     *history = [i32::from(sample), history[0]];
     sample
+}
+
+// One mono, four-bit XA sector is the largest decoded queue.
+const MAX_PAIRS: usize = 18 * 8 * 28;
+
+impl State for Audio {
+    const SIZE: usize = 2 * 4 + 1 + 2 * u16::SIZE + 2 + (2 + 25 + MAX_PAIRS) * <[i16; 2]>::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.pending)?;
+        w.write(&self.volume)?;
+        w.write(&self.muted)?;
+        w.write(&(self.samples.len() as u16))?;
+        w.write(&(self.pos as u16))?;
+        w.bytes(&[self.rate as u8, self.phase as u8])?;
+        // Predictors are clipped samples widened for the ADPCM arithmetic.
+        for history in self.previous {
+            w.write(&history.map(|sample| sample as i16))?;
+        }
+        w.write(&self.window)?;
+        for pair in &self.samples {
+            w.write(pair)?;
+        }
+        w.bytes(&[0; MAX_PAIRS * 4][self.samples.len() * 4..])
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let pending = r.read()?;
+        let volume = r.read()?;
+        let muted = r.read()?;
+        let len = usize::from(r.read::<u16>()?);
+        let pos = usize::from(r.read::<u16>()?);
+        let [rate, phase] = r.read::<[u8; 2]>()?.map(usize::from);
+        // Clearing a stream resets the phase but retains the previous rate.
+        let valid = match (len, rate) {
+            (0, 0 | 3 | 6 | 7 | 14) => phase == 0,
+            (588, 7) | (1008 | 2016 | MAX_PAIRS, 3 | 6) => true,
+            (588, 14) => pos.is_multiple_of(2),
+            _ => false,
+        };
+        check(
+            r,
+            valid && pos <= len && phase < 7,
+            "invalid CD audio queue",
+        )?;
+        let previous = r.read::<[[i16; 2]; 2]>()?.map(|pair| pair.map(i32::from));
+        let window = r.read()?;
+        let mut samples = Vec::with_capacity(MAX_PAIRS);
+        for _ in 0..len {
+            samples.push(r.read()?);
+        }
+        padding(r, (MAX_PAIRS - len) * 4)?;
+        Ok(Self {
+            pending,
+            volume,
+            muted,
+            samples,
+            pos,
+            rate,
+            previous,
+            window,
+            phase,
+        })
+    }
 }

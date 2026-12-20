@@ -50,7 +50,7 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
         Some(0x3f9c_09c1)
     );
     assert_eq!((av.frames_per_second, av.sample_rate_hz), (59.94, 44100.0));
-    assert_eq!(session.state_bytes(), 0);
+    assert_eq!(session.state_bytes(), System::STATE_BYTES);
     assert_eq!(session.system_ram().len(), 2 * 1024 * 1024);
     let mut host = TestHost::<Core>::from_session(
         session,
@@ -95,6 +95,18 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
         assert_eq!(counts[2].1, host.audio.samples().len() as u64);
         assert!(profile::take().iter().all(|&(_, n)| n == 0));
     }
+    let branch = host.capture_state()?;
+    let ptr = host.session().system_ram().as_ptr();
+    host.run_frames(2)?;
+    let expected = host.capture_state()?;
+    card[8192] ^= 1;
+    host.restore_save_ram(&card)?;
+    host.restore_state(&branch)?;
+    assert_eq!(ptr, host.session().system_ram().as_ptr());
+    assert!(host.save_ram()? == card);
+    host.run_frames(2)?;
+    assert!(host.capture_state()? == expected);
+    assert!(host.save_ram()? == card);
     host.reset()?;
     assert!(host.session().system_ram().iter().all(|&b| b == 0));
     host.run_frames(1)?;

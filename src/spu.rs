@@ -10,6 +10,7 @@
 mod envelope;
 mod gaussian;
 mod reverb;
+mod state;
 #[cfg(test)]
 mod tests;
 mod voice;
@@ -20,6 +21,7 @@ use voice::Voice;
 
 /// Stock 33.8688 MHz machine cycles per 44.1 kHz stereo sample.
 pub const CYCLES_PER_SAMPLE: u32 = 768;
+const MAX_PENDING: usize = 4096;
 const RAM_MASK: usize = 0x3ffff; // RAM addresses here are halfwords.
 
 fn sat(x: i32) -> i16 {
@@ -216,7 +218,8 @@ impl Spu {
         self.elapsed += cycles;
     }
 
-    /// Drain completed stereo frames in chronological order.
+    /// Drain completed stereo frames in chronological order. Drain once per
+    /// video frame; only the first 4096 pairs between drains are retained.
     pub fn drain_samples(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
         self.output.drain(..)
     }
@@ -256,7 +259,11 @@ impl Spu {
             let out = sat(self.master[ch].apply(i32::from(sat(dry[ch])), self.global[ch]));
             pair[ch] = ((i32::from(out) * 3 + 2) >> 2) as i16;
         }
-        self.output.push(pair);
+        // The machine drains once per frame. Keep clocking hardware even if a
+        // standalone caller fails to drain before the snapshot buffer fills.
+        if self.output.len() < MAX_PENDING {
+            self.output.push(pair);
+        }
     }
 
     fn mix_voices(&mut self, control: u16) -> ([i32; 2], [i32; 2]) {

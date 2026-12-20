@@ -1,5 +1,6 @@
 //! Native-resolution drawing; all primitives and GP0 transfers share VRAM.
 use super::{Gpu, Pending};
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Vertex {
@@ -65,6 +66,16 @@ impl Drawing {
         ((self.mode >> 7) & 3).min(2)
     }
 
+    fn texture_slot(&self, tag: u32) -> usize {
+        let x = tag & 1023;
+        let y = tag >> 10;
+        (if self.depth() == 0 {
+            (y & 63) * 4 + ((x >> 2) & 3)
+        } else {
+            (y & 31) * 8 + ((x >> 2) & 7)
+        }) as usize
+    }
+
     fn vertex(&self, xy: u32, rgb: u32, uv: u32) -> Vertex {
         let [r, g, b, _] = rgb.to_le_bytes();
         let [u, v, _, _] = uv.to_le_bytes();
@@ -109,11 +120,7 @@ impl Gpu {
         let x = ((d.mode & 15) * 64 + (u >> (2 - depth))) & 1023;
         let y = (d.mode & 16) * 16 + v;
         let tag = y * 1024 + (x & !3);
-        let slot = if depth == 0 {
-            (y & 63) * 4 + ((x >> 2) & 3)
-        } else {
-            (y & 31) * 8 + ((x >> 2) & 7)
-        } as usize;
+        let slot = d.texture_slot(tag);
         if d.tags[slot] != tag {
             self.credit -= 4;
             d.tags[slot] = tag;
@@ -402,4 +409,85 @@ fn step(delta: i32, length: i32) -> i64 {
 fn edge(a: Vertex, b: Vertex, y: i32) -> i32 {
     let dx = step(b.x - a.x, b.y - a.y) * i64::from(y - a.y);
     a.x + (((1_i64 << 32) - 2048 + dx) >> 32) as i32
+}
+
+impl State for Vertex {
+    const SIZE: usize = 2 * i32::SIZE + 5;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.x)?;
+        w.write(&self.y)?;
+        w.bytes(&self.attr.map(|v| v as u8))
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let x = r.read()?;
+        let y = r.read()?;
+        // Each coordinate includes the signed 11-bit drawing offset.
+        if !(-2048..=2046).contains(&x) || !(-2048..=2046).contains(&y) {
+            return Err(Error::new(offset, Kind::Invariant("invalid GPU vertex")));
+        }
+        Ok(Self {
+            x,
+            y,
+            attr: r.read::<[u8; 5]>()?.map(i32::from),
+        })
+    }
+}
+
+impl State for Drawing {
+    const SIZE: usize = 7 * u32::SIZE + bool::SIZE + 256 * (5 * u16::SIZE + u32::SIZE);
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.mode)?;
+        w.write(&self.mask)?;
+        w.write(&self.window)?;
+        w.write(&self.clip)?;
+        w.write(&self.offset)?;
+        w.write(&self.allow_disable)?;
+        // Like Beetle's CLUT_Cache and TexCache_Data, these are hardware
+        // latches: cached texels may differ from VRAM and hits affect timing.
+        w.write(&self.palette_key)?;
+        w.write(&self.palette)?;
+        w.write(&self.tags)?;
+        w.write(&self.texture)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let d = Self {
+            mode: r.read()?,
+            mask: r.read()?,
+            window: r.read()?,
+            clip: r.read()?,
+            offset: r.read()?,
+            allow_disable: r.read()?,
+            palette_key: r.read()?,
+            palette: r.read()?,
+            tags: r.read()?,
+            texture: r.read()?,
+        };
+        if d.mode > 0x3fff
+            || d.mask > 3
+            || d.window > 0xfffff
+            || d.clip.iter().any(|&v| v > 0xfffff)
+            || d.offset > 0x3fffff
+            || (d.palette_key != u32::MAX && d.palette_key & !0x17fff != 0)
+        {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("invalid GPU drawing registers"),
+            ));
+        }
+        for (slot, &tag) in d.tags.iter().enumerate() {
+            if tag != u32::MAX && (tag & !0x7fffc != 0 || d.texture_slot(tag) != slot) {
+                return Err(Error::new(
+                    offset,
+                    Kind::Invariant("invalid GPU texture tag"),
+                ));
+            }
+        }
+        Ok(d)
+    }
 }

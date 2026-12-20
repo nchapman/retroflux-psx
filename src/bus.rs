@@ -2,6 +2,9 @@
 
 /// Canonical firmware name used by the NTSC-U profile.
 pub const BIOS_NAME: &str = "scph5501.bin";
+
+mod state;
+pub(crate) use state::MemoryState;
 const BIOS_LEN: usize = 512 * 1024;
 const BIOS_DIGEST: &str = "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805";
 const RAM_LEN: usize = 2 * 1024 * 1024;
@@ -87,15 +90,19 @@ impl Memory {
             0x1f80_0000..=0x1f80_03ff => store(&mut self.scratch, address, width, value),
             0x1f80_1000..=0x1f80_1023 => {
                 let index = (address as usize & 31) >> 2;
-                let writable = match index {
-                    0 | 1 => 0x00ff_ffff,
-                    3 | 5 | 6 => 0x2f1f_ffff,
-                    _ => u32::MAX,
-                };
+                let writable = control_mask(index);
                 self.control[index] = ((value & mask(width)) << lane(address)) & writable;
             }
             _ => {}
         }
+    }
+}
+
+fn control_mask(index: usize) -> u32 {
+    match index {
+        0 | 1 => 0x00ff_ffff,
+        3 | 5 | 6 => 0x2f1f_ffff,
+        _ => u32::MAX,
     }
 }
 

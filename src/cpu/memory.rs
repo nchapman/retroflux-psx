@@ -204,3 +204,53 @@ impl Cpu {
         }
     }
 }
+
+use retroflux_state::{Error, Kind, Reader, State, Writer};
+
+// Isolated writes can expose previously invalid words. Preserve all four
+// words even for disabled or partially filled lines, not just cache hits.
+impl State for Line {
+    const SIZE: usize = 2 * u32::SIZE + <[u32; 4]>::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> retroflux_state::Result<()> {
+        w.write(&self.tag)?;
+        w.write(&self.valid)?;
+        w.write(&self.words)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> retroflux_state::Result<Self> {
+        Ok(Self {
+            tag: r.read()?,
+            valid: r.read()?,
+            words: r.read()?,
+        })
+    }
+}
+
+impl State for Cache {
+    const SIZE: usize = u32::SIZE + <[Line; 256]>::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> retroflux_state::Result<()> {
+        w.write(&self.control)?;
+        w.write(&self.lines)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> retroflux_state::Result<Self> {
+        let offset = r.position();
+        let control: u32 = r.read()?;
+        if control & 0x440 != 0 {
+            return Err(Error::new(offset, Kind::Invariant("reserved BIU bits")));
+        }
+        let lines: [Line; 256] = r.read()?;
+        for (i, line) in lines.iter().enumerate() {
+            let untagged = line.tag == 0 && line.valid == 0;
+            if line.valid > 15 || (!untagged && line.tag & 0xfff != (i as u32) << 4) {
+                return Err(Error::new(
+                    offset + u32::SIZE + i * Line::SIZE,
+                    Kind::Invariant("invalid instruction cache tag or valid mask"),
+                ));
+            }
+        }
+        Ok(Self { control, lines })
+    }
+}

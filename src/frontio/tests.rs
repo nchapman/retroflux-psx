@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
+use retroflux_state::{State, decode, encode};
 
 #[test]
 fn invalid_widths_have_no_serial_side_effects() {
@@ -152,7 +153,7 @@ fn serial_write_commits_at_final_ack_then_reads_back_with_checksum() {
     stage(&mut io, 1023, 0x7d);
     io.write(DATA, 1, 0);
     io.advance(BYTE - 1);
-    let checkpoint = io.serial_state();
+    let checkpoint: SerialState = decode(&snapshot(&io)).unwrap();
     let mut branch = io.clone();
     assert_eq!(io.card()[CARD_SIZE - 1], 0);
     io.advance(1);
@@ -201,4 +202,78 @@ fn invalid_checksum_and_out_of_range_access_do_not_mutate_card() {
         assert_eq!(transfer(&mut io, 0, 256), byte);
     }
     assert_eq!(transfer(&mut io, 0, 0), 0xff);
+}
+
+fn snapshot(io: &FrontIo) -> [u8; SerialState::SIZE] {
+    let mut bytes = [0; SerialState::SIZE];
+    encode(&io.serial_state(), &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn snapshot_preserves_latched_pad_and_pending_ack() {
+    let mut io = FrontIo::default();
+    select(&mut io, SELECT);
+    transfer(&mut io, 1, 64);
+    io.set_buttons(0x1234);
+    io.write(DATA, 1, 0x42);
+    io.advance(BYTE + 63);
+    io.set_buttons(0);
+    let mut branch = FrontIo::default();
+    branch.restore_serial(decode(&snapshot(&io)).unwrap());
+    for port in [&mut io, &mut branch] {
+        assert_eq!(port.next_event(), Some(1));
+        port.advance(1);
+        assert!(port.irq());
+        assert_eq!(port.read(DATA, 1), 0x41);
+        port.write(CONTROL, 2, SELECT | 0x10);
+        port.advance(32);
+        assert_eq!(transfer(port, 0, 64), 0x5a);
+        assert_eq!(transfer(port, 0, 64), 0xcb);
+        assert_eq!(transfer(port, 0, 0), 0xed);
+    }
+    assert_eq!(snapshot(&io), snapshot(&branch));
+}
+
+#[test]
+fn snapshot_rejects_invalid_shift_phase_and_card_indices() {
+    let mut io = FrontIo::default();
+    card(&mut io, b'R', 0, 8);
+    for _ in 0..3 {
+        transfer(&mut io, 0, 256);
+    }
+    let bytes = snapshot(&io);
+    io.card_mut().fill(0xaa);
+    assert_eq!(bytes, snapshot(&io));
+    io.restore_serial(decode(&bytes).unwrap());
+    assert_eq!(transfer(&mut io, 0, 256), 0);
+    assert_eq!(transfer(&mut io, 0, 256), 0xaa);
+    // TX remaining, port bit, phase tag, byte cursor, sector high byte.
+    for (offset, value) in [(8, 9), (29, 8), (32, 255), (33, 128), (41, 4)] {
+        let mut bad = bytes;
+        bad[offset] = value;
+        assert!(decode::<SerialState>(&bad).is_err(), "offset {offset}");
+    }
+}
+
+#[test]
+fn snapshot_resumes_partial_sector_with_running_checksum() {
+    let mut io = FrontIo::default();
+    card(&mut io, b'W', 100, 8);
+    transfer(&mut io, 0x35, 256);
+    let mut branch = FrontIo::default();
+    branch.restore_serial(decode(&snapshot(&io)).unwrap());
+    for port in [&mut io, &mut branch] {
+        for _ in 1..128 {
+            transfer(port, 0xaa, 256);
+        }
+        transfer(port, 100 ^ 0x35 ^ 0xaa, 256);
+        transfer(port, 0, 256);
+        transfer(port, 0, 256);
+        assert_eq!(transfer(port, 0, 0), b'G');
+        assert_eq!(port.card_changes(), 1);
+        assert_eq!(port.card()[100 * 128], 0x35);
+    }
+    assert_eq!(io.card(), branch.card());
+    assert_eq!(snapshot(&io), snapshot(&branch));
 }

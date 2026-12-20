@@ -11,6 +11,7 @@
 
 mod color;
 mod geometry;
+mod state;
 #[cfg(test)]
 mod tests;
 

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 mod display;
 mod draw;
+mod state;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -97,20 +98,23 @@ impl Gpu {
     /// GP0 input capacity, distinct from the DMA block readiness bit.
     pub fn can_write(&self) -> bool {
         self.fifo.len() < 16
-            || (matches!(self.pending, Pending::Command) && self.fifo.len() < 16 + self.threshold())
+            || (matches!(self.pending, Pending::Command)
+                && self.fifo.len() < 16 + Self::threshold(self.fifo[0]))
     }
 
     /// GPUSTAT bit 28: ready to start another DMA block or linked-list node.
     pub fn dma_ready(&self) -> bool {
         match self.pending {
             Pending::Quad(..) | Pending::Polyline(..) => false,
-            Pending::Command => self.fifo.is_empty() || self.fifo.len() < self.threshold(),
+            Pending::Command => {
+                self.fifo.is_empty() || self.fifo.len() < Self::threshold(self.fifo[0])
+            }
             _ => self.fifo.is_empty(),
         }
     }
 
-    fn threshold(&self) -> usize {
-        let op = self.fifo[0] >> 24;
+    fn threshold(first: u32) -> usize {
+        let op = first >> 24;
         match op {
             0x02 => 3,
             0x60..=0x7f if op & 4 != 0 || op & 0x18 == 0 => 3,

@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 
 mod decode;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -36,11 +37,11 @@ pub struct Mdec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
     #[default]
-    Idle,
-    Start,
-    Parameter,
-    Transform,
-    Drain,
+    Idle = 0,
+    Start = 1,
+    Parameter = 2,
+    Transform = 3,
+    Drain = 4,
 }
 
 impl Mdec {

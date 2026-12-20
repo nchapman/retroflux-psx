@@ -4,6 +4,7 @@ use super::{
     envelope::{Envelope, Sweep},
     gaussian, sat,
 };
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Default)]
 pub(super) struct Voice {
@@ -152,5 +153,71 @@ impl Voice {
         if !enabled {
             self.envelope.stop();
         }
+    }
+}
+
+impl State for Voice {
+    const SIZE: usize = <[u16; 6]>::SIZE
+        + 2 * Sweep::SIZE
+        + Envelope::SIZE
+        + u16::SIZE
+        + 2 * u32::SIZE
+        + bool::SIZE
+        + u16::SIZE
+        + 2 * i16::SIZE
+        + 32 * i16::SIZE
+        + 3 * u8::SIZE
+        + u16::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.regs)?;
+        w.write(&self.volume)?;
+        w.write(&self.envelope)?;
+        w.write(&self.sustain_threshold)?;
+        w.write(&(self.loop_address as u32))?;
+        w.write(&self.manual_loop)?;
+        w.write(&(self.address as u32))?;
+        w.write(&self.header)?;
+        w.write(&self.history.map(|sample| sample as i16))?;
+        w.write(&self.decoded)?;
+        w.write(&(self.read_pos as u8))?;
+        w.write(&(self.available as u8))?;
+        w.write(&self.delay)?;
+        w.write(&(self.phase as u16))
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let voice = Self {
+            regs: r.read()?,
+            volume: r.read()?,
+            envelope: r.read()?,
+            sustain_threshold: r.read()?,
+            loop_address: r.read::<u32>()? as usize,
+            manual_loop: r.read()?,
+            address: r.read::<u32>()? as usize,
+            header: r.read()?,
+            history: r.read::<[i16; 2]>()?.map(i32::from),
+            decoded: r.read()?,
+            read_pos: usize::from(r.read::<u8>()?),
+            available: usize::from(r.read::<u8>()?),
+            delay: r.read()?,
+            phase: usize::from(r.read::<u16>()?),
+        };
+        let unwritten = voice.sustain_threshold == 0 && voice.regs[4..] == [0, 0];
+        // The ADPCM writer advances four slots only when fewer than 11 remain.
+        if voice.address > RAM_MASK
+            || voice.loop_address > RAM_MASK
+            || voice.loop_address & 3 != 0
+            || voice.read_pos >= 32
+            || voice.available > 14
+            || (voice.read_pos + voice.available) & 3 != 0
+            || voice.delay > 4
+            || voice.phase >= 4096
+            || (!unwritten && voice.sustain_threshold != ((voice.regs[4] & 15) + 1) << 11)
+        {
+            return Err(Error::new(offset, Kind::Invariant("invalid SPU voice")));
+        }
+        Ok(voice)
     }
 }

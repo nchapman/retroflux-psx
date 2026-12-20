@@ -1,5 +1,6 @@
 //! Run-length decoding, fixed-point inverse transform and pixel packing.
 
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 use std::collections::VecDeque;
 
 type Matrix = [[i16; 8]; 8];
@@ -20,7 +21,7 @@ pub(super) struct Decoder {
     scale: i32,
     coeff: Matrix,
     position: usize,
-    block: usize,
+    pub(super) block: usize,
     cr: Block,
     cb: Block,
 }
@@ -185,4 +186,54 @@ fn rgb(y: i8, cb: i8, cr: i8) -> [u8; 3] {
     // Beetle truncates the two green products at different precisions.
     let green = ((-88 * cb) & !31) + ((-183 * cr) & !7);
     [359 * cr, green, 454 * cb].map(|v| clamp9(i32::from(y) + ((v + 128) >> 8)) as u8 ^ 128)
+}
+
+impl State for Decoder {
+    const SIZE: usize = 4 + 128 + 2 * Matrix::SIZE + 2 * Block::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&(self.table_index as u8))?;
+        w.write(&self.quant)?;
+        w.write(&self.matrix)?;
+        w.write(&(self.scale as u8))?;
+        w.write(&self.coeff)?;
+        w.write(&(self.position as u8))?;
+        w.write(&(self.block as u8))?;
+        w.write(&self.cr)?;
+        w.write(&self.cb)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let decoder = Self {
+            table_index: usize::from(r.read::<u8>()?),
+            quant: r.read()?,
+            matrix: r.read()?,
+            scale: i32::from(r.read::<u8>()?),
+            coeff: r.read()?,
+            position: usize::from(r.read::<u8>()?),
+            block: usize::from(r.read::<u8>()?),
+            cr: r.read()?,
+            cb: r.read()?,
+        };
+        // Preserve the input bounds used by both fixed-point dot products.
+        if decoder.table_index > 32
+            || decoder.scale > 63
+            || decoder.position >= 64
+            || decoder.block >= 6
+            || decoder
+                .matrix
+                .as_flattened()
+                .iter()
+                .any(|x| !(-4096..4096).contains(x))
+            || decoder
+                .coeff
+                .as_flattened()
+                .iter()
+                .any(|x| !(-16384..16384).contains(x))
+        {
+            return Err(Error::new(offset, Kind::Invariant("invalid MDEC decoder")));
+        }
+        Ok(decoder)
+    }
 }

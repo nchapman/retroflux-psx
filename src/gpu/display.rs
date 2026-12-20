@@ -1,5 +1,6 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
 use super::Gpu;
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const CLOCK_RATIO: u32 = 103_896;
 const DIVISORS: [u32; 4] = [10, 8, 5, 4];
@@ -306,5 +307,171 @@ impl Gpu {
         self.display.mode & 0x24 == 0x24
             && self.drawing.mode & 0x400 == 0
             && (y & 1) == ((self.display.y + u32::from(self.scan.read_field)) & 1)
+    }
+}
+
+impl State for Display {
+    const SIZE: usize = 7 * u32::SIZE + bool::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.mode)?;
+        w.write(&self.off)?;
+        w.write(&self.x)?;
+        w.write(&self.y)?;
+        w.write(&self.horizontal)?;
+        w.write(&self.vertical)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let d = Self {
+            mode: r.read()?,
+            off: r.read()?,
+            x: r.read()?,
+            y: r.read()?,
+            horizontal: r.read()?,
+            vertical: r.read()?,
+        };
+        if d.mode > 255
+            || d.x & !0x3fe != 0
+            || d.y > 511
+            || d.horizontal.iter().any(|&v| v > 4095)
+            || d.vertical.iter().any(|&v| v > 1023)
+        {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("invalid GPU display registers"),
+            ));
+        }
+        Ok(d)
+    }
+}
+
+// 2800 clocks at the fastest pixel rate, two fields of 240 lines.
+const MAX_PIXELS: usize = 700 * 480;
+const FRAME_SIZE: usize = 2 * u16::SIZE + MAX_PIXELS * 3;
+
+fn write_frame(w: &mut Writer<'_>, width: usize, pixels: &[u32]) -> Result<()> {
+    w.write(&(width as u16))?;
+    w.write(&((pixels.len() / width.max(1)) as u16))?;
+    for row in pixels.chunks(width.max(1)) {
+        let mut bytes = [0; 700 * 3];
+        for (dst, pixel) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(row) {
+            dst.copy_from_slice(&pixel.to_le_bytes()[..3]);
+        }
+        w.bytes(&bytes[..row.len() * 3])?;
+    }
+    super::state::pad(w, (MAX_PIXELS - pixels.len()) * 3)
+}
+
+fn read_frame(r: &mut Reader<'_>) -> Result<(usize, usize, Vec<u32>)> {
+    let offset = r.position();
+    let width = usize::from(r.read::<u16>()?);
+    let height = usize::from(r.read::<u16>()?);
+    if (width, height) != (0, 0)
+        && (!matches!(width, 256..=280 | 320..=350 | 365..=400 | 512..=560 | 640..=700)
+            || !(1..=480).contains(&height)
+            || (height > 240 && !height.is_multiple_of(2)))
+    {
+        return Err(Error::new(
+            offset,
+            Kind::Invariant("invalid GPU frame geometry"),
+        ));
+    }
+    let len = width * height;
+    let pixels = r
+        .bytes(3 * len)?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]))
+        .collect();
+    super::state::padding(r, (MAX_PIXELS - len) * 3)?;
+    Ok((width, height, pixels))
+}
+
+impl State for Scan {
+    const SIZE: usize = 9 * u32::SIZE + 2 * u64::SIZE + 7 * bool::SIZE + 2 * FRAME_SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.remaining)?;
+        w.write(&self.fraction)?;
+        w.write(&self.grid)?;
+        w.write(&self.dots)?;
+        w.write(&self.dot_phase)?;
+        w.write(&self.hblank)?;
+        w.write(&self.vblank)?;
+        w.write(&self.phase)?;
+        w.write(&self.field)?;
+        w.write(&self.read_field)?;
+        w.write(&self.lines)?;
+        w.write(&self.line)?;
+        w.write(&self.offset)?;
+        w.write(&self.read_y)?;
+        w.write(&self.started)?;
+        w.write(&self.count)?;
+        w.write(&self.interlace)?;
+        w.write(&self.crop_start)?;
+        write_frame(w, self.width, &self.pixels)?;
+        write_frame(w, self.published_width, &self.published)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let mut s = Self {
+            remaining: r.read()?,
+            fraction: r.read()?,
+            grid: r.read()?,
+            dots: r.read()?,
+            dot_phase: r.read()?,
+            hblank: r.read()?,
+            vblank: r.read()?,
+            phase: r.read()?,
+            field: r.read()?,
+            read_field: r.read()?,
+            lines: r.read()?,
+            line: r.read()?,
+            offset: r.read()?,
+            read_y: r.read()?,
+            started: r.read()?,
+            count: r.read()?,
+            interlace: r.read()?,
+            crop_start: r.read()?,
+            ..Self::default()
+        };
+        // GP1 mode may already describe a different field. Validate latched
+        // timing and geometry independently of the current registers.
+        if !(1..=if s.hblank { 200 } else { 3213 }).contains(&s.remaining)
+            || s.fraction > 0xffff
+            || !(1..=128).contains(&s.grid)
+            || s.dot_phase >= 10
+            || !matches!(
+                (s.lines, s.interlace),
+                (263 | 314, false) | (262 | 263 | 312 | 313, true)
+            )
+            || s.line >= s.lines
+            || s.offset > 511
+            || s.read_y > 511
+            || !(488..=728).contains(&s.crop_start)
+        {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("invalid GPU scan timing"),
+            ));
+        }
+        (s.width, s.height, s.pixels) = read_frame(r)?;
+        (s.published_width, _, s.published) = read_frame(r)?;
+        if (s.started && (s.width == 0 || s.line >= 256))
+            || (!s.started && (s.width != s.published_width || s.pixels != s.published))
+            || (s.count != 0 && s.published_width == 0)
+            || (s.interlace && !s.height.is_multiple_of(2))
+            || (!s.interlace && s.height > 240)
+        {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("inconsistent GPU scanout"),
+            ));
+        }
+        Ok(s)
     }
 }

@@ -1,6 +1,7 @@
 //! Stock NTSC-U power-on, CPU bus and device deadlines.
 
 mod devices;
+mod state;
 use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Cpu};
 use crate::dma::Dma;
@@ -251,12 +252,30 @@ mod tests {
         let bios = std::fs::read(format!("firmware/{BIOS_NAME}")).unwrap();
         let disc = ChdDisc::open(std::env::var_os("PSX_DISC").unwrap()).unwrap();
         let mut machine = System::load(BIOS_NAME, &bios, disc).unwrap();
+        let mut checkpoint = vec![0; System::STATE_BYTES];
+        let mut expected = checkpoint.clone();
+        let mut actual = checkpoint.clone();
         for i in 1..=std::env::var("PSX_FRAMES")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(2)
         {
+            let branch = i <= 2 || i % 30 == 0 || (100..=110).contains(&i);
+            if branch {
+                machine.serialize(&mut checkpoint).unwrap();
+            }
             machine.run_frame(0).unwrap();
+            if branch {
+                machine.serialize(&mut expected).unwrap();
+                let audio = machine.audio().to_vec();
+                machine
+                    .unserialize(&checkpoint)
+                    .unwrap_or_else(|e| panic!("frame {i}: {e}"));
+                machine.run_frame(0).unwrap();
+                machine.serialize(&mut actual).unwrap();
+                assert!(expected == actual, "continuation diverged at {i}");
+                assert!(audio == machine.audio());
+            }
             let (pixels, w, h) = machine.frame();
             if i < 8 || i % 30 == 0 {
                 eprintln!(

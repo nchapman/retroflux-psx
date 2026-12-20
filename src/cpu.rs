@@ -7,6 +7,7 @@
 mod cop0;
 mod cop2;
 mod memory;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -221,7 +222,12 @@ impl Cpu {
     // Operands were latched at decode. A second load to the same destination
     // cancels writeback; LWL/LWR can still forward the uncommitted value.
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
-        let load = self.load.take()?;
+        let Some(load) = self.load.take() else {
+            // DO_LDS ORs even the dummy destination (0x22 & 31) into the
+            // overlap selector, so an empty slot can redirect the next tick.
+            self.active |= 2;
+            return None;
+        };
         let canceled = replacing == Some(load.reg);
         let reg = if canceled { 0 } else { load.reg };
         self.gpr[reg] = load.value;

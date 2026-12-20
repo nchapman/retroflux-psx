@@ -1,5 +1,6 @@
 //! GP0 rectangle transfers. Each axis wraps independently at the VRAM boundary.
 use super::{Gpu, Pending};
+use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy)]
 pub(super) struct Cursor {
@@ -123,5 +124,38 @@ impl Gpu {
                 self.vram[address(origin & !15, x, y)] = value as u16;
             }
         }
+    }
+}
+
+impl State for Cursor {
+    const SIZE: usize = 5 * u32::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&[self.origin, self.width, self.x, self.y, self.rows])
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let offset = r.position();
+        let [origin, width, x, y, rows] = r.read::<[u32; 5]>()?;
+        // The origin is a raw GP0 word. A checkpoint is always between
+        // complete words, even if the previous word straddled two rows.
+        if !(1..=1024).contains(&width)
+            || x >= width
+            || y >= 512
+            || !(1..=512 - y).contains(&rows)
+            || (y * width + x) & 1 != 0
+        {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("invalid GPU transfer cursor"),
+            ));
+        }
+        Ok(Self {
+            origin,
+            width,
+            x,
+            y,
+            rows,
+        })
     }
 }

@@ -262,3 +262,49 @@ fn unsupported_expansion_channel_stays_pending() {
     assert_eq!(dma.read(BASE + 0x58), START | TRIGGER);
     assert!(bus.ram.is_empty());
 }
+
+#[test]
+fn snapshot_resumes_word_debt_and_same_tick_restart() {
+    use retroflux_state::{State, decode, encode};
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram.extend([(0, 11), (4, 22), (8, 33)]);
+    dma.write(DPCR, 0x80000);
+    start(&mut dma, &mut bus, SPU, 0, 3, FROM_RAM);
+    dma.advance(7, &mut bus);
+    dma.write(BASE + 0x40, 16);
+    dma.write(BASE + 0x44, 1);
+    dma.write(BASE + 0x48, START);
+    let mut bytes = [0; Dma::SIZE];
+    encode(&dma, &mut bytes).unwrap();
+    let mut branch = (decode::<Dma>(&bytes).unwrap(), bus.clone());
+    assert_eq!(dma, branch.0);
+    for (d, b) in [(&mut dma, &mut bus), (&mut branch.0, &mut branch.1)] {
+        assert_eq!(d.next_event_in(), 121);
+        d.advance(0, b);
+        assert_eq!(b.ram[&16], 33);
+        d.advance(121, b);
+    }
+    assert_eq!((dma, bus), branch);
+}
+
+#[test]
+fn snapshot_rejects_bad_phase_registers_debt_kick_and_drain_padding() {
+    use retroflux_state::{State, decode, encode};
+    let mut bytes = [0; Dma::SIZE];
+    encode(&Dma::default(), &mut bytes).unwrap();
+    for (offset, value) in [
+        (8, 128),
+        (9, 128),
+        (16, 1),
+        (21, 4),
+        (31, 1),
+        (39, 1),
+        (40, 2),
+        (41, 1),
+    ] {
+        let mut bad = bytes;
+        bad[offset] = value;
+        assert!(decode::<Dma>(&bad).is_err(), "offset {offset}");
+    }
+}

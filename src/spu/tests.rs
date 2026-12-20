@@ -139,7 +139,7 @@ fn decoder_irq_waits_until_after_key_on_and_key_writes_replace() {
 }
 
 #[test]
-fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_clone() {
+fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_restore() {
     let mut s = Spu::default();
     for (offset, value) in [
         (0x180, 0x3fff),
@@ -172,7 +172,7 @@ fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_clone()
         s.advance_with_cd(TICK, || input(i));
     }
     s.advance(301);
-    let mut branch = s.clone();
+    let mut branch: Spu = retroflux_state::decode(&snapshot(&s)).unwrap();
     let mut n = 35;
     s.advance_with_cd(65 * TICK - 301, || {
         n += 1;
@@ -224,4 +224,75 @@ fn noise_modulates_the_next_voice_before_left_right_volume() {
     assert_eq!(frames[15], [3794, 1897]);
     assert_eq!(frames[23], [6805, 3402]);
     assert_eq!(s.read(BASE + 0x19c), 2);
+}
+
+fn snapshot(s: &Spu) -> Vec<u8> {
+    use retroflux_state::State;
+    let mut bytes = vec![0xff; Spu::SIZE];
+    retroflux_state::encode(s, &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn state_resumes_voice_ram_irq_pending_keys_and_fractional_clock() {
+    let mut s = looping_voice();
+    s.write(BASE + 0x1a4, 0x400);
+    s.write(CONTROL, 0xffc0);
+    s.advance(19 * TICK + 123);
+    s.write(BASE + 0x188, 2);
+    s.write(BASE + 0x18c, 1);
+    s.write(ADDRESS, 0x400);
+    s.read(PORT);
+    let bytes = snapshot(&s);
+    let mut branch: Spu = retroflux_state::decode(&bytes).unwrap();
+    assert_eq!(snapshot(&branch), bytes);
+    assert!(branch.irq_asserted());
+    assert_eq!(s.dma_read(), branch.dma_read());
+    s.advance(600 * TICK - 123);
+    branch.advance(600 * TICK - 123);
+    assert_eq!(
+        s.drain_samples().collect::<Vec<_>>(),
+        branch.drain_samples().collect::<Vec<_>>()
+    );
+    assert_eq!(snapshot(&s), snapshot(&branch));
+}
+
+#[test]
+fn state_bounds_pending_samples_without_stopping_capture() {
+    let mut s = Spu::default();
+    s.advance(4096 * TICK);
+    s.advance_with_cd(TICK, || [123, 456]);
+    let mut branch: Spu = retroflux_state::decode(&snapshot(&s)).unwrap();
+    assert_eq!(branch.drain_samples().count(), 4096);
+    assert_eq!(branch.read(PORT), 123);
+    branch.advance(TICK);
+    assert_eq!(branch.drain_samples().count(), 1);
+}
+
+#[test]
+fn state_rejects_invalid_voice_strobes_ram_clock_length_and_padding() {
+    use retroflux_state::State;
+    let bytes = snapshot(&Spu::default());
+    let count = Spu::SIZE - 4096 * 4 - 2;
+    let voice_end = super::Voice::SIZE;
+    let keys = 24 * voice_end + 2 * super::Sweep::SIZE + (32 + 16) * 2;
+    for (offset, value) in [
+        (20, 4),
+        (voice_end - 5, 32),
+        (voice_end - 1, 16),
+        (keys, 1),      // pending key without a corresponding register write
+        (keys + 10, 4), // transfer past sound RAM
+        (keys + 13, 2), // capture ring overflow
+        (keys + 14, 1), // IRQ asserted while disabled
+        (count - 3, 3),
+        (count + 1, 17),
+        (count + 2, 1),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        assert!(
+            retroflux_state::decode::<Spu>(&bad).is_err(),
+            "offset {offset}"
+        );
+    }
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! HC05 command reception, response phases and mechanical timing.
 use super::sector::{bcd, from_bcd, lba, msf};
+use super::state::check;
 use super::{ACK, CLOCK, COMPLETE, Disc, Drive, ERROR, Motion, Response};
+use retroflux_state::{Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Phase {
@@ -367,5 +369,94 @@ impl Drive {
             self.sector_in += self.interval();
         }
         self.dirty = false;
+    }
+}
+
+impl State for Jitter {
+    const SIZE: usize = 4 * u32::SIZE + u64::SIZE;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&[self.x, self.y, self.z, self.carry])?;
+        w.write(&self.lcg)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let [x, y, z, carry] = r.read()?;
+        check(
+            r,
+            y != 0 && carry < 4_294_584_393,
+            "invalid CD jitter state",
+        )?;
+        Ok(Self {
+            x,
+            y,
+            z,
+            carry,
+            lcg: r.read()?,
+        })
+    }
+}
+
+impl State for Command {
+    const SIZE: usize = 1 + u32::SIZE + 2 + 16 + 3 + 32;
+
+    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        w.write(&self.op)?;
+        w.write(&self.delay)?;
+        w.bytes(&match self.phase {
+            Phase::Start => [0, 0],
+            Phase::Receive(arg) => [1, arg],
+            Phase::Execute => [2, 0],
+            Phase::Second => [3, 0],
+        })?;
+        w.bytes(&self.fifo)?;
+        w.bytes(&[self.read, self.write, self.count as u8])?;
+        w.bytes(&self.args)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let op = r.read()?;
+        let delay = r.read()?;
+        let phase = match r.read::<[u8; 2]>()? {
+            [0, 0] => Phase::Start,
+            [1, arg] => Phase::Receive(arg),
+            [2, 0] => Phase::Execute,
+            [3, 0] => Phase::Second,
+            _ => {
+                return Err(retroflux_state::Error::new(
+                    r.position() - 2,
+                    retroflux_state::Kind::Invariant("invalid CD command phase"),
+                ));
+            }
+        };
+        let fifo = r.read()?;
+        let [read, write, count] = r.read::<[u8; 3]>()?;
+        check(
+            r,
+            read < 32 && write < 32 && count <= 32,
+            "invalid CD argument cursor",
+        )?;
+        let valid = match phase {
+            Phase::Start => count == 0 && delay <= 15_315,
+            Phase::Receive(_) => (1..=2000).contains(&delay),
+            Phase::Execute => (1..=8500).contains(&delay),
+            Phase::Second => {
+                count == 0
+                    && (delay == 0
+                        || (matches!(op, 7..=10 | 0x12 | 0x15 | 0x16 | 0x1a | 0x1e)
+                            && delay <= 4 * CLOCK))
+            }
+        };
+        check(r, valid, "invalid CD command timing")?;
+        Ok(Self {
+            op,
+            delay,
+            phase,
+            fifo,
+            read,
+            write,
+            count: usize::from(count),
+            args: r.read()?,
+        })
     }
 }

@@ -5,11 +5,15 @@
 //! Port 2 always returns the pulled-up line and never acknowledges.
 
 mod devices;
+mod state;
+
 #[cfg(test)]
 mod tests;
 
 use devices::Port;
 
+const MODE_MASK: u16 = 0x13f;
+const CONTROL_MASK: u16 = 0x3f2f;
 const DATA: u32 = 0x1f80_1040;
 const STATUS: u32 = DATA + 4;
 const MODE: u32 = DATA + 8;
@@ -220,9 +224,9 @@ impl FrontIo {
                     remaining: 0,
                 }
             }
-            MODE => c.mode = value & 0x13f,
+            MODE => c.mode = value & MODE_MASK,
             CONTROL => {
-                c.control = value & 0x3f2f;
+                c.control = value & CONTROL_MASK;
                 if value & 0x10 != 0 {
                     c.irq = false;
                 }
