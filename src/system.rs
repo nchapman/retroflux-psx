@@ -134,12 +134,15 @@ impl System {
                 return Err(io::Error::other("display deadline exceeded"));
             }
         }
+        // Beetle forces outstanding device work before exposing frame RAM.
+        self.bus.service_dma();
+        self.bus.sample_lines();
         self.audio.clear();
         self.audio.extend(self.bus.devices.spu.drain_samples());
         Ok(())
     }
 
-    /// Issue one instruction or wait through the next DMA arbitration point.
+    /// Issue one instruction or perform a halted fetch during DMA.
     ///
     /// # Errors
     /// Fails when the mounted media cannot supply requested sectors.
@@ -150,24 +153,25 @@ impl System {
     fn execute(&mut self, batch: bool) -> io::Result<()> {
         let before = self.cpu.cycles();
         let bus = &mut self.bus;
-        if bus.dma.cpu_halted(&bus.devices) {
-            self.cpu.stall(bus.dma.next_event_in() - bus.dma_elapsed);
+        let mut port = CpuPort {
+            bus,
+            accessed: false,
+            now: before,
+            result: Ok(()),
+        };
+        if port.bus.dma.cpu_halted(&port.bus.devices) {
+            let until_event = port.bus.next_event();
+            self.cpu.halt_fetch(&mut port, until_event);
         } else {
             self.cpu
-                .set_dma_cycle_steal(bus.dma.cycle_steal(&bus.devices));
-            self.cpu.set_irq(bus.interrupts.pending());
+                .set_dma_cycle_steal(port.bus.dma.cycle_steal(&port.bus.devices));
+            self.cpu.set_irq(port.bus.interrupts.pending());
             // A CPU access can change the next deadline or IRQ level. Never
             // batch past it, even when a delayed load hides all its cycles.
-            let deadline = if batch && !bus.timers.dot_clock_active() {
-                before + u64::from(bus.next_event())
+            let deadline = if batch && !port.bus.timers.dot_clock_active() {
+                before + u64::from(port.bus.next_event())
             } else {
                 before
-            };
-            let mut port = CpuPort {
-                bus,
-                accessed: false,
-                now: before,
-                result: Ok(()),
             };
             loop {
                 self.cpu.step(&mut port);
@@ -175,10 +179,9 @@ impl System {
                     break;
                 }
             }
-            port.result?;
-            return port.bus.advance((self.cpu.cycles() - port.now) as u32);
         }
-        bus.advance((self.cpu.cycles() - before) as u32)
+        port.result?;
+        port.bus.advance((self.cpu.cycles() - port.now) as u32)
     }
 }
 
@@ -396,6 +399,34 @@ mod tests {
         }
         machine.serialize(&mut start).unwrap();
         assert!(expected == start);
+    }
+
+    #[test]
+    fn presentation_services_partial_dma_without_resetting_its_phase() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        // The startup grant covers the first 64 of 65 ordering table links.
+        machine.bus.write(0x1f80_10f0, 4, 0x0800_0000);
+        machine.bus.write(0x1f80_10e0, 4, 256);
+        machine.bus.write(0x1f80_10e4, 4, 65);
+        machine.bus.write(0x1f80_10e8, 4, 0x1100_0002);
+        let presentation = ((3412_u64 * 519 + 259) << 16).div_ceil(103_896);
+        machine.bus.devices.gpu.advance(presentation - 10);
+        machine.run_frame(0).unwrap();
+        assert_eq!(&machine.ram()[..4], &[255, 255, 255, 0]);
+        assert_eq!(machine.bus.dma.next_event_in(), 118);
+    }
+
+    #[test]
+    fn cd_dma_repeats_uncached_fetches_without_retiring_the_instruction() {
+        let mut machine = System::from_memory(Memory::with_program(&[0x2408_0001]));
+        machine.bus.write(0x1f80_10f0, 4, 0x8000);
+        machine.bus.write(0x1f80_10b4, 4, 512);
+        machine.bus.write(0x1f80_10b8, 4, 0x1100_0000);
+        assert!(machine.bus.dma.cpu_halted(&machine.bus.devices));
+        machine.step().unwrap();
+        assert_eq!(machine.cpu.cycles(), 5);
+        assert_eq!(machine.cpu.pc(), 0xbfc0_0000);
+        assert_eq!(machine.cpu.reg(8), 0);
     }
 
     #[test]

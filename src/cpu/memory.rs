@@ -78,6 +78,17 @@ impl Cache {
 }
 
 impl Cpu {
+    // DMA holds the PC, not the fetch stage. Repeated uncached fetches
+    // can straddle an event; only cache hits can skip to the exact deadline.
+    pub(crate) fn halt_fetch(&mut self, bus: &mut impl Bus, until_event: u32) {
+        let deadline = self.cycles + u64::from(until_event);
+        self.fetch(bus);
+        self.issue_clock();
+        if self.pc < 0xa000_0000 && self.cache.control & ENABLE != 0 && self.cycles < deadline {
+            self.stall((deadline - self.cycles) as u32);
+        }
+    }
+
     fn stop_overlap(&mut self) {
         self.overlap[self.active] = 0;
         self.active = 0;
@@ -131,11 +142,13 @@ impl Cpu {
         if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
             // The final load-use delay follows the device's own read strobe.
             let strobe = self.cycles - if cop { 1 } else { 2 };
-            // DMA/GPU reads sample existing state and timers advance locally before
-            // dispatching the final clock's events. SPU reads include the wait.
-            let local_clock =
-                matches!(address, 0x1f80_1080..=0x1f80_113f | 0x1f80_1810..=0x1f80_1817);
-            bus.synchronize(strobe - u64::from(local_clock));
+            // Dispatch before the register wait. Only SPU and serial reads
+            // catch up through the wait; timers add their last clock locally.
+            let dispatch = match address {
+                0x1f80_1040..=0x1f80_104f | 0x1f80_1c00..=0x1f80_1fff => strobe,
+                _ => strobe - u64::from(wait(address, width)),
+            };
+            bus.synchronize(dispatch);
         }
         let value = if address == BIU {
             self.cache.control

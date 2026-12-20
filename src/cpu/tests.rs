@@ -277,13 +277,24 @@ fn divide_edge_cases_and_dma_stalls() {
 }
 
 #[test]
-fn dma_register_read_dispatches_events_before_the_register_wait() {
-    let mut cpu = Cpu::default();
-    let mut bus = Memory::bios(&[0x8c22_0000]);
-    cpu.gpr[1] = 0x1f80_10a8;
-    cpu.step(&mut bus);
-    assert_eq!(bus.synchronized, Some(7));
-    assert_eq!(cpu.cycles(), 10);
+fn register_reads_dispatch_before_the_wait_unless_the_device_catches_up() {
+    for (op, address, cost, dispatch) in [
+        (0x8c22_0000, 0x1f80_10a8, 1, 7), // DMA
+        (0x8c22_0000, 0x1f80_1070, 1, 7), // IRQ
+        (0x9022_0000, 0x1f80_1800, 6, 7), // CD status
+        (0x9422_0000, 0x1f80_1800, 12, 7),
+        (0x8c22_0000, 0x1f80_1800, 24, 7),
+        (0x8c22_0000, 0x1f80_1824, 1, 7),   // MDEC
+        (0x9422_0000, 0x1f80_1dae, 16, 23), // SPU
+        (0x9422_0000, 0x1f80_1044, 1, 8),   // serial
+    ] {
+        let mut cpu = Cpu::default();
+        let mut bus = Memory::bios(&[op]);
+        cpu.gpr[1] = address;
+        cpu.step(&mut bus);
+        assert_eq!(bus.synchronized, Some(dispatch), "{address:#x}");
+        assert_eq!(cpu.cycles(), 9 + cost);
+    }
 }
 
 #[test]

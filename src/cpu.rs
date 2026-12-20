@@ -180,6 +180,14 @@ impl Cpu {
         self.overlap[self.active] = 0;
     }
 
+    fn issue_clock(&mut self) {
+        if self.overlap[self.active] == 0 {
+            self.cycles += 1;
+        } else {
+            self.overlap[self.active] -= 1;
+        }
+    }
+
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
     pub fn step(&mut self, bus: &mut impl Bus) {
@@ -188,11 +196,7 @@ impl Cpu {
             return;
         }
         let i = Instruction::decode(self.fetch(bus), &self.gpr);
-        if self.overlap[self.active] == 0 {
-            self.cycles += 1;
-        } else {
-            self.overlap[self.active] -= 1;
-        }
+        self.issue_clock();
 
         let status = self.cop0[SR];
         let irq = status & 1 != 0 && status & self.cop0[CAUSE] & 0xff00 != 0;
