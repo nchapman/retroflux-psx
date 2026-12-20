@@ -1,74 +1,54 @@
-# PSX implementation and verification milestones
+# Acceptance contract
 
-## L0 — starter (current)
+[Architecture](PLAN.md) · [Required Lab and replay guide](suites/gameplay/README.md)
 
-The moving bar and tone exercise SDK and libretro wiring only. Run
-`mise run check` and `mise run lab -- suite list` to establish the baseline.
-No device, gameplay or parity milestone has passed.
+**Reference pilot reproduced; candidate synthetic.** Target 20 distinct US
+single-disc games. Use public hardware/API documentation, original tests and
+black-box observations only. No reference source, disassembly, game-specific
+output patches or recorded-state shortcuts. Replay offline, not with a player.
 
-## L1 — reproducible pilot (next)
+## One supported configuration
 
-Complete the [mode and identity gate](PLAN.md) for the Crash Bandicoot
-candidate. Probe BIOS boot, actual disc data, controller input, clean card
-and exposed memory on fresh reference instances. Resolve blockers before
-scaling. Follow the [suite guide](suites/gameplay/README.md) for one reviewed
-route. Hand off the lock digest, case ID, event frame, self-match, negative
-control and independent offline replay. Do not start device work without it.
+NTSC-U, full pinned US BIOS boot, interpreter, stock clocks and disc speed,
+1× software rendering, no enhancements or fast boot. Digital P1 only, P2
+disconnected, one clean card in slot 1. Defer analog, multitaps, other regions,
+disc swaps and other modes. No prior saves or states at startup.
 
-## L2 — diagnostic checkpoints
+## Evidence required, in any implementation order
 
-Keep one deterministic Rust machine behind the native SDK and thin libretro
-export. Replace the fixture and benchmark together. Use small synthetic tests
-for mechanisms and frozen reference observations for observable behavior.
+- **Host integration.** The starter fails before frame 0: Crash's CHD is
+  464,272,975 bytes; in-memory loading is limited to 256 MiB. Require `chd`
+  content and a bounded full-path solution, not a raised limit. Prove identical
+  whole-image identity and sector reads in both adapters. Exercise oversized
+  synthetic media, cross-hunk reads, truncation, invalid tracks and reopen.
+  Check firmware name, size and digest before boot. Missing or altered firmware
+  blocked reference preflight; enabling BIOS skip on the comparison side
+  differed at step 1, system byte 0. Staging the BIOS alone is not proof of use.
+- **Load boundary.** Three independent Crash workers agreed: 2,097,152 bytes
+  of system RAM, initial 320×240, aspect 1.2190477, 59.94 fps, 44,100 Hz audio
+  and 131,072 bytes of exposed save RAM. Initial save SHA-256:
+  `78b6d4ac9ab4d23caf7e5f04f83539bf5d994cccfb0a709d14ac53d05c8e21ef`.
+  A disposable one-byte mutation read back and did not leak to another worker.
+  These are observations, not values to hardcode; compare exact AV metadata,
+  not rounded numbers. Verify slot presence independently over serial I/O.
+- **Exact gameplay.** Match `video,audio,av,system,save` from load through
+  every step, including BIOS, display transitions, disc handoff and playback.
+  Reference VRAM was unavailable at load; test candidate GPU readback and
+  rendering independently. Crash's jump at 4,200 and respawn at 4,680 locate
+  gameplay, not stopping points. All 4,920 frames independently matched on
+  the reference. Require the entire frozen corpus, not only the pilot.
+- **Lifecycle.** Compare soft reset with the reference and test cold loads,
+  title and instance isolation, native/export equivalence and bidirectional
+  cross-restore. Repeatedly branch from load, during BIOS mode changes and
+  gameplay with pending DMA or audio. Require exact output and continuation
+  state against uninterrupted execution. Test a real card write, state-only
+  ownership, full-context replay, transfer and fresh-process persistence.
+  A successful RAM injection is not a serial write or disk persistence test.
 
-1. **Step boundary:** define the scheduler's integer time unit, input latch,
-   bus and interrupt ordering, presentation cutoff, overshoot, repeat frames
-   and fractional audio phase. Test a deadline-crossing instruction and split
-   versus uninterrupted execution. Exercise input → RAM → video and stereo
-   output on both adapters, then unload and start fresh.
-2. **Reset vector to BIOS display:** bring up the R3000A interpreter, delayed
-   loads and branches, exceptions, bus aliases, RAM, scratchpad and BIOS.
-   Add timers, IRQs, DMA and GPU commands/scanout as boot needs them. Compare
-   initial memory, first presentation, display changes and interrupt timing.
-3. **Boot to disc execution:** test CD command/status ordering, seek and
-   sector delivery, DMA and error paths. Follow full BIOS boot to executable
-   handoff. Check SPU timing, first non-silent samples and audio drain counts
-   from boot; include CD audio and MDEC where the route exercises them.
-4. **First playable event:** exercise GTE transforms, textured primitives,
-   depth ordering by command submission, pad polling and serial card traffic.
-   Replay through the reviewed event and final frame on every pinned channel.
-
-At each divergence, replay from power-on and trace candidate events around
-only the first bad boundary. Reduce to a failing test, fix one cause, rerun
-the unchanged case. Never special-case a title. With trusted local mappings
-and a configured suite, substitute the actual suite and case IDs:
-
-```sh
-mise run doctor:public
-mise run build:export
-mise run doctor
-mise run lab -- --local retroflux.local.toml suite run --suite NAME --case ID
-```
-
-## L3 — lifecycle and persistence
-
-- Compare reset after a matching prefix with the reference. Test fresh load,
-  unload/reload and isolation between titles and instances.
-- Check native/export parity and cross-restore in both directions within this
-  core. Checkpoint during pending DMA or audio work; compare resumed output,
-  timing and memory with uninterrupted execution. Reject corrupt, truncated
-  and wrong-content states without mutation. Never compare opaque state
-  formats between emulators.
-- Exercise a real card write. Verify reset and state-only restore preserve
-  current host-owned card bytes, full-context replay reproduces the checkpoint,
-  and save transfer plus disk reload in a fresh process retain the write.
-  Record exercised counts; skipped probes are not passes.
-
-## L4 — 20-game acceptance
-
-Review additional routes for distinct coverage (2D, 3D, video, streaming
-sound, loading and saving). Repeat identity and freeze checks per game. Keep
-fast cases in the same baseline. Require `mise run check`, integration and
-lifecycle gates, self-replay of each build and `mise run verify` across every
-frozen acceptance case. Report gaps and first differences as in [PLAN.md](PLAN.md);
-measure release performance separately, only after parity.
+Replace synthetic tests, counters, benchmark and export metadata alongside
+the implementation. Run `mise run check`, public and private doctor,
+`mise run verify` and the [lifecycle checks](suites/gameplay/README.md#verify).
+Report revisions, build and lock digests, matched/differing/blocked counts and
+unexercised probes. Include the last match, first difference, channel, values
+and a single-case command. Missing coverage blocks completion. Reduce failures
+to device tests; never repin, filter channels or skip startup to hide drift.
