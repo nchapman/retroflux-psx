@@ -1,0 +1,12 @@
+Retroflux PSX is a Rust port informed by Beetle PSX (Mednafen Sony PS1
+Emulation Module), libretro/beetle-psx-libretro, revision
+0e58788ab10521f18a96c5b0a956589044a7c6c1:
+https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1
+
+Reference sources: libretro.c (memory map and system control),
+mednafen/psx/psx_mem.h and mednafen/psx/irq.c (interrupt controller).
+Credit to the Mednafen Team and Beetle PSX/libretro contributors.
+The emulator port is distributed under the GNU General Public License,
+version 2 or (at your option) any later version. See COPYING. There is
+no warranty, including of merchantability or fitness for any purpose.
+See NOTICE-Retroflux for the original starter's separate terms.

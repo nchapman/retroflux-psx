@@ -1,0 +1,237 @@
+//! CPU-visible memory and interrupt lines. See NOTICE-Beetle for provenance.
+
+/// Canonical firmware name used by the NTSC-U profile.
+pub const BIOS_NAME: &str = "scph5501.bin";
+const BIOS_LEN: usize = 512 * 1024;
+const BIOS_DIGEST: &str = "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805";
+const RAM_LEN: usize = 2 * 1024 * 1024;
+
+/// Physical memories and address configuration registers.
+pub struct Memory {
+    bios: Box<[u8]>,
+    ram: Box<[u8]>,
+    scratch: [u8; 1024],
+    control: [u32; 8],
+}
+
+impl Memory {
+    /// # Errors
+    /// Rejects firmware other than the pinned US boot ROM.
+    pub fn new(name: &str, bios: &[u8]) -> Result<Self, &'static str> {
+        if name != BIOS_NAME {
+            return Err("expected scph5501.bin");
+        }
+        if bios.len() != BIOS_LEN {
+            return Err("expected a 512 KiB BIOS");
+        }
+        if blake3::hash(bios).to_hex().as_str() != BIOS_DIGEST {
+            return Err("US BIOS digest mismatch");
+        }
+        Ok(Self::power(bios.into()))
+    }
+
+    fn power(bios: Box<[u8]>) -> Self {
+        Self {
+            bios,
+            ram: vec![0; RAM_LEN].into_boxed_slice(),
+            scratch: [0; 1024],
+            control: [0; 8],
+        }
+    }
+
+    /// Exposed system RAM, without its bus mirrors.
+    pub fn ram(&self) -> &[u8] {
+        &self.ram
+    }
+
+    /// Writable mapping of the same RAM accessed by the CPU and DMA.
+    pub fn ram_mut(&mut self) -> &mut [u8] {
+        &mut self.ram
+    }
+
+    /// Clear volatile storage without moving host-visible mappings.
+    pub fn reset(&mut self) {
+        self.ram.fill(0);
+        self.scratch.fill(0);
+        self.control.fill(0);
+    }
+
+    /// Physical accesses only. Device ports are decoded by the machine.
+    pub fn read(&self, address: u32, width: u32) -> u32 {
+        if width == 0 || width > 4 - (address & 3) {
+            return 0;
+        }
+        let value = match address {
+            0..=0x007f_ffff => load(&self.ram, address, width),
+            0x1f00_0000..=0x1f7f_ffff => u32::MAX,
+            0x1f80_0000..=0x1f80_03ff => load(&self.scratch, address, width),
+            0x1f80_1000..=0x1f80_1023 => {
+                // Beetle decodes five offset bits: common delay aliases EXP1.
+                let index = (address as usize & 31) >> 2;
+                let fixed = if index < 2 { 0x1f00_0000 } else { 0 };
+                (self.control[index] | fixed) >> lane(address)
+            }
+            0x1fc0_0000..=0x1fc7_ffff => load(&self.bios, address, width),
+            _ => 0,
+        };
+        value & mask(width)
+    }
+
+    /// Store one to four bytes within a naturally aligned word.
+    pub fn write(&mut self, address: u32, width: u32, value: u32) {
+        if width == 0 || width > 4 - (address & 3) {
+            return;
+        }
+        match address {
+            0..=0x007f_ffff => store(&mut self.ram, address, width, value),
+            0x1f80_0000..=0x1f80_03ff => store(&mut self.scratch, address, width, value),
+            0x1f80_1000..=0x1f80_1023 => {
+                let index = (address as usize & 31) >> 2;
+                let writable = match index {
+                    0 | 1 => 0x00ff_ffff,
+                    3 | 5 | 6 => 0x2f1f_ffff,
+                    _ => u32::MAX,
+                };
+                self.control[index] = ((value & mask(width)) << lane(address)) & writable;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lane(address: u32) -> u32 {
+    (address & 3) * 8
+}
+
+pub(crate) fn mask(width: u32) -> u32 {
+    u32::MAX >> (32 - width * 8)
+}
+
+fn load(bytes: &[u8], address: u32, width: u32) -> u32 {
+    let offset = address as usize & (bytes.len() - 1);
+    let mut word = [0; 4];
+    let n = width as usize;
+    word[..n].copy_from_slice(&bytes[offset..offset + n]);
+    u32::from_le_bytes(word)
+}
+
+fn store(bytes: &mut [u8], address: u32, width: u32, value: u32) {
+    let offset = address as usize & (bytes.len() - 1);
+    let n = width as usize;
+    bytes[offset..offset + n].copy_from_slice(&value.to_le_bytes()[..n]);
+}
+
+/// Edge-latched I_STAT and level-sensitive CPU interrupt output.
+#[derive(Default)]
+pub struct Interrupts {
+    asserted: u16,
+    status: u16,
+    enabled: u16,
+}
+
+impl Interrupts {
+    /// Drive one or more source lines to the given level.
+    pub fn set(&mut self, bits: u16, high: bool) {
+        if high {
+            self.status |= bits & !self.asserted;
+            self.asserted |= bits;
+        } else {
+            self.asserted &= !bits;
+        }
+    }
+
+    /// Level presented to the CPU's first external interrupt input.
+    pub fn pending(&self) -> bool {
+        self.status & self.enabled != 0
+    }
+
+    /// Read I_STAT or I_MASK at the requested byte lane.
+    pub fn read(&self, address: u32) -> u32 {
+        let bits = if address & 4 == 0 {
+            self.status
+        } else {
+            self.enabled
+        };
+        (0x1f80_0000 | u32::from(bits)) >> lane(address)
+    }
+
+    /// Acknowledge zero bits in I_STAT or replace I_MASK.
+    pub fn write(&mut self, address: u32, value: u32) {
+        let bits = (value << lane(address)) as u16;
+        if address & 4 == 0 {
+            self.status &= bits;
+        } else {
+            self.enabled = bits;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_wrong_name_size_and_contents() {
+        let bad = vec![0; BIOS_LEN];
+        assert!(Memory::new("scph5500.bin", &bad).is_err());
+        assert!(Memory::new(BIOS_NAME, &bad[1..]).is_err());
+        assert!(Memory::new(BIOS_NAME, &bad).is_err());
+    }
+
+    #[test]
+    fn ram_mirrors_share_lanes_but_not_scratch_or_rom() {
+        let mut memory = Memory::power(vec![0xa5; BIOS_LEN].into());
+        memory.write(0, 4, 0x4433_2211);
+        memory.write(0x20_0001, 3, 0x00ab_cdef);
+        memory.write(0x40_0002, 2, 0x9988);
+        memory.write(0x1f80_0000, 1, 0xff);
+        memory.write(0x1fc0_0000, 4, 0);
+        assert_eq!(memory.read(0x60_0000, 4), 0x9988_ef11);
+        assert_eq!(memory.read(0x1f80_0000, 4), 0xff);
+        assert_eq!(memory.read(0x1fc0_0000, 4), 0xa5a5_a5a5);
+        let ptr = memory.ram().as_ptr();
+        memory.reset();
+        assert_eq!(ptr, memory.ram().as_ptr());
+        assert_eq!(memory.read(0, 4), 0);
+    }
+
+    #[test]
+    fn malformed_bus_cycles_do_not_cross_words() {
+        let mut memory = Memory::power(vec![0xff; BIOS_LEN].into());
+        for address in [0x1f_ffff, 0x1f80_03ff, 0x1fc7_ffff] {
+            for width in [2, 3, 4, 0, 5, u32::MAX] {
+                memory.write(address, width, 1);
+                assert_eq!(memory.read(address, width), 0);
+            }
+        }
+        assert_eq!(memory.read(0x1f_ffff, 1), 0);
+    }
+
+    #[test]
+    fn expansion_control_readback_matches_reference_decode() {
+        let mut memory = Memory::power(vec![0; BIOS_LEN].into());
+        memory.write(0x1f80_1020, 4, 0xff12_3456);
+        assert_eq!(memory.read(0x1f80_1000, 4), 0x1f12_3456);
+        memory.write(0x1f80_1014, 4, u32::MAX);
+        assert_eq!(memory.read(0x1f80_1016, 2), 0x2f1f);
+        // PSX_MemWrite8 replaces the register, not just the selected lane.
+        memory.write(0x1f80_1015, 1, 0xaa);
+        assert_eq!(memory.read(0x1f80_1014, 4), 0xaa00);
+    }
+
+    #[test]
+    fn acknowledge_requires_a_new_rising_edge_to_retrigger() {
+        let mut irq = Interrupts::default();
+        irq.set(9, true);
+        assert!(!irq.pending());
+        irq.write(0x1f80_1074, 8);
+        assert!(irq.pending());
+        irq.write(0x1f80_1070, !8);
+        irq.set(8, true);
+        assert!(!irq.pending());
+        assert_eq!(irq.read(0x1f80_1070), 0x1f80_0001);
+        irq.set(8, false);
+        irq.set(8, true);
+        assert!(irq.pending());
+    }
+}

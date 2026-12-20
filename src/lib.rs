@@ -1,6 +1,7 @@
 //! Native SDK adapter for the synthetic machine.
 #![forbid(unsafe_code)]
 
+pub mod bus;
 mod machine;
 #[cfg(feature = "profile")]
 pub mod profile;

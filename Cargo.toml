@@ -29,6 +29,8 @@ diagnostics = ["dep:retroflux-trace"]
 profile = []
 
 [dependencies]
+blake3 = "1"
+chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
