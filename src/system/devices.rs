@@ -1,0 +1,109 @@
+//! DMA shares the CPU's physical memory, transfer ports and flow control.
+
+use crate::bus::Memory;
+use crate::cd::{Disc, Drive, Track};
+use crate::dma::DmaBus;
+use crate::gpu::Gpu;
+use crate::mdec::Mdec;
+use crate::media::{ChdDisc, SectorType};
+use crate::spu::Spu;
+
+pub(super) struct Devices {
+    pub memory: Memory,
+    pub gpu: Gpu,
+    pub mdec: Mdec,
+    pub spu: Spu,
+    pub cd: Drive,
+}
+
+impl Devices {
+    pub fn new(memory: Memory) -> Self {
+        Self {
+            memory,
+            gpu: Gpu::default(),
+            mdec: Mdec::default(),
+            spu: Spu::default(),
+            cd: Drive::default(),
+        }
+    }
+
+    pub fn read_spu(&mut self, address: u32, width: u32) -> u32 {
+        let low = u32::from(self.spu.read(address & !1));
+        if width == 4 {
+            low | (u32::from(self.spu.read(address | 2)) << 16)
+        } else {
+            low
+        }
+    }
+
+    pub fn write_spu(&mut self, address: u32, width: u32, value: u32) {
+        self.spu.write(address & !1, value as u16);
+        if width == 4 {
+            self.spu.write(address | 2, (value >> 16) as u16);
+        }
+    }
+}
+
+impl DmaBus for Devices {
+    fn ram_read(&mut self, address: u32) -> u32 {
+        self.memory.read(address, 4)
+    }
+    fn ram_write(&mut self, address: u32, value: u32) {
+        self.memory.write(address, 4, value)
+    }
+    fn mdec_can_write(&self) -> bool {
+        self.mdec.dma_can_write()
+    }
+    fn mdec_can_read(&self) -> bool {
+        self.mdec.dma_can_read()
+    }
+    fn mdec_write(&mut self, value: u32) {
+        self.mdec.dma_write(value)
+    }
+    fn mdec_read(&mut self) -> (u32, u32) {
+        self.mdec.dma_read()
+    }
+    fn gpu_can_write(&self) -> bool {
+        self.gpu.dma_ready()
+    }
+    fn gpu_write(&mut self, _address: u32, value: u32) {
+        self.gpu.write(0x1f80_1810, value)
+    }
+    fn gpu_read(&mut self) -> u32 {
+        self.gpu.read(0x1f80_1810)
+    }
+    fn cd_read(&mut self) -> u32 {
+        self.cd.dma_read()
+    }
+    fn spu_write(&mut self, value: u32) {
+        self.spu.dma_write(value)
+    }
+    fn spu_read(&mut self) -> u32 {
+        self.spu.dma_read()
+    }
+}
+
+impl Disc for ChdDisc {
+    fn track_count(&self) -> u8 {
+        self.tracks().len() as u8
+    }
+    fn track(&self, number: u8) -> Track {
+        let track = self.tracks()[usize::from(number) - 1];
+        Track {
+            start_lba: track.start_lba,
+            pregap: track.pregap,
+            stored_pregap: track.stored_pregap,
+            audio: track.kind == SectorType::Audio,
+        }
+    }
+    fn lead_out_lba(&self) -> u32 {
+        self.lead_out_lba()
+    }
+    fn disc_id(&self) -> Option<[u8; 4]> {
+        // The only supported region is NTSC-U. Audio-only media has no SCEx.
+        (self.tracks()[0].kind == SectorType::Mode2Raw).then_some(*b"SCEA")
+    }
+    fn read_sector(&mut self, lba: u32) -> std::io::Result<[u8; 2352]> {
+        Ok(self.read_sector(lba)?.bytes)
+    }
+}

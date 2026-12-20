@@ -1,0 +1,249 @@
+//! NTSC PlayStation GPU. Source-informed port of Mednafen / Beetle PSX
+//! 0e58788ab10521f18a96c5b0a956589044a7c6c1, mednafen/psx/gpu.c,
+//! gpu_{common,raster,update,uv_phase}.h, gpu_{line,polygon,sprite}.c,
+//! rhi/rhi_intf.c and libretro.c. Mednafen Team and libretro contributors,
+//! GPL-2.0-or-later; see COPYING.
+
+use std::collections::VecDeque;
+
+mod display;
+mod draw;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+use display::{Display, Scan};
+use draw::{Drawing, Vertex};
+use transfer::Cursor;
+
+#[derive(Clone, Copy, Default)]
+enum Pending {
+    #[default]
+    Command,
+    Upload(Cursor),
+    Download(Cursor),
+    Quad(u8, [Vertex; 2]),
+    Polyline(u8, Vertex),
+}
+
+/// GPU registers, command and transfer state, VRAM and the running scanout.
+#[derive(Clone)]
+pub struct Gpu {
+    vram: Box<[u16]>,
+    fifo: VecDeque<u32>,
+    pending: Pending,
+    credit: i32,
+    drawing: Drawing,
+    display: Display,
+    scan: Scan,
+    dma: u32,
+    irq: bool,
+    data: u32,
+    latch: u32,
+}
+
+impl Default for Gpu {
+    fn default() -> Self {
+        Self {
+            vram: vec![0; 1024 * 512].into_boxed_slice(),
+            fifo: VecDeque::with_capacity(32),
+            pending: Pending::Command,
+            credit: 0,
+            drawing: Drawing::default(),
+            display: Display::default(),
+            scan: Scan::default(),
+            dma: 0,
+            irq: false,
+            data: 0,
+            latch: 0,
+        }
+    }
+}
+
+impl Gpu {
+    /// Physical GPUREAD / GPUSTAT. A subword read still consumes a whole word.
+    pub fn read(&mut self, address: u32) -> u32 {
+        let word = match address & !3 {
+            0x1f80_1810 => self.read_data(),
+            0x1f80_1814 => self.status(),
+            _ => 0,
+        };
+        word >> (8 * (address & 3))
+    }
+
+    /// Physical GP0 / GP1 write. DMA data words go to 0x1f80_1810 as well.
+    pub fn write(&mut self, address: u32, value: u32) {
+        let word = value << (8 * (address & 3));
+        match address & !3 {
+            0x1f80_1810 if self.can_write() => {
+                self.fifo.push_back(word);
+                self.issue();
+            }
+            0x1f80_1814 => self.control(word),
+            _ => {}
+        }
+    }
+
+    /// IRQ1 level. Cleared by GP1(02h) or GPU reset, not by I_STAT.
+    pub fn irq_pending(&self) -> bool {
+        self.irq
+    }
+
+    /// Whether GPUREAD is supplying VRAM rather than the GPU info register.
+    pub fn read_ready(&self) -> bool {
+        matches!(self.pending, Pending::Download(_))
+    }
+
+    /// GP0 input capacity, distinct from the DMA block readiness bit.
+    pub fn can_write(&self) -> bool {
+        self.fifo.len() < 16
+            || (matches!(self.pending, Pending::Command) && self.fifo.len() < 16 + self.threshold())
+    }
+
+    /// GPUSTAT bit 28: ready to start another DMA block or linked-list node.
+    pub fn dma_ready(&self) -> bool {
+        match self.pending {
+            Pending::Quad(..) | Pending::Polyline(..) => false,
+            Pending::Command => self.fifo.is_empty() || self.fifo.len() < self.threshold(),
+            _ => self.fifo.is_empty(),
+        }
+    }
+
+    fn threshold(&self) -> usize {
+        let op = self.fifo[0] >> 24;
+        match op {
+            0x02 => 3,
+            0x60..=0x7f if op & 4 != 0 || op & 0x18 == 0 => 3,
+            1 | 0x60..=0xdf | 0xe1 | 0xe2 | 0xe6 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Non-consuming GPUSTAT inspection.
+    pub fn status(&self) -> u32 {
+        let idle =
+            self.fifo.is_empty() && matches!(self.pending, Pending::Command) && self.credit >= 0;
+        let mode = self.display.mode;
+        (self.drawing.mode & 0x7ff)
+            | (self.drawing.mask << 11)
+            | (u32::from(!self.scan.field) << 13)
+            | ((mode & 0x80) << 7)
+            | ((self.drawing.mode & 0x800) << 4)
+            | ((mode & 0x40) << 10)
+            | ((mode & 0x3f) << 17)
+            | (u32::from(self.display.off) << 23)
+            | (u32::from(self.irq) << 24)
+            | ((self.dma & 2) << 24)
+            | (u32::from(idle) << 26)
+            | (u32::from(self.read_ready()) << 27)
+            | (u32::from(self.dma_ready()) << 28)
+            | (self.dma << 29)
+            | ((self.scan.read_y & 1) << 31)
+    }
+
+    fn control(&mut self, word: u32) {
+        match word >> 24 {
+            0 | 1 => {
+                self.fifo.clear();
+                self.pending = Pending::Command;
+                self.credit = self.credit.max(0);
+                if word >> 24 == 0 {
+                    self.drawing = Drawing::default();
+                    self.display = Display::default();
+                    self.irq = false;
+                    self.dma = 0;
+                    // GPUREAD survives a soft reset, its partial-update latch does not.
+                    self.latch = 0;
+                }
+            }
+            2 => self.irq = false,
+            3 => self.display.off = word & 1 != 0,
+            4 => self.dma = word & 3,
+            5 => {
+                self.display.x = word & 0x3fe;
+                self.display.y = (word >> 10) & 511;
+            }
+            6 => self.display.horizontal = [word & 4095, (word >> 12) & 4095],
+            7 => self.display.vertical = [word & 1023, (word >> 10) & 1023],
+            8 => self.display.mode = word & 255,
+            9 => self.drawing.allow_disable = word & 1 != 0,
+            0x10 => {
+                self.latch = match word & 15 {
+                    2 => (self.latch & !0xfffff) | self.drawing.window,
+                    3 | 4 => (self.latch & !0xfffff) | self.drawing.clip[(word & 15) as usize - 3],
+                    5 => (self.latch & !0x3fffff) | self.drawing.offset,
+                    7 => 2,
+                    8 => 0,
+                    _ => return,
+                };
+                self.data = self.latch;
+            }
+            _ => {}
+        }
+    }
+
+    fn issue(&mut self) {
+        let Some(&first) = self.fifo.front() else {
+            return;
+        };
+        let op = match self.pending {
+            Pending::Download(_) => return,
+            Pending::Upload(cursor) => {
+                self.fifo.pop_front();
+                self.upload(cursor, first);
+                return;
+            }
+            Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
+            Pending::Command => (first >> 24) as u8,
+        };
+        let timed = matches!(op, 1 | 2 | 0x1f..=0xdf | 0xe1 | 0xe2 | 0xe6);
+        if timed && self.credit < 0 {
+            return;
+        }
+        let shaded = usize::from(op & 16 != 0);
+        let textured = usize::from(op & 4 != 0);
+        let len = match self.pending {
+            Pending::Quad(..) => 1 + shaded + textured,
+            Pending::Polyline(..) if first & 0xf000_f000 == 0x5000_5000 => {
+                self.pending = Pending::Command;
+                self.fifo.pop_front();
+                return;
+            }
+            Pending::Polyline(..) => 1 + shaded,
+            _ => match op {
+                0x20..=0x3f => 4 + 3 * textured + 2 * shaded,
+                0x40..=0x5f => 3 + shaded,
+                0x60..=0x7f => 2 + textured + usize::from(op & 0x18 == 0),
+                0x80..=0x9f => 4,
+                2 | 0xa0..=0xdf => 3,
+                _ => 1,
+            },
+        };
+        if self.fifo.len() < len {
+            return;
+        }
+        if timed && matches!(self.pending, Pending::Command) {
+            self.credit -= 2;
+        }
+        let mut packet = [0; 9];
+        for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
+            *dst = word;
+        }
+        match op {
+            1 => self.drawing.invalidate(),
+            2 => self.fill(first, packet[1], packet[2]),
+            0x1f => self.irq = true,
+            0x20..=0x3f => self.polygon(op, &packet),
+            0x40..=0x5f => self.line(op, &packet),
+            0x60..=0x7f => self.rectangle(op, &packet),
+            0x80..=0x9f => self.copy(packet[1], packet[2], packet[3]),
+            0xa0..=0xdf => self.transfer(op, packet[1], packet[2]),
+            0xe1 => self.drawing.set_mode(first),
+            0xe2 => self.drawing.window = first & 0xfffff,
+            0xe3 | 0xe4 => self.drawing.clip[usize::from(op - 0xe3)] = first & 0xfffff,
+            0xe5 => self.drawing.offset = first & 0x3fffff,
+            0xe6 => self.drawing.mask = first & 3,
+            _ => {}
+        }
+    }
+}

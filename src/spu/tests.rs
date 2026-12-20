@@ -1,0 +1,227 @@
+use super::{CYCLES_PER_SAMPLE as TICK, Spu};
+
+const BASE: u32 = 0x1f80_1c00;
+const PORT: u32 = BASE + 0x1a8;
+const ADDRESS: u32 = BASE + 0x1a6;
+const CONTROL: u32 = BASE + 0x1aa;
+const STATUS: u32 = BASE + 0x1ae;
+
+#[test]
+fn dma_and_cpu_share_a_wrapping_cursor_and_irq_checks_the_next_address() {
+    let mut s = Spu::default();
+    s.write(ADDRESS, 0xffff);
+    s.write(CONTROL, 0x40);
+    s.write(PORT, 0x1234);
+    s.dma_write(0xabcd_5678);
+    assert!(!s.irq_asserted());
+    s.write(PORT, 0x9876);
+    assert!(s.irq_asserted());
+    assert_eq!(s.read(STATUS), 0);
+    s.advance(TICK);
+    assert_eq!(s.read(STATUS), 0x40);
+    s.write(CONTROL, 0);
+    assert!(!s.irq_asserted());
+    assert_eq!(s.read(STATUS), 0x40);
+    s.dma_write(0xbeef_feed);
+    assert_eq!(s.read(ADDRESS), 0xffff);
+    s.write(ADDRESS, 0xffff);
+    assert_eq!(s.dma_read(), 0x5678_1234);
+    assert_eq!(s.read(PORT), 0xabcd);
+    assert_eq!(s.dma_read(), 0xfeed_9876);
+    assert_eq!(s.read(PORT), 0xbeef);
+}
+
+#[test]
+fn capture_runs_while_muted_and_status_samples_the_old_write_pointer() {
+    let mut s = Spu::default();
+    s.write(BASE + 0x1ac, 4);
+    s.advance_with_cd(TICK - 1, || panic!("premature CD pull"));
+    assert_eq!(s.cycles_until_sample(), 1);
+    let mut n = 0;
+    s.advance_with_cd(255 * TICK + 1, || {
+        n += 1;
+        [n, -n]
+    });
+    assert_eq!(n, 256);
+    assert_eq!(s.read(STATUS), 0);
+    s.advance(TICK);
+    assert_eq!(s.read(STATUS), 0x800);
+    assert_eq!(s.drain_samples().collect::<Vec<_>>(), vec![[0, 0]; 257]);
+    s.write(ADDRESS, 0);
+    assert_eq!(s.dma_read(), 0x0002_0001);
+    s.write(ADDRESS, 0x80);
+    assert_eq!(s.dma_read(), 0xfffe_ffff);
+}
+
+#[test]
+fn sweep_and_auxiliary_registers_are_distinct_from_controls() {
+    let mut s = Spu::default();
+    s.write(BASE + 0x17e, 0x1234);
+    s.write(BASE + 0x172, 0x8000);
+    s.write(BASE + 0x25e, 0x7000);
+    s.write(BASE + 0x260, 0x4321);
+    s.write(BASE + 0x1bc, 0x5555);
+    assert_eq!(s.read(BASE + 0x25e), 0x7000);
+    s.advance(TICK);
+    assert_eq!(s.read(BASE + 0x25e), 0x7fff);
+    assert_eq!(s.read(BASE + 0x172), 0x8000);
+    assert_eq!(s.read(BASE + 0x17e), 0x1234);
+    assert_eq!(s.read(BASE + 0x260), 0x4321);
+    assert_eq!(s.read(BASE + 0x1bc), 0);
+    assert_eq!(s.read(BASE + 0x280), 0xffff);
+}
+
+fn looping_voice() -> Spu {
+    let mut s = Spu::default();
+    s.write(ADDRESS, 0x400);
+    for data in [0x7310_0723, 0xbcda_0051, 0x8612_3746, 0x793c_fdde] {
+        s.dma_write(data);
+    }
+    for (i, value) in [0x3fff, 0x2000, 0x1234, 0x400, 0xf, 0x1fc0]
+        .into_iter()
+        .enumerate()
+    {
+        s.write(BASE + i as u32 * 2, value);
+    }
+    s.write(BASE + 0x180, 0x3fff);
+    s.write(BASE + 0x182, 0x3fff);
+    s.write(BASE + 0x188, 1);
+    s.write(CONTROL, 0xc000);
+    s
+}
+
+// Sample vectors from running these same bus transactions through the pinned
+// SPU_Power / SPU_UpdateFromCDC with the default one-sample divider.
+#[test]
+fn key_delay_filter_history_interpolation_and_loop_end() {
+    let mut s = looping_voice();
+    s.advance(6 * TICK);
+    assert_eq!(s.read(BASE + 12), 0x3800);
+    assert_eq!(s.read(BASE + 14), 0x400);
+    assert_eq!(s.drain_samples().collect::<Vec<_>>(), [[0, 0]; 6]);
+    s.advance(15 * TICK);
+    assert_eq!(s.read(BASE + 0x19c), 0);
+    s.advance(TICK);
+    assert_eq!(s.read(BASE + 0x19c), 1);
+    let frames = s.drain_samples().collect::<Vec<_>>();
+    assert_eq!(
+        frames[..5],
+        [
+            [1125, 563],
+            [5758, 2879],
+            [10954, 5477],
+            [7746, 3873],
+            [9353, 4676]
+        ]
+    );
+    assert_eq!(frames[15], [11139, 5570]);
+    s.write(BASE + 0x18c, 1);
+    s.advance(2 * TICK);
+    assert_eq!(s.read(BASE + 12), 0);
+    s.write(BASE + 0x19c, 0);
+    s.advance(30 * TICK);
+    assert_eq!(s.read(BASE + 0x19c), 1, "released loops still decode");
+}
+
+#[test]
+fn decoder_irq_waits_until_after_key_on_and_key_writes_replace() {
+    let mut s = looping_voice();
+    s.write(BASE + 0x1a4, 0x400);
+    s.write(CONTROL, 0xc040);
+    s.write(BASE + 0x188, 2);
+    s.advance(2 * TICK);
+    assert!(!s.irq_asserted());
+    s.write(BASE + 0x188, 1);
+    s.advance(TICK);
+    assert!(!s.irq_asserted());
+    s.advance(TICK);
+    assert!(s.irq_asserted());
+}
+
+#[test]
+fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_clone() {
+    let mut s = Spu::default();
+    for (offset, value) in [
+        (0x180, 0x3fff),
+        (0x182, 0x3fff),
+        (0x184, 0x7fff),
+        (0x186, 0x7fff),
+        (0x1a2, 0xfff0),
+        (0x1b0, 0x7000),
+        (0x1b2, 0x6000),
+        (0x1c4, 0x7fff),
+        (0x1c6, 0x7000),
+        (0x1d0, 0x7000),
+        (0x1d2, 0x5000),
+        (0x1d4, 1),
+        (0x1d6, 2),
+        (0x1d8, 1),
+        (0x1da, 2),
+        (0x1f4, 3),
+        (0x1f6, 4),
+        (0x1f8, 5),
+        (0x1fa, 6),
+        (0x1fc, 0x7000),
+        (0x1fe, 0x6000),
+        (0x1aa, 0x85),
+    ] {
+        s.write(BASE + offset, value);
+    }
+    let input = |n: i32| [(n * 731) as i16, (n * -9127) as i16];
+    for i in 0..35 {
+        s.advance_with_cd(TICK, || input(i));
+    }
+    s.advance(301);
+    let mut branch = s.clone();
+    let mut n = 35;
+    s.advance_with_cd(65 * TICK - 301, || {
+        n += 1;
+        input(n - 1)
+    });
+    branch.advance_with_cd(TICK - 301, || input(35));
+    for i in 36..100 {
+        branch.advance_with_cd(TICK, || input(i));
+    }
+    let frames = s.drain_samples().collect::<Vec<_>>();
+    assert_eq!(frames, branch.drain_samples().collect::<Vec<_>>());
+    assert_eq!(
+        frames[40..44],
+        [[19717, 12061], [19987, 8150], [20645, 7235], [21988, -1793]]
+    );
+    assert_eq!(frames[99], [4000, 1955]);
+}
+
+#[test]
+fn power_on_sustain_threshold_is_zero_until_either_adsr_half_is_written() {
+    let mut s = Spu::default();
+    s.write(CONTROL, 0xc000);
+    s.write(BASE + 0x1a, 0);
+    s.write(BASE + 0x188, 3);
+    s.advance(13 * TICK);
+    assert_eq!(s.read(BASE + 12), 0x03ff);
+    assert_eq!(s.read(BASE + 0x1c), 0x3fff);
+}
+
+#[test]
+fn noise_modulates_the_next_voice_before_left_right_volume() {
+    let mut s = looping_voice();
+    for offset in (0..12).step_by(2) {
+        let value = s.read(BASE + offset);
+        s.write(BASE + 0x10 + offset, value);
+    }
+    // Voice 0 has no audible gain, but its enveloped LFSR still drives PMON.
+    s.write(BASE, 0);
+    s.write(BASE + 2, 0);
+    s.write(BASE + 4, 0);
+    s.write(BASE + 6, 0);
+    s.write(BASE + 0x188, 3);
+    s.write(BASE + 0x190, 2);
+    s.write(BASE + 0x194, 1);
+    s.write(CONTROL, 0xfc00);
+    s.advance(24 * TICK);
+    let frames = s.drain_samples().collect::<Vec<_>>();
+    assert_eq!(frames[8], [10970, 5485]);
+    assert_eq!(frames[15], [3794, 1897]);
+    assert_eq!(frames[23], [6805, 3402]);
+    assert_eq!(s.read(BASE + 0x19c), 2);
+}

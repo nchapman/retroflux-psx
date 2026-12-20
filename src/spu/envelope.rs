@@ -1,0 +1,149 @@
+//! The ADSR and volume sweep units share the same rate generator.
+
+#[derive(Clone, Default)]
+struct Divider(u32);
+
+impl Divider {
+    // Slow rates reduce the divider step rather than the level delta. The
+    // all-ones rate freezes the divider only when its step rounds to zero.
+    fn clock(
+        &mut self,
+        rate: u16,
+        stop: u16,
+        exp: bool,
+        down: bool,
+        negative: bool,
+        current: u16,
+    ) -> Option<i32> {
+        let mut delta = 7 - i32::from(rate & 3);
+        if negative {
+            delta = !delta;
+        }
+        delta <<= 0x2f_u16.saturating_sub(rate) / 4;
+        let mut step = 32768u32 >> (rate.saturating_sub(0x2c) / 4);
+        if exp && down {
+            delta = (delta * i32::from(current as i16)) >> 15;
+        } else if exp && current & 0x7fff >= 0x6000 {
+            match rate {
+                0..0x28 => delta >>= 2,
+                0x28..0x2c => {
+                    delta >>= 1;
+                    step >>= 1;
+                }
+                _ => step >>= 2,
+            }
+        }
+        self.0 += step.max(u32::from(rate < stop));
+        if self.0 < 0x8000 {
+            return None;
+        }
+        self.0 = 0;
+        Some(delta)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Sweep {
+    pub current: u16,
+    divider: Divider,
+}
+
+impl Sweep {
+    /// Mix using the previous volume before applying this edge's sweep.
+    pub fn apply(&mut self, input: i32, control: u16) -> i32 {
+        let out = (input * i32::from(self.current as i16)) >> 15;
+        if control & 0x8000 == 0 {
+            self.current = control << 1;
+        } else {
+            self.clock(control);
+        }
+        out
+    }
+
+    fn clock(&mut self, control: u16) {
+        let exp = control & 0x4000 != 0;
+        let down = control & 0x2000 != 0;
+        let inverse = control & 0x1000 != 0;
+        let polarity = if inverse { u16::MAX } else { 0 };
+        let old = self.current;
+        if down && !(inverse && exp) && (old == 0 || (old ^ polarity) & 0x8000 != 0) {
+            self.current = 0;
+            return;
+        }
+        let level = if exp && down { old } else { old ^ polarity };
+        let Some(delta) = self.divider.clock(
+            control & 127,
+            127,
+            exp,
+            down,
+            (down ^ inverse) || (down && exp),
+            level,
+        ) else {
+            return;
+        };
+        if down || old ^ polarity != 0x7fff {
+            self.current = old.wrapping_add(delta as u16);
+            if !down && (self.current ^ old) & (self.current ^ polarity) & 0x8000 != 0 {
+                self.current = 0x7fff ^ polarity;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Envelope {
+    phase: Phase,
+    pub level: u16,
+    divider: Divider,
+}
+
+impl Envelope {
+    pub fn released(&self) -> bool {
+        self.phase == Phase::Release && self.level == 0
+    }
+
+    pub fn stop(&mut self) {
+        self.phase = Phase::Release;
+        self.level = 0;
+    }
+
+    pub fn key_off(&mut self) {
+        if self.phase != Phase::Release {
+            self.phase = Phase::Release;
+            self.divider.0 = 0;
+        }
+    }
+
+    pub fn clock(&mut self, low: u16, high: u16, sustain_threshold: u16) {
+        use Phase::*;
+        if self.phase == Attack && self.level == 0x7fff {
+            self.phase = Decay;
+        }
+        let (rate, stop, exp, down) = match self.phase {
+            Attack => (low >> 8 & 127, 127, low & 0x8000 != 0, false),
+            Decay => ((low >> 4 & 15) * 4, 124, true, true),
+            Sustain => (high >> 6 & 127, 127, high & 0x8000 != 0, high & 0x4000 != 0),
+            Release => ((high & 31) * 4, 124, high & 32 != 0, true),
+        };
+        let old = self.level;
+        let Some(delta) = self.divider.clock(rate, stop, exp, down, down, old) else {
+            return;
+        };
+        self.level = old.wrapping_add(delta as u16);
+        if self.level & 0x8000 != 0 && (self.phase != Attack || old & 0x8000 == 0) {
+            self.level = if down { 0 } else { 0x7fff };
+        }
+        if self.phase == Decay && self.level < sustain_threshold {
+            self.phase = Sustain;
+        }
+    }
+}

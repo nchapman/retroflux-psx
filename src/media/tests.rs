@@ -1,0 +1,228 @@
+use super::*;
+use std::io::{Cursor, Write};
+
+const HUNK: usize = FRAME_BYTES as usize * 4;
+const DATA: &str = "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:5";
+const AUDIO: &str =
+    "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:4 PREGAP:1 PGTYPE:VAUDIO PGSUB:NONE POSTGAP:0";
+
+fn fixture(tracks: &[&str], hunks: usize) -> Vec<u8> {
+    let mut bytes = vec![0; HUNK * (hunks + 1)];
+    let mut header = Cursor::new(&mut bytes[..]);
+    header.write_all(b"MComprHD").unwrap();
+    header.write_all(&124u32.to_be_bytes()).unwrap();
+    header.write_all(&5u32.to_be_bytes()).unwrap();
+    header.set_position(32);
+    header
+        .write_all(&((hunks * HUNK) as u64).to_be_bytes())
+        .unwrap();
+    header.write_all(&124u64.to_be_bytes()).unwrap();
+    header.write_all(&256u64.to_be_bytes()).unwrap();
+    header.write_all(&(HUNK as u32).to_be_bytes()).unwrap();
+    header.write_all(&FRAME_BYTES.to_be_bytes()).unwrap();
+    header.set_position(124);
+    for hunk in 1..=hunks {
+        header.write_all(&(hunk as u32).to_be_bytes()).unwrap();
+    }
+    for (i, text) in tracks.iter().enumerate() {
+        let pos = 256 + i as u64 * 512;
+        header.set_position(pos);
+        header
+            .write_all(if text.contains("PREGAP") {
+                b"CHT2"
+            } else {
+                b"CHTR"
+            })
+            .unwrap();
+        header
+            .write_all(&(text.len() as u32 + 1).to_be_bytes())
+            .unwrap();
+        let next = if i + 1 == tracks.len() { 0 } else { pos + 512 };
+        header.write_all(&next.to_be_bytes()).unwrap();
+        header.write_all(text.as_bytes()).unwrap();
+    }
+    for (i, frame) in bytes[HUNK..]
+        .as_chunks_mut::<{ FRAME_BYTES as usize }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        frame[..4].copy_from_slice(&[i as u8, 0xab, 0xcd, 0xef]);
+        frame[SECTOR_BYTES..].fill(0xff);
+    }
+    bytes
+}
+
+#[test]
+fn separates_hunks_padding_and_stored_audio_pregaps() {
+    let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[DATA, AUDIO], 3))).unwrap();
+    assert_eq!(disc.tracks()[0].start_lba, 0);
+    assert_eq!(disc.tracks()[1].start_lba, 6);
+    assert_eq!(disc.lead_out_lba(), 9);
+    for lba in [3, 4, 0, 4, 3] {
+        let sector = disc.read_sector(lba).unwrap();
+        assert_eq!(sector.kind, SectorType::Mode2Raw);
+        assert_eq!(sector.absolute_frame, lba + 150);
+        assert_eq!(sector.bytes[..4], [lba as u8, 0xab, 0xcd, 0xef]);
+        assert_eq!(sector.bytes[SECTOR_BYTES - 1], 0);
+    }
+    for lba in 5..9 {
+        let sector = disc.read_sector(lba).unwrap();
+        assert_eq!(sector.kind, SectorType::Audio);
+        assert_eq!((sector.track, sector.index), (2, u8::from(lba != 5)));
+        assert_eq!(sector.bytes[..4], [0xab, lba as u8 + 3, 0xef, 0xcd]);
+    }
+    assert_eq!(
+        disc.read_sector(9).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn virtual_pregaps_take_disc_time_but_no_storage() {
+    let gap = AUDIO.replace("VAUDIO", "AUDIO");
+    let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[DATA, &gap], 3))).unwrap();
+    assert_eq!(disc.lead_out_lba(), 10);
+    assert_eq!(
+        disc.read_sector(5).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(disc.read_sector(6).unwrap().bytes[1], 8);
+}
+
+#[test]
+fn invalid_tracks_and_unbounded_geometry_are_rejected() {
+    for bad in [
+        AUDIO.replace("TRACK:2", "TRACK:3"),
+        AUDIO.replace("TRACK:2", "TRACK:1"),
+        AUDIO.replace("PREGAP:1", "PREGAP:4"),
+        AUDIO.replace("TYPE:AUDIO", "TYPE:MODE1"),
+        AUDIO.replace("FRAMES:4", "FRAMES:4294967295"),
+        AUDIO.replace("SUBTYPE:NONE", "SUBTYPE:BAD"),
+    ] {
+        assert!(
+            ChdDisc::from_reader(Cursor::new(fixture(&[DATA, &bad], 3))).is_err(),
+            "{bad}"
+        );
+    }
+    for (offset, value) in [
+        (32, 255),
+        (56, 255),
+        (63, 0),
+        (104, 1),
+        (257, 0),
+        (262, 255),
+        (270, 1),
+    ] {
+        let mut bytes = fixture(&[DATA], 2);
+        bytes[offset] = value;
+        assert!(
+            ChdDisc::from_reader(Cursor::new(bytes)).is_err(),
+            "offset {offset}"
+        );
+    }
+    assert!(ChdDisc::from_reader(Cursor::new(fixture(&[DATA], 3))).is_err());
+}
+
+#[test]
+fn reject_oversize_before_reading_container_bytes() {
+    struct Oversize;
+    impl Seek for Oversize {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            Ok(if pos == SeekFrom::End(0) { u64::MAX } else { 0 })
+        }
+    }
+    impl Read for Oversize {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("oversize container reached the reader")
+        }
+    }
+    assert!(ChdDisc::from_reader(Oversize).is_err());
+}
+
+#[test]
+fn sparse_hunks_are_not_reads_from_the_file_header() {
+    let mut bytes = fixture(&[DATA], 2);
+    bytes[128..132].fill(0);
+    bytes.truncate(2 * HUNK);
+    let mut disc = ChdDisc::from_reader(Cursor::new(bytes)).unwrap();
+    assert_eq!(disc.read_sector(3).unwrap().bytes[0], 3);
+    assert_eq!(disc.read_sector(4).unwrap().bytes, [0; SECTOR_BYTES]);
+}
+
+#[test]
+fn missing_tracks_and_oversize_compressed_maps_fail_before_decoding() {
+    let mut bytes = fixture(&[DATA], 2);
+    bytes[48..56].fill(0);
+    assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
+    bytes[48..56].copy_from_slice(&256u64.to_be_bytes());
+    bytes[16..20].copy_from_slice(b"cdzl");
+    bytes[124..128].fill(255);
+    assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
+}
+
+#[test]
+fn short_reads_never_publish_a_partial_or_stale_hunk() {
+    let mut bytes = fixture(&[DATA], 2);
+    bytes.pop();
+    assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
+    bytes.push(0);
+    let mut disc = ChdDisc::from_reader(Cursor::new(bytes)).unwrap();
+    let first = disc.read_sector(0).unwrap();
+    disc.image.inner().get_mut().truncate(2 * HUNK + 100);
+    assert_eq!(
+        disc.read_sector(4).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(disc.read_sector(0).unwrap(), first);
+}
+
+#[test]
+fn cd_zlib_map_and_hunk_checksums_are_verified() {
+    let mut bytes = fixture(&[&DATA.replace("FRAMES:5", "FRAMES:4")], 1);
+    bytes[16..20].copy_from_slice(b"cdzl");
+    // Single-entry Huffman map: 16 four-bit codes, codec zero, 37 bytes
+    // starting at 512. CRC16s cover the expanded map and decoded hunk.
+    bytes[124..145].copy_from_slice(&[
+        0, 0, 0, 5, 0, 0, 0, 0, 2, 0, 67, 37, 8, 0, 0, 0, 20, 208, 37, 245, 187,
+    ]);
+    bytes.truncate(512);
+    // Raw DEFLATE streams of 4 * 2352 'Z' bytes and 4 * 96 zero bytes.
+    bytes.extend_from_slice(&[
+        0, 0, 27, 237, 193, 49, 1, 0, 0, 0, 194, 160, 158, 235, 31, 196, 24, 62, 64, 1, 0, 0, 0, 0,
+        0, 0, 0, 0, 124, 12, 99, 96, 24, 5, 3, 9, 0,
+    ]);
+    let mut disc = ChdDisc::from_reader(Cursor::new(&bytes)).unwrap();
+    assert_eq!(disc.read_sector(3).unwrap().bytes, [b'Z'; SECTOR_BYTES]);
+    bytes[530] ^= 1;
+    let mut bad = ChdDisc::from_reader(Cursor::new(&bytes)).unwrap();
+    assert!(bad.read_sector(0).is_err());
+    bytes[134] ^= 1;
+    assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
+}
+
+#[test]
+fn path_and_reader_identify_all_bytes_even_past_the_last_hunk() -> io::Result<()> {
+    let bytes = fixture(&[DATA], 2);
+    let reader = ChdDisc::from_reader(Cursor::new(&bytes))?;
+    let expected = blake3::hash(&[&[1][..], &bytes].concat());
+    assert_eq!(reader.identity(), *expected.as_bytes());
+    let path = std::env::temp_dir().join(format!("psx-media-{}.chd", std::process::id()));
+    let mut file = File::create_new(&path)?;
+    file.write_all(&bytes)?;
+    let mut first = ChdDisc::open(&path)?;
+    assert_eq!(first.identity(), reader.identity());
+    let sector = first.read_sector(4)?;
+    let mut native = reader;
+    assert_eq!(native.read_sector(4)?, sector);
+    drop(first);
+    file.set_len(256 * 1024 * 1024 + 1)?;
+    drop(file);
+    let reopened = ChdDisc::open(&path);
+    std::fs::remove_file(&path)?;
+    let mut reopened = reopened?;
+    assert_eq!(reopened.byte_len(), 256 * 1024 * 1024 + 1);
+    assert_ne!(reopened.identity(), native.identity());
+    assert_eq!(reopened.read_sector(4)?, sector);
+    Ok(())
+}

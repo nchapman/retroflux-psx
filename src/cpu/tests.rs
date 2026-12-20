@@ -348,3 +348,115 @@ fn biu_masks_control_and_isolation_redirects_to_scratchpad() {
     cpu.step(&mut bus);
     assert_eq!(bus.writes, [(0x1f80_0040, 4, 0xcc0)]);
 }
+
+const CU2: u32 = 1 << 30;
+
+#[test]
+fn cop2_transfers_latch_sources_and_replace_pending_loads() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= CU2;
+    cpu.gpr[1] = 0x1234_8001;
+    let mut bus = Memory::bios(&[
+        0x8c01_0000, // lw r1,0(zero)
+        0x4881_0800, // mtc2 r1,VZ0 uses old r1
+        0x48c1_2000, // ctc2 r1,RT33 uses new r1
+        0x4802_0800, // mfc2 r2,VZ0
+        0x2443_0001, // delay slot reads old r2
+        0x8c02_0000, // canceled by cfc2
+        0x4842_2000, // cfc2 r2,RT33
+        0x2444_0001,
+    ]);
+    bus.put(0, &[0xabcd_4567]);
+    run(&mut cpu, &mut bus, 7);
+    assert_eq!((cpu.reg(2), cpu.reg(3)), (0xffff_8001, 1));
+    cpu.step(&mut bus);
+    assert_eq!((cpu.reg(2), cpu.reg(4)), (0x4567, 0xffff_8002));
+}
+
+#[test]
+fn cop2_commands_serialize_and_cached_reads_absorb_the_wait() {
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    cpu.cop0[SR] |= CU2;
+    bus.put(0, &[0x4a00_0006, 0x4804_c000, 0, 0]); // NCLIP, mfc2 r4,MAC0
+    cpu.step(&mut bus);
+    assert_eq!(cpu.cycles(), 23);
+    run(&mut cpu, &mut bus, 3);
+    assert_eq!(cpu.cycles(), 31); // wait until 30, delay slot, then overlap
+
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= CU2;
+    let mut bus = Memory::bios(&[0x4a00_0006, 0x4a00_0006, 0x48c1_0000]);
+    run(&mut cpu, &mut bus, 3);
+    assert_eq!(cpu.cycles(), 5 + 7 + 7);
+}
+
+#[test]
+fn cop2_memory_waits_before_bus_access_and_uses_data_register_views() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= CU2;
+    cpu.gpr[1] = 0x8000_0004;
+    let mut bus = Memory::bios(&[
+        0x4a00_0006, // NCLIP
+        0xc829_fffc, // lwc2 IR1,-4(r1)
+        0x4a00_0028, // SQR
+        0x4a00_0006, // NCLIP
+        0xe839_0000, // swc2 MAC1,0(r1)
+    ]);
+    bus.put(0, &[0xabcd_fffd]);
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!(cpu.cycles(), 5 + 7 + 2 + 3 + 1);
+    run(&mut cpu, &mut bus, 2);
+    let mut checkpoint = cpu.clone();
+    cpu.step(&mut bus);
+    assert_eq!(cpu.cycles(), 18 + 5 + 5 + 7);
+    checkpoint.stall(10);
+    checkpoint.step(&mut bus);
+    assert_eq!(checkpoint.cycles(), 28 + 10 + 5);
+    assert_eq!(bus.writes, [(4, 4, 9), (4, 4, 9)]);
+}
+
+#[test]
+fn cop2_faults_precede_interlocks_and_bus_access() {
+    for (word, enabled, code) in [
+        (0x4801_0000, false, 11),
+        (0xc801_0003, false, 11),
+        (0xe801_0003, false, 11),
+        (0xc801_0003, true, 4),
+        (0xe801_0003, true, 5),
+    ] {
+        let mut cpu = Cpu::default();
+        cpu.cop0[SR] |= CU2;
+        let mut bus = Memory::bios(&[0x4a00_0030, 0x8c01_0000, word]);
+        bus.put(0, &[123]);
+        run(&mut cpu, &mut bus, 2);
+        if !enabled {
+            cpu.cop0[SR] &= !CU2;
+        }
+        cpu.step(&mut bus);
+        assert_eq!(cpu.cop0(CAUSE), 0x2000_0000 | (code << 2));
+        assert_eq!(cpu.cop0(8), if enabled { 3 } else { 0 });
+        assert_eq!((cpu.reg(1), cpu.cycles()), (123, 22));
+        assert_eq!(bus.reads.len(), 4);
+        assert!(bus.writes.is_empty());
+    }
+}
+
+#[test]
+fn cop2_branch_and_unknown_subop_bypass_busy_gte_and_defer_irq() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= CU2 | 0x401;
+    let mut bus = Memory::bios(&[
+        0x4a00_0030, // RTPT
+        0x4900_0002, // bc2f taken
+        0x4820_0000, // unassigned COP2 in delay slot
+        0,
+        0xc801_0000, // LWC2 does not defer the interrupt
+    ]);
+    cpu.set_irq(true);
+    run(&mut cpu, &mut bus, 3);
+    assert_eq!((cpu.pc(), cpu.cycles()), (RESET + 16, 15));
+    cpu.step(&mut bus);
+    assert_eq!(cpu.cop0(CAUSE), 0x2000_0400);
+    assert_eq!((cpu.cop0(14), cpu.cycles()), (RESET + 16, 20));
+    assert_eq!(bus.reads.len(), 4);
+}

@@ -1,0 +1,156 @@
+//! Four-sample ADPCM decoder and pitch/interpolation pipeline.
+use super::{
+    RAM_MASK, Ram,
+    envelope::{Envelope, Sweep},
+    gaussian, sat,
+};
+
+#[derive(Clone, Default)]
+pub(super) struct Voice {
+    regs: [u16; 6],
+    pub volume: [Sweep; 2],
+    envelope: Envelope,
+    sustain_threshold: u16,
+    loop_address: usize,
+    manual_loop: bool,
+    address: usize,
+    header: u16,
+    history: [i32; 2],
+    decoded: [i16; 32],
+    read_pos: usize,
+    available: usize,
+    delay: u8,
+    phase: usize,
+}
+
+impl Voice {
+    pub fn read(&self, index: usize) -> u16 {
+        match index {
+            6 => self.envelope.level,
+            7 => (self.loop_address >> 2) as u16,
+            _ => self.regs[index],
+        }
+    }
+
+    pub fn write(&mut self, index: usize, value: u16) {
+        match index {
+            4 | 5 => {
+                self.regs[index] = value;
+                // Power-on leaves the cached threshold at zero until the
+                // first write to either ADSR register, even a write of zero.
+                self.sustain_threshold = ((self.regs[4] & 15) + 1) << 11;
+            }
+            6 => self.envelope.level = value,
+            7 => {
+                self.loop_address = usize::from(value) * 4;
+                self.manual_loop = true;
+            }
+            _ => self.regs[index] = value,
+        }
+    }
+
+    pub fn silent(&self) -> bool {
+        self.envelope.released() && self.header & 0x200 == 0 && self.delay == 0
+    }
+
+    /// Return the delayed block-end flag. A stalled decoder tests the last
+    /// fetched address, not the next (possibly not yet started) block.
+    pub fn decode(&mut self, ram: &mut Ram, noise: bool) -> bool {
+        if self.delay != 0 {
+            self.manual_loop = false;
+        }
+        if self.available >= 11 {
+            let last = self.address.wrapping_sub(1) & RAM_MASK;
+            ram.check(last);
+            ram.check(last & !7);
+            return false;
+        }
+        let end = self.address & 7 == 0 && self.header & 0x100 != 0;
+        if end {
+            self.address = self.loop_address & !7;
+            if self.header & 0x200 == 0 && !noise {
+                self.envelope.stop();
+            }
+        }
+        ram.check(self.address);
+        ram.check(self.address & !7);
+        if self.address & 7 == 0 {
+            self.header = ram.words[self.address];
+            if self.header & 0x400 != 0 && !self.manual_loop {
+                self.loop_address = self.address;
+            }
+            self.address += 1;
+        }
+        let mut data = ram.words[self.address];
+        self.address = (self.address + 1) & RAM_MASK;
+        let mut shift = self.header & 15;
+        if shift > 12 {
+            shift = 8;
+            data &= 0x8888;
+        }
+        let (a, b) = match self.header >> 4 & 15 {
+            1 => (60, 0),
+            2 => (115, -52),
+            3 => (98, -55),
+            4 => (122, -60),
+            _ => (0, 0),
+        };
+        for _ in 0..4 {
+            let raw = i32::from((data << 12) as i16 >> shift);
+            let [recent, older] = self.history;
+            let sample = sat(raw + ((recent * a) >> 6) + ((older * b) >> 6));
+            self.history = [i32::from(sample), recent];
+            self.decoded[(self.read_pos + self.available) & 31] = sample;
+            self.available += 1;
+            data >>= 4;
+        }
+        end
+    }
+
+    pub fn sample(&self, noise: Option<i16>) -> i32 {
+        let signal = if let Some(value) = noise {
+            i32::from(value)
+        } else {
+            let mut sum = 0;
+            for (i, tap) in gaussian::taps(self.phase >> 4).into_iter().enumerate() {
+                sum += i32::from(self.decoded[(self.read_pos + i) & 31]) * tap;
+            }
+            sum >> 15
+        };
+        (signal * i32::from(self.envelope.level as i16)) >> 15
+    }
+
+    pub fn advance(&mut self, modulation: i32, on: bool, off: bool, enabled: bool) {
+        if self.delay != 0 {
+            self.delay -= 1;
+        } else {
+            self.envelope
+                .clock(self.regs[4], self.regs[5], self.sustain_threshold);
+            let pitch = self.regs[2];
+            // Only the modulation product treats the carrier pitch as signed.
+            let step = i32::from(pitch) + ((i32::from(pitch as i16) * modulation) >> 15);
+            self.phase += (step as usize).min(0x3fff);
+            let used = self.phase >> 12;
+            self.phase &= 0xfff;
+            self.read_pos = (self.read_pos + used) & 31;
+            self.available -= used;
+        }
+        if off && self.delay < 3 {
+            self.envelope.key_off();
+        }
+        if on {
+            self.envelope = Envelope::default();
+            self.delay = 4;
+            self.phase = 0;
+            self.history = [0; 2];
+            self.available = 0;
+            self.read_pos = 0;
+            self.header = 0;
+            self.address = (usize::from(self.regs[3]) * 4) & !7;
+            self.manual_loop = false;
+        }
+        if !enabled {
+            self.envelope.stop();
+        }
+    }
+}

@@ -1,14 +1,16 @@
-//! R3000A integer interpreter and system control coprocessor.
+//! R3000A integer interpreter, system control and geometry coprocessors.
 //!
 //! Port of Beetle PSX `mednafen/psx/cpu.c`, `cpu.h`, `cpu_run.h` and the
 //! stock read costs in `libretro.c`, revision 0e58788ab10521f18a96c5b0a956589044a7c6c1.
 //! Copyright (C) 2011-2016 Mednafen Team. GPL-2.0-or-later, without warranty.
 
 mod cop0;
+mod cop2;
 mod memory;
 #[cfg(test)]
 mod tests;
 
+use crate::gte::Gte;
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
 
@@ -39,6 +41,8 @@ pub struct Cpu {
     hi: u32,
     lo: u32,
     muldiv_done: u64,
+    gte: Gte,
+    gte_done: u64,
     cycles: u64,
     dma_steal: u8,
     load: Option<Load>,
@@ -61,6 +65,8 @@ impl Default for Cpu {
             hi: 0,
             lo: 0,
             muldiv_done: 0,
+            gte: Gte::default(),
+            gte_done: 0,
             cycles: 0,
             dma_steal: 0,
             load: None,
@@ -236,7 +242,9 @@ impl Cpu {
         if i.op == 16 {
             return self.system(i);
         }
-        let consecutive = self.load.is_some();
+        if matches!(i.op, 17..=19 | 48..=51 | 56..=59) {
+            return self.coprocessor(bus, i);
+        }
         self.commit_load(None);
         let Instruction {
             op,
@@ -280,7 +288,6 @@ impl Cpu {
             13 => self.gpr[rt] = a | (word & 0xffff),
             14 => self.gpr[rt] = a ^ (word & 0xffff),
             15 => self.gpr[rt] = word << 16,
-            17..=19 | 48..=51 | 56..=59 => return self.coprocessor(bus, i, consecutive),
             40..=43 | 46 => self.store_memory(bus, i)?,
             _ => return Err(Exception::Reserved),
         }

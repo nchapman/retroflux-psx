@@ -1,134 +1,123 @@
-use native_retroflux_psx::{Core, REVERSE};
-use retroflux_sdk::Content;
-use retroflux_test_host::TestHost;
+use native_retroflux_psx::{Core, bus::BIOS_NAME, media::ChdDisc, system::System};
+use retroflux_sdk::{Button, Content, CoreError, Emulator, NativeSession, Step, StereoSample};
+use retroflux_test_host::{PixelFormat, TestHost};
+use std::path::{Path, PathBuf};
 
 #[test]
-fn input_and_reset_drive_the_bar_at_sixty_hertz() {
-    let mut host = TestHost::<Core>::load(Content::None).unwrap();
-    host.input.push([((0, REVERSE), 1)].into());
-    host.run_frames(2).unwrap();
-    let frame = host.video.last_frame().unwrap();
-    assert_eq!((frame.width, frame.height), (16, 8));
-    assert_eq!(&frame.data[30..32], &0x07e0_u16.to_ne_bytes());
-    host.reset().unwrap();
-    host.run_frames(1).unwrap();
-    let frame = host.video.last_frame().unwrap();
-    assert_eq!(&frame.data[..2], &0x07e0_u16.to_ne_bytes());
-    host.run_frames(57).unwrap();
-    assert_eq!(host.video.presentations(), 60);
-    assert_eq!(host.audio.samples().len(), 48_000);
+fn requires_a_full_path_disc() {
+    assert_eq!(Core::INFO.extensions, ["chd"]);
+    assert!(Core::load(Content::None).is_err());
+    assert!(Core::load(Content::Bytes(b"MComprHD")).is_err());
+    assert!(NativeSession::<Core>::load(Content::Bytes(b"MComprHD")).is_err());
 }
 
 #[test]
-fn checkpoint_replays_the_same_column_and_rejects_invalid_positions() {
-    let mut host = TestHost::<Core>::load(Content::None).unwrap();
-    host.run_frames(3).unwrap();
-    let checkpoint = host.capture_state().unwrap();
-    assert_eq!(checkpoint, [3]);
-    host.run_frames(1).unwrap();
-    let expected = host.video.last_frame().unwrap().data.to_vec();
-    host.restore_state(&checkpoint).unwrap();
-    host.run_frames(1).unwrap();
-    assert_eq!(host.video.last_frame().unwrap().data, expected);
-    assert!(host.restore_state(&[16]).is_err());
+fn firmware_is_checked_before_opening_the_disc() {
+    let disc = Path::new("absent.chd");
+    let bad = vec![0; 512 * 1024];
+    for (files, reason) in [
+        (vec![], "missing required firmware"),
+        (
+            vec![("scph5500.bin", bad.as_slice())],
+            "undeclared firmware",
+        ),
+        (vec![(BIOS_NAME, &bad[1..])], "expected 524288 bytes"),
+        (vec![(BIOS_NAME, bad.as_slice())], "BLAKE3 mismatch"),
+    ] {
+        let error = NativeSession::<Core>::load_path(disc, &[], &files)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
+/// PSX_CHD=/absolute/game.chd PSX_BIOS=firmware/scph5501.bin cargo test --release --test headless -- --ignored
 #[test]
-fn repeated_branches_leave_the_chosen_continuation_unchanged() {
-    use retroflux_sdk::{Step, StereoSample};
-
-    fn step(host: &mut TestHost<Core>, reverse: i16) -> &[StereoSample] {
-        let frames = host.video.presentations();
+#[ignore = "requires a local US CHD and the pinned scph5501.bin"]
+fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<(), CoreError> {
+    let path = PathBuf::from(std::env::var_os("PSX_CHD").ok_or("set PSX_CHD")?).canonicalize()?;
+    let firmware = PathBuf::from(std::env::var_os("PSX_BIOS").ok_or("set PSX_BIOS")?);
+    let bios = std::fs::read(&firmware)?;
+    let name = firmware
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("invalid firmware filename")?;
+    let session = NativeSession::<Core>::load_path(&path, &[], &[(name, &bios)])?;
+    let av = session.av_info();
+    assert_eq!((av.geometry.width, av.geometry.height), (320, 240));
+    assert_eq!(
+        av.geometry.aspect_ratio.map(f32::to_bits),
+        Some(0x3f9c_09c1)
+    );
+    assert_eq!((av.frames_per_second, av.sample_rate_hz), (59.94, 44100.0));
+    assert_eq!(session.state_bytes(), 0);
+    assert_eq!(session.system_ram().len(), 2 * 1024 * 1024);
+    let mut host = TestHost::<Core>::from_session(
+        session,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    let mut card = host.save_ram()?;
+    assert_eq!(card.len(), 128 * 1024);
+    assert_eq!(&card[..2], b"MC");
+    card[8192] ^= 1;
+    host.restore_save_ram(&card)?;
+    let mut system = System::load(name, &bios, ChdDisc::open(path)?)?;
+    system.card_mut().copy_from_slice(&card);
+    host.input.push(
+        [
+            ((0, Button::Start.control()), 1),
+            ((0, Button::B.control()), 1),
+        ]
+        .into(),
+    );
+    for pad in [0x4008, 0, 0] {
         let start = host.audio.samples().len();
-        host.input.push([((0, REVERSE), reverse)].into());
-        assert_eq!(host.run_frames(1).unwrap(), Step::Continue);
-        assert_eq!(host.video.presentations(), frames + 1);
-        let samples = &host.audio.samples()[start..];
-        assert_eq!(samples.len(), 800);
-        samples
+        system.run_frame(pad)?;
+        assert_eq!(host.run_frames(1)?, Step::Continue);
+        assert_video(&mut host, &system);
+        assert!(!system.audio().is_empty());
+        assert_eq!(
+            StereoSample::as_pairs(&host.audio.samples()[start..]),
+            system.audio()
+        );
+        assert!(host.session().system_ram() == system.ram());
+        assert!(host.save_ram()? == system.card());
     }
-
-    for prefix in [0, 5] {
-        let mut host = TestHost::<Core>::load(Content::None).unwrap();
-        let mut witness = TestHost::<Core>::load(Content::None).unwrap();
-        host.run_frames(prefix).unwrap();
-        witness.run_frames(prefix).unwrap();
-        let checkpoint = host.capture_state().unwrap();
-        let mode = witness.session().av_info();
-
-        // End both probes moving forward so color alone cannot distinguish them.
-        step(&mut host, 0);
-        step(&mut host, 0);
-        step(&mut host, 0);
-        let forward = host.video.last_frame().unwrap().data.to_vec();
-        let forward_state = host.capture_state().unwrap();
-        host.restore_state(&checkpoint).unwrap();
-        assert_eq!(host.capture_state().unwrap(), checkpoint);
-        step(&mut host, 1);
-        step(&mut host, 1);
-        step(&mut host, 0);
-        assert_ne!(host.video.last_frame().unwrap().data, forward);
-        assert_ne!(host.capture_state().unwrap(), forward_state);
-        host.restore_state(&checkpoint).unwrap();
-        assert_eq!(host.capture_state().unwrap(), checkpoint);
-
-        // Restore reannounces the mode; it does not rewind host recordings.
-        for reverse in [1, 0, 0, 1, 1, 1, 0] {
-            assert_eq!(step(&mut host, reverse), step(&mut witness, reverse));
-            assert_eq!(host.video.last_frame(), witness.video.last_frame());
-            assert_eq!(host.av.changes(), &[mode; 3]);
-            assert_eq!(witness.av.changes(), &[mode]);
-            assert_eq!(
-                host.capture_state().unwrap(),
-                witness.capture_state().unwrap()
-            );
-        }
+    assert!(host.session().system_ram().iter().any(|&b| b != 0));
+    #[cfg(feature = "profile")]
+    {
+        use native_retroflux_psx::profile;
+        let counts = profile::take();
+        assert_eq!(counts[0].1, 3);
+        assert_eq!(counts[1].1, system.cpu().cycles());
+        assert_eq!(counts[2].1, host.audio.samples().len() as u64);
+        assert!(profile::take().iter().all(|&(_, n)| n == 0));
     }
+    host.reset()?;
+    assert!(host.session().system_ram().iter().all(|&b| b == 0));
+    host.run_frames(1)?;
+    assert!(host.save_ram()? == card);
+    Ok(())
 }
 
-#[cfg(feature = "profile")]
-#[test]
-fn profile_counts_reverse_steps_and_drains_to_zero() {
-    use native_retroflux_psx::profile;
-
-    let mut host = TestHost::<Core>::load_counting(Content::None).unwrap();
-    profile::take();
-    host.input.push([((0, REVERSE), 1)].into());
-    host.run_frames(2).unwrap();
-    let counts = profile::take();
-    assert_eq!(counts[0], ("dist.bar.direction.forward", 1));
-    assert_eq!(counts[1], ("dist.bar.direction.reverse", 1));
-    assert!(profile::take().iter().all(|(_, count)| *count == 0));
-}
-
-#[cfg(feature = "diagnostics")]
-#[test]
-fn observed_step_reports_the_display_store_without_changing_output() {
-    use retroflux_core::Host;
-    use retroflux_sdk::{Location, NativeSession};
-    use retroflux_trace::watch::Watch;
-
-    let mut observed = NativeSession::<Core>::load(Content::None).unwrap();
-    let mut sinks = TestHost::<Core>::load(Content::None).unwrap();
-    let mut watch = Watch::new(Location {
-        region: "display",
-        offset: 0,
-    });
-    let mut host = Host {
-        input: &mut sinks.input,
-        video: &mut sinks.video,
-        audio: &mut sinks.audio,
-        av: &mut sinks.av,
-    };
-    observed.step_observed(&mut host, &mut watch).unwrap();
-    let store = watch.last_change().unwrap();
-    assert_eq!((store.frame, store.before, store.after), (1, 0, 1));
-    let pixels = sinks.video.last_frame().unwrap().data.to_vec();
-    sinks.run_frames(1).unwrap();
-    assert_eq!(sinks.video.last_frame().unwrap().data, pixels);
-}
-
-#[test]
-fn synthetic_core_rejects_files() {
-    assert!(TestHost::<Core>::load(Content::Bytes(&[0])).is_err());
+fn assert_video(host: &mut TestHost<Core>, system: &System) {
+    let geometry = host.session().av_info().geometry;
+    let frame = host.video.last_frame().unwrap();
+    let (pixels, w, h) = system.frame();
+    assert_eq!(
+        (frame.width, frame.height),
+        (geometry.width, geometry.height)
+    );
+    assert_eq!((frame.width as usize, frame.height as usize), (w, h));
+    assert_eq!(frame.format, PixelFormat::Xrgb8888);
+    assert_eq!(frame.pitch, w * 4);
+    assert!(
+        frame
+            .data
+            .iter()
+            .copied()
+            .eq(pixels.iter().flat_map(|p| p.to_ne_bytes()))
+    );
 }

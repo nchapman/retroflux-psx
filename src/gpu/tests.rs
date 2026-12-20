@@ -1,0 +1,437 @@
+use super::Gpu;
+
+const GP0: u32 = 0x1f80_1810;
+const GP1: u32 = 0x1f80_1814;
+
+fn send(gpu: &mut Gpu, words: &[u32]) {
+    for &word in words {
+        gpu.write(GP0, word);
+    }
+}
+
+fn ready() -> Gpu {
+    let mut gpu = Gpu::default();
+    gpu.advance(128);
+    gpu
+}
+
+#[test]
+fn power_status_control_lanes_and_irq_acknowledge() {
+    let mut gpu = Gpu::default();
+    assert_eq!(gpu.read(GP1), 0x1480_2000);
+    assert!(gpu.vblank());
+    gpu.write(GP1, 0x0400_0003);
+    gpu.write(GP1 + 3, 3);
+    gpu.write(GP1, 0x0800_00ff);
+    assert_eq!(gpu.read(GP1 + 2), 0x767f);
+    gpu.write(GP0 + 3, 0x1f);
+    assert!(gpu.irq_pending());
+    assert_eq!(gpu.read(GP1) & 0x0500_0000, 0x0100_0000);
+    gpu.write(GP1, 0x0100_0000);
+    assert!(gpu.irq_pending());
+    gpu.write(GP1, 0x0200_0000);
+    assert!(!gpu.irq_pending());
+    gpu.write(GP1, 0);
+    assert_eq!(gpu.status(), 0x1480_2000);
+}
+
+#[test]
+fn info_preserves_high_bits_and_unhandled_queries_preserve_data() {
+    let mut gpu = ready();
+    send(
+        &mut gpu,
+        &[0xe23a_bcde, 0xe300_0123, 0xe41f_ffff, 0xe53f_ffff],
+    );
+    for (query, expected) in [
+        (5, 0x3fffff),
+        (2, 0x3abcde),
+        (3, 0x300123),
+        (4, 0x3fffff),
+        (7, 2),
+        (9, 2),
+    ] {
+        gpu.write(GP1, 0x1000_0000 | query);
+        assert_eq!(gpu.read(GP0), expected);
+    }
+    gpu.write(GP1, 0);
+    assert_eq!(gpu.read(GP0), 2);
+    gpu.write(GP1, 0x1000_0003);
+    assert_eq!(gpu.read(GP0), 0);
+}
+
+#[test]
+fn wrapping_upload_download_and_unpaired_halfwords() {
+    let mut gpu = ready();
+    // Odd width crosses the row boundary in the middle of a word.
+    let origin = 0x01ff_03ff;
+    send(
+        &mut gpu,
+        &[
+            0xa000_0000,
+            origin,
+            0x20003,
+            0x0002_0001,
+            0x0004_0003,
+            0x0006_0005,
+        ],
+    );
+    assert_eq!(&gpu.vram[..2], &[5, 6]);
+    assert_eq!(gpu.vram[1023], 4);
+    send(
+        &mut gpu,
+        &[
+            0xbf00_0000,
+            origin,
+            0x10001,
+            0xeeee_7777,
+            0xdf00_0000,
+            origin,
+            0x10001,
+        ],
+    );
+    assert!(gpu.read_ready());
+    assert_eq!(gpu.read(GP0), 0x0002_7777);
+    assert!(!gpu.read_ready());
+    send(&mut gpu, &[0xc000_0000, origin, 0x20003]);
+    assert_eq!(gpu.read(GP0 + 2), 2);
+    assert_eq!(gpu.read(GP0), 0x0004_0003);
+    assert_eq!(gpu.read(GP0), 0x0006_0005);
+    assert_eq!(gpu.read(GP0), 0);
+}
+
+#[test]
+fn zero_size_read_quirk_and_abort_leave_completed_writes_intact() {
+    let mut gpu = ready();
+    send(&mut gpu, &[0xc000_0000, 0, 0]);
+    assert!(!gpu.read_ready());
+    send(&mut gpu, &[0xa000_0000, 0, 0, 0xffff_1234]);
+    assert_eq!(gpu.status() & (1 << 26), 0);
+    gpu.write(GP1, 0x0100_0000);
+    send(&mut gpu, &[0xc000_0000, 0, 0x0200_0000]);
+    assert_eq!(gpu.read(GP0), 0xffff_1234);
+    assert!(gpu.read_ready());
+    gpu.write(GP1, 0);
+    assert!(!gpu.read_ready());
+    assert_eq!(gpu.vram[0], 0x1234);
+}
+
+#[test]
+fn masks_apply_to_upload_and_copy_but_not_fill() {
+    let mut gpu = ready();
+    send(
+        &mut gpu,
+        &[
+            0xe600_0001,
+            0xa000_0000,
+            16,
+            0x10001,
+            7,
+            0xe600_0003,
+            0xa000_0000,
+            16,
+            0x10002,
+            0x000a_000b,
+            0x8000_0000,
+            17,
+            15,
+            0x10002,
+        ],
+    );
+    assert_eq!(&gpu.vram[15..18], &[0x800a, 0x8007, 0x800a]);
+    send(&mut gpu, &[0x0200_00ff, 31, 0x10001]);
+    assert_eq!(&gpu.vram[16..32], &[31; 16]);
+    assert_eq!(gpu.vram[15], 0x800a);
+    assert_eq!(gpu.vram[32], 0);
+}
+
+#[test]
+fn overlapping_copy_stages_128_pixels_at_a_time() {
+    let mut gpu = ready();
+    send(&mut gpu, &[0xa000_0000, 0, 0x10082]);
+    for n in (0..130).step_by(2) {
+        gpu.write(GP0, n | ((n + 1) << 16));
+    }
+    send(&mut gpu, &[0x9f00_0000, 0, 1, 0x10082]);
+    assert_eq!(&gpu.vram[127..131], &[126, 127, 127, 129]);
+    assert_eq!(gpu.status() & (1 << 26), 0);
+    gpu.advance(128);
+    assert_ne!(gpu.status() & (1 << 26), 0);
+}
+
+#[test]
+fn readback_blocks_fifo_and_reset_discards_queued_irq() {
+    let mut gpu = ready();
+    send(&mut gpu, &[0xc000_0000, 0]);
+    assert!(!gpu.dma_ready());
+    gpu.write(GP0, 0x10002);
+    assert!(gpu.dma_ready());
+    send(&mut gpu, &[0x1f00_0000; 16]);
+    assert!(!gpu.dma_ready());
+    assert!(!gpu.can_write());
+    gpu.advance(500);
+    assert!(!gpu.irq_pending());
+    let mut branch = gpu.clone();
+    gpu.write(GP1, 0x0100_0000);
+    gpu.advance(500);
+    assert!(!gpu.irq_pending());
+    branch.read(GP0);
+    branch.advance(128);
+    assert!(branch.irq_pending());
+}
+
+#[test]
+fn quad_and_polyline_continuations_do_not_decode_coordinates_as_commands() {
+    let mut gpu = ready();
+    send(&mut gpu, &[0xe407_ffff, 0x2800_00ff, 0, 4, 0x40000]);
+    assert!(!gpu.dma_ready());
+    gpu.write(GP0, 0x40004);
+    assert!(gpu.dma_ready());
+    for y in 0..4 {
+        assert_eq!(&gpu.vram[y * 1024..][..5], &[31, 31, 31, 31, 0]);
+    }
+    send(
+        &mut gpu,
+        &[0x4800_ff00, 0, 2, 0x1f02_0002, 0x5555_5555, 0x1f00_0000],
+    );
+    gpu.advance(512);
+    assert_eq!(&gpu.vram[..4], &[992, 992, 992, 31]);
+    assert!(gpu.irq_pending());
+}
+
+#[test]
+fn sprite_texture_cache_and_masked_blending() {
+    let mut gpu = ready();
+    send(
+        &mut gpu,
+        &[
+            0xe407_ffff,
+            0xe100_0101,
+            0xa000_0000,
+            64,
+            0x10002,
+            0x8000_801f,
+            0x6800_ff00,
+            0,
+            0x6f00_0000,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(gpu.vram[0], 0x8000 | 15 | (15 << 5));
+    send(
+        &mut gpu,
+        &[
+            0x68ff_0000,
+            64,
+            0x6d00_0000,
+            1,
+            0,
+            0x0100_0000,
+            0x6d00_0000,
+            2,
+            0,
+        ],
+    );
+    assert_eq!(&gpu.vram[1..3], &[0x801f, 0x7c00]);
+}
+
+// The first two lines are both 3412 clocks, then the phase alternates.
+fn at_line(n: u64) -> u64 {
+    ((3412 * n + (n - 1) / 2) << 16).div_ceil(103_896)
+}
+
+#[test]
+fn exact_blank_edges_field_parity_and_first_presentation() {
+    let mut gpu = Gpu::default();
+    let blank = (3212_u64 << 16).div_ceil(103_896);
+    gpu.advance(blank - 1);
+    assert!(!gpu.hblank());
+    assert_eq!(gpu.cycles_until_event(), 1);
+    gpu.advance(1);
+    assert!(gpu.hblank());
+    gpu.advance(at_line(16) - blank);
+    assert!(!gpu.hblank());
+    assert!(!gpu.vblank());
+    gpu.advance(at_line(17) - at_line(16));
+    assert_eq!(gpu.status() >> 31, 1);
+    gpu.advance(at_line(256) - at_line(17));
+    assert!(gpu.vblank());
+    assert_eq!(gpu.frame_count(), 0);
+    gpu.write(GP1, 0x0800_0025);
+    gpu.advance(at_line(262) - at_line(256));
+    assert_eq!(gpu.status() & (1 << 13), 0);
+    gpu.advance(at_line(519) - at_line(262) - 1);
+    assert_eq!(gpu.frame_count(), 0);
+    gpu.advance(1);
+    assert_eq!(gpu.frame_count(), 1);
+    assert_eq!(gpu.frame().1, 320);
+    assert_eq!(gpu.frame().2, 480);
+    gpu.advance(at_line(525) - at_line(519));
+    assert_eq!(gpu.scanline(), 0);
+    assert_ne!(gpu.status() & (1 << 13), 0);
+}
+
+#[test]
+fn scanout_preserves_previous_rows_and_wraps_24_bit_byte_stream() {
+    let mut gpu = ready();
+    send(
+        &mut gpu,
+        &[
+            0xa000_0000,
+            0,
+            0x10002,
+            0x7c00_001f,
+            0xa000_0000,
+            0x103fe,
+            0x10004,
+            0x4433_2211,
+            0x8877_6655,
+        ],
+    );
+    gpu.write(GP1, 0x0300_0000);
+    gpu.advance(at_line(279) - 128);
+    gpu.write(GP1, 0x0500_03ff);
+    gpu.write(GP1, 0x0800_0010);
+    gpu.advance(at_line(519) - at_line(279));
+    let (pixels, w, h) = gpu.frame();
+    assert_eq!((w, h), (256, 240));
+    assert_eq!(&pixels[..2], &[0xf80000, 0x0000f8]);
+    assert_eq!(&pixels[w..w + 2], &[0x112233, 0x445566]);
+}
+
+#[test]
+fn batching_does_not_move_fifo_or_display_edges() {
+    let mut gpu = Gpu::default();
+    send(&mut gpu, &[0x0200_ff00, 0, 0x100_0100, 0x1f00_0000]);
+    gpu.write(GP1, 0x0300_0000);
+    let mut small = gpu.clone();
+    let elapsed = at_line(520);
+    gpu.advance(elapsed);
+    for _ in 0..elapsed / 37 {
+        small.advance(37);
+    }
+    small.advance(elapsed % 37);
+    assert_eq!(gpu.frame(), small.frame());
+    assert_eq!(gpu.frame().0[0], 0x00f800);
+    assert_eq!(gpu.dot_clocks(), ((elapsed * 103_896) >> 16) / 10);
+    assert_eq!(gpu.dot_clocks(), small.dot_clocks());
+    assert_eq!(gpu.cycles_until_event(), small.cycles_until_event());
+    assert_eq!(gpu.status(), small.status());
+    assert!(gpu.irq_pending());
+}
+
+#[test]
+fn drawing_mode_disable_gate_and_clipped_signed_offset() {
+    let mut gpu = ready();
+    gpu.write(GP0, 0xe100_0fff);
+    assert_eq!(gpu.status() & 0x87ff, 0x7ff);
+    gpu.write(GP1, 0x0900_0001);
+    gpu.write(GP0, 0xe100_0800);
+    assert_eq!(gpu.status() & 0x87ff, 0x8000);
+    gpu.write(GP1, 0x0900_0000);
+    // GP1(09) alone does not change the current draw mode.
+    assert_ne!(gpu.status() & 0x8000, 0);
+    send(
+        &mut gpu,
+        &[
+            0xe100_0800,
+            0xe300_0001,
+            0xe400_0002,
+            0xe500_07ff,
+            0x60ff_ffff,
+            0,
+            0x0002_0005,
+        ],
+    );
+    assert_eq!(gpu.status() & 0x8000, 0);
+    assert_eq!(&gpu.vram[..4], &[0, 0x7fff, 0x7fff, 0]);
+    assert_eq!(gpu.vram[1025], 0);
+}
+
+#[test]
+fn indexed_texture_window_and_palette_cache_survive_image_upload() {
+    let mut gpu = ready();
+    // Page 1, replace U bit 3 with 1. The selected texel is the low
+    // nibble at x=66; palette 8 starts at x=128.
+    send(
+        &mut gpu,
+        &[
+            0xe407_ffff,
+            0xe100_0001,
+            0xe200_0401,
+            0xa000_0000,
+            66,
+            0x10001,
+            1,
+            0xa000_0000,
+            129,
+            0x10001,
+            0x7c00,
+            0x6d00_0000,
+            0,
+            0x80000,
+            0xa000_0000,
+            129,
+            0x10001,
+            0x1f,
+            0x6d00_0000,
+            1,
+            0x80000,
+            0x0100_0000,
+            0x6d00_0000,
+            2,
+            0x80000,
+        ],
+    );
+    assert_eq!(&gpu.vram[..3], &[0x7c00, 0x7c00, 0x1f]);
+}
+
+#[test]
+fn shaded_textured_quad_carries_uv_and_color_across_fifo_stall() {
+    let mut gpu = ready();
+    send(
+        &mut gpu,
+        &[
+            0xe407_ffff,
+            0xa000_0000,
+            64,
+            0x20002,
+            0x03e0_001f,
+            0x7fff_7c00,
+            0x3c80_8080,
+            0,
+            0,
+            0x808080,
+            2,
+            0x0101_0002,
+            0x808080,
+            0x20000,
+            0x200,
+        ],
+    );
+    assert!(!gpu.dma_ready());
+    assert_eq!(gpu.status() & 0x1ff, 0x101);
+    send(&mut gpu, &[0x808080, 0x20002, 0x202]);
+    assert!(!gpu.dma_ready());
+    gpu.advance(1024);
+    assert!(gpu.dma_ready());
+    assert_eq!(&gpu.vram[..2], &[0x1f, 0x3e0]);
+    assert_eq!(&gpu.vram[1024..1026], &[0x7c00, 0x7fff]);
+}
+
+#[test]
+fn programmable_vblank_can_precede_presentation() {
+    let mut gpu = Gpu::default();
+    gpu.write(GP1, 0x0700_0000 | (192 << 10) | 12);
+    gpu.advance(at_line(263 + 192));
+    assert!(gpu.vblank());
+    assert_eq!(gpu.frame_count(), 0);
+    gpu.advance(at_line(519) - at_line(455));
+    assert_eq!(gpu.frame_count(), 1);
+    assert_eq!(gpu.frame().2, 180);
+    gpu.write(GP1, 0x0700_0000 | (236 << 10) | 12);
+    gpu.advance(at_line(526 + 236) - at_line(519));
+    assert!(gpu.vblank());
+    assert_eq!(gpu.frame_count(), 2);
+    assert_eq!(gpu.frame().2, 224);
+}

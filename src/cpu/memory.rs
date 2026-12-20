@@ -186,6 +186,11 @@ impl Cpu {
             46 => (address, 4 - lane, i.b),
             _ => return Err(Exception::Store(address)),
         };
+        self.write_data(bus, start, width, value);
+        Ok(())
+    }
+
+    pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {
         let value = value & mask(width);
         if self.cop0[SR] & 0x10000 != 0 {
             self.cache.isolate(start, value);
@@ -197,6 +202,5 @@ impl Cpu {
         } else {
             bus.write(physical(start), width, value);
         }
-        Ok(())
     }
 }

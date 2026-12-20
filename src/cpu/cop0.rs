@@ -89,23 +89,42 @@ impl Cpu {
         Ok(Flow::Next)
     }
 
-    pub(super) fn coprocessor(
-        &mut self,
-        bus: &mut impl Bus,
-        i: Instruction,
-        consecutive: bool,
-    ) -> Outcome {
+    pub(super) fn coprocessor(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
         let number = i.op & 3;
-        if self.cop0[SR] & (1 << (28 + number)) == 0 {
+        let enabled = self.cop0[SR] & (1 << (28 + number)) != 0;
+        let consecutive = self.load.is_some();
+        let address = i.a.wrapping_add(i.imm);
+
+        // Only SWC2 retires the previous load after the store or fault.
+        if i.op == 58 {
+            let result = if !enabled {
+                Err(Exception::Unusable)
+            } else if address & 3 != 0 {
+                Err(Exception::Store(address))
+            } else {
+                self.wait_gte();
+                self.write_data(bus, address, 4, self.gte.read_data(i.rt));
+                Ok(Flow::Next)
+            };
+            self.commit_load(None);
+            return result;
+        }
+
+        let transfer = enabled && i.op == 18 && matches!(i.rs, 0 | 2);
+        self.commit_load(transfer.then_some(i.rt));
+        if !enabled {
             return Err(Exception::Unusable);
         }
-        let address = i.a.wrapping_add(i.imm);
         match i.op {
             17..=19 if matches!(i.rs, 8 | 12) => return Ok(self.branch(i, i.rt & 1 == 0)),
+            18 => self.cop2(i),
             48..=51 if address & 3 != 0 => return Err(Exception::Load(address)),
             56..=59 if address & 3 != 0 => return Err(Exception::Store(address)),
-            // Enabled GTE commands and register transfers need the separate COP2 unit.
-            _ if number == 2 => return Err(Exception::Unusable),
+            50 => {
+                self.wait_gte();
+                let (value, _) = self.read_data(bus, address, 4, consecutive, true);
+                self.gte.write_data(i.rt, value);
+            }
             48..=51 => {
                 self.read_data(bus, address, 4, consecutive, true);
             }

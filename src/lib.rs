@@ -1,113 +1,210 @@
-//! Native SDK adapter for the synthetic machine.
+//! Native SDK adapter for the NTSC-U PlayStation.
 #![forbid(unsafe_code)]
 
 pub mod bus;
+pub mod cd;
 pub mod cpu;
 pub mod dma;
 pub mod frontio;
-mod machine;
+pub mod gpu;
+pub mod gte;
+pub mod mdec;
+pub mod media;
 #[cfg(feature = "profile")]
 pub mod profile;
+pub mod spu;
 pub mod system;
 pub mod timers;
 
-use machine::{HEIGHT, Machine, WIDTH};
+use bus::BIOS_NAME;
+use media::ChdDisc;
 use retroflux_sdk::{
-    AvInfo, Content, Control, CoreError, CoreInfo, Device, Emulator, FrameContext, Geometry,
-    Pixels, Step, StereoSample,
+    AvInfo, Button, Content, CoreError, CoreInfo, Emulator, Firmware, FirmwareRequirement,
+    FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
+};
+use system::System;
+
+// Beetle PSX input.c (see NOTICE-Beetle): descriptor order is the active-high
+// serial pad bitmap. Only port one is connected in the NTSC-U profile.
+const fn button(button: Button, description: &'static str) -> InputDescriptor {
+    InputDescriptor {
+        port: 0,
+        control: button.control(),
+        description,
+    }
+}
+
+const PAD: [InputDescriptor; 16] = [
+    button(Button::Select, "Select"),
+    button(Button::L3, "L3"),
+    button(Button::R3, "R3"),
+    button(Button::Start, "Start"),
+    button(Button::Up, "Up"),
+    button(Button::Right, "Right"),
+    button(Button::Down, "Down"),
+    button(Button::Left, "Left"),
+    button(Button::L2, "L2"),
+    button(Button::R2, "R2"),
+    button(Button::L, "L1"),
+    button(Button::R, "R1"),
+    button(Button::X, "Triangle"),
+    button(Button::A, "Circle"),
+    button(Button::B, "Cross"),
+    button(Button::Y, "Square"),
+];
+
+// Enumerate both physical sockets so a frontend can explicitly disconnect P2.
+const PORTS: [InputDescriptor; 32] = {
+    let mut ports = [PAD[0]; 32];
+    let mut i = 0;
+    while i < ports.len() {
+        ports[i] = PAD[i % PAD.len()];
+        ports[i].port = (i / PAD.len()) as u32;
+        i += 1;
+    }
+    ports
 };
 
-const FPS: usize = 60;
-const SAMPLE_RATE: usize = 48_000;
+fn buttons(pad: Joypad) -> u16 {
+    let mut bits = 0;
+    for (bit, input) in PAD.iter().enumerate() {
+        if pad.0 & (1 << input.control.id) != 0 {
+            bits |= 1 << bit;
+        }
+    }
+    bits
+}
 
-/// Joypad B reverses the bar.
-pub const REVERSE: Control = Control {
-    device: Device::Joypad,
-    index: 0,
-    id: 0,
-};
+// rhi/rhi_intf.c: the corrected aspect starts as float, then rounds back
+// to float after each double-precision scale. Smart crop only shortens 240p.
+fn mode(width: u32, height: u32) -> AvInfo {
+    let horizontal = (f64::from(4.0_f32 / 3.0) * (2560.0 / 2800.0)) as f32;
+    let aspect = f64::from(horizontal) * (240.0 / f64::from(height.min(240)));
+    AvInfo {
+        geometry: Geometry {
+            width,
+            height,
+            aspect_ratio: Some(aspect as f32),
+        },
+        // Beetle starts in NTSC interlaced timing, not 60000/1001.
+        frames_per_second: 59.940,
+        sample_rate_hz: 44_100.0,
+    }
+}
 
-/// No-content fixture; replace the machine before claiming system support.
-pub struct Core(Machine);
+/// One disc and console, shared by the native SDK and libretro export.
+pub struct Core {
+    system: System,
+    av: AvInfo,
+}
 
 impl Emulator for Core {
-    const STATE_BYTES: usize = 1;
-
-    fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {
-        Ok(retroflux_state::encode(&self.0.column, bytes)?)
-    }
-
-    fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
-        let column: u8 = retroflux_state::decode(bytes)?;
-        if usize::from(column) >= WIDTH {
-            return Err("invalid column".into());
-        }
-        self.0.column = column;
-        Ok(())
-    }
-
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
-        extensions: &[],
-        supports_no_content: true,
+        extensions: &["chd"],
+        supports_no_content: false,
     };
+    const NEED_FULLPATH: bool = true;
+    const FIRMWARE: &'static [FirmwareRequirement] = &[FirmwareRequirement {
+        name: BIOS_NAME,
+        size: 512 * 1024,
+        required: true,
+    }];
+    const FIRMWARE_BLAKE3: &'static [(&'static str, [u8; 32])] = &[(
+        BIOS_NAME,
+        [
+            0x94, 0xa8, 0x0b, 0x1c, 0xd8, 0x5a, 0xee, 0x38, 0xcf, 0xbe, 0xa0, 0x69, 0xf5, 0x59,
+            0x1c, 0xbf, 0x65, 0xb0, 0x93, 0x74, 0xc0, 0x07, 0x5d, 0x35, 0xdb, 0xc4, 0x95, 0x80,
+            0xc0, 0x1a, 0x18, 0x05,
+        ],
+    )];
+    const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &PORTS;
+    const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
+    const STATE_BYTES: usize = 0;
 
-    fn load(content: Content<'_>) -> Result<Self, CoreError> {
-        match content {
-            Content::None => Ok(Self(Machine::default())),
-            Content::Bytes(_) => Err("the synthetic fixture takes no content".into()),
-        }
+    fn load(_: Content<'_>) -> Result<Self, CoreError> {
+        Err("a full-path CHD and scph5501.bin are required".into())
+    }
+
+    fn load_path(
+        content: PathContent,
+        _: &[(&str, &str)],
+        firmware: Firmware<'_>,
+    ) -> Result<Self, CoreError> {
+        let bios = firmware.get(BIOS_NAME).ok_or("missing scph5501.bin")?;
+        let disc = ChdDisc::from_content(content)?;
+        Ok(Self {
+            system: System::load(BIOS_NAME, bios, disc)?,
+            av: mode(320, 240),
+        })
     }
 
     fn av_info(&self) -> AvInfo {
-        AvInfo {
-            geometry: Geometry {
-                width: WIDTH as u32,
-                height: HEIGHT as u32,
-                aspect_ratio: None,
-            },
-            frames_per_second: FPS as f64,
-            sample_rate_hz: SAMPLE_RATE as f64,
-        }
+        self.av
+    }
+
+    fn system_ram(&self) -> &[u8] {
+        self.system.ram()
+    }
+
+    fn init_save_ram(&self, bytes: &mut [u8]) {
+        bytes.copy_from_slice(self.system.card());
     }
 
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
-        let pixels = self.0.step(frame.input(0, REVERSE) != 0);
-        frame.present(Pixels::Rgb565(&pixels));
-        let samples: [_; SAMPLE_RATE / FPS] = std::array::from_fn(|i| {
-            let left = if i % 100 < 50 { 2048 } else { -2048 };
-            StereoSample { left, right: -left }
-        });
-        frame.write_audio(&samples)?;
+        // The frontend may restore or edit its stable battery buffer between calls.
+        frame.copy_save_ram_into(self.system.card_mut())?;
+        #[cfg(feature = "profile")]
+        let start = self.system.cpu().cycles();
+        self.system.run_frame(buttons(frame.joypad(0)))?;
+        frame.copy_save_ram_from(self.system.card())?;
+        let (pixels, width, height) = self.system.frame();
+        let next = mode(width.try_into()?, height.try_into()?);
+        if next != self.av {
+            if !frame.configure(next) {
+                return Err("host rejected PlayStation display mode".into());
+            }
+            self.av = next;
+        }
+        frame.present_xrgb8888(pixels, next.geometry.width, next.geometry.height, width)?;
+        frame.write_audio_pairs(self.system.audio())?;
+        #[cfg(feature = "profile")]
+        profile::record(
+            self.system.cpu().cycles() - start,
+            self.system.audio().len(),
+        );
         Ok(Step::Continue)
     }
 
     fn reset(&mut self) {
-        self.0 = Machine::default();
+        self.system.reset();
     }
 }
 
-#[cfg(feature = "diagnostics")]
-impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
-    fn run_observed(
-        &mut self,
-        frame: &mut FrameContext<'_>,
-        watch: &mut retroflux_trace::watch::Watch,
-    ) -> Result<Step, CoreError> {
-        let location = retroflux_sdk::Location {
-            region: "display",
-            offset: 0,
-        };
-        if watch.target() != location {
-            return Err("expected display byte zero".into());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pad_bits_follow_serial_order() {
+        for (id, bit) in [14, 15, 0, 3, 4, 6, 7, 5, 13, 12, 10, 11, 8, 9, 1, 2]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(buttons(Joypad(1 << id)), 1 << bit);
         }
-        watch.begin_frame();
-        // This fixture commits exactly one column store per step. For a CPU,
-        // instrument the store itself, not a before/after frame comparison.
-        let before = self.0.column;
-        let result = self.run_frame(frame)?;
-        watch.store(location, 0, None, before, self.0.column);
-        Ok(result)
+        assert_eq!(buttons(Joypad(0x0009)), 0x4008);
+    }
+
+    #[test]
+    fn smart_crop_corrects_short_progressive_windows_not_woven_fields() {
+        let base = mode(320, 240).geometry.aspect_ratio.unwrap();
+        assert_eq!(base.to_bits(), 0x3f9c_09c1);
+        assert_eq!(mode(640, 472).geometry.aspect_ratio, Some(base));
+        assert_eq!(
+            mode(320, 224).geometry.aspect_ratio,
+            Some((f64::from(base) * (240.0 / 224.0)) as f32)
+        );
     }
 }
