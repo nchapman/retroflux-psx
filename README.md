@@ -26,7 +26,7 @@ checkpoint with its original card.
 
 ## Building locally
 
-**The SDK pin `b2bd383` is unpublished.** It is a local commit in the sibling
+**The SDK pin `98c7763` is unpublished.** It is a local commit in the sibling
 `../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
 it must already have the revision cached or be configured to fetch it from
 that checkout. A fresh fetch from the public URL alone is insufficient.
@@ -56,18 +56,20 @@ cat target/retroflux_psx_libretro.info
 
 ## CPU toolkit pilot
 
-Stock execution remains the default. With `cpu-toolkit`, [five R3000A rows](src/cpu/toolkit.rs)
-handle ADD, ADDU, SUBU, ADDIU and SLL. Other words go to the stock interpreter
-after the same timed fetch. Each register read ends overlap;
-the guest latches the result and optional signed overflow before committing
-a pending load. The release core
-executes on `u32` without a decode cache, runtime IR or compiler.
+Stock execution remains the default. With `cpu-toolkit`, [nine R3000A rows](src/cpu/toolkit.rs)
+handle ADD, ADDU, SUBU, ADDIU, SLL, BEQ, BNE, LW and SW. After the timed
+fetch and interrupt check, the pilot decodes and executes each word immediately.
+Other words fall back to stock without a second fetch. Branches and memory
+accesses use the guest’s existing helpers for delay slots, pending loads,
+bus timing and faults. The core has no plan cache, runtime IR or compiler.
 
-The [test-only recorder](src/cpu/toolkit/tests/prepared.rs) uses those same
-rows to prepare all five operations with the shared `Word` vocabulary.
-It records dependencies separately from the arithmetic, binds live values and
-checks the actual fetched word before touching CPU state. The differential
-tests reuse each entry with changed registers, pending loads and stale words.
+The [differential tests](src/cpu/toolkit/tests.rs) also reuse compact plans
+from the same decoder. A plan holds only the original word and a row tag.
+Before reading live operands or issuing an effect, the tests check the full
+word against the actual fetch. They compare ordered bus events, cycles and
+serialized CPU state with stock. A separate [test-only recorder](src/cpu/toolkit/tests/prepared.rs)
+uses the shared `Word` operations for the five arithmetic rows and declines
+branches and memory accesses.
 
 ```sh
 mise run test:cpu

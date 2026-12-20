@@ -116,6 +116,7 @@ impl Instruction {
     }
 
     // Consuming or replacing a register ends the overlap of its memory read.
+    #[inline(always)]
     fn dependencies(self) -> [usize; 3] {
         let Self { rs, rt, rd, .. } = self;
         match self.op {
@@ -194,15 +195,17 @@ impl Cpu {
     /// instructions can overlap a load and add no cycles to the timestamp.
     pub fn step(&mut self, bus: &mut impl Bus) {
         #[cfg(feature = "cpu-toolkit")]
-        self.step_with(bus, Self::toolkit);
+        self.step_with(bus, |cpu, bus, word| {
+            toolkit::Direct { cpu, bus }.toolkit(word)
+        });
         #[cfg(not(feature = "cpu-toolkit"))]
-        self.step_with(bus, |_, _| None);
+        self.step_with(bus, |_, _, _| None);
     }
 
-    fn step_with(
+    fn step_with<B: Bus>(
         &mut self,
-        bus: &mut impl Bus,
-        try_execute: impl FnOnce(&mut Self, u32) -> Option<Outcome>,
+        bus: &mut B,
+        try_execute: impl FnOnce(&mut Self, &mut B, u32) -> Option<Outcome>,
     ) {
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
@@ -216,15 +219,10 @@ impl Cpu {
         let result = if irq && word >> 26 != 18 {
             self.commit_load(None);
             Err(Exception::Interrupt)
-        } else if let Some(result) = try_execute(self, word) {
+        } else if let Some(result) = try_execute(self, bus, word) {
             result
         } else {
-            let i = Instruction::decode(word, &self.gpr);
-            for r in i.dependencies() {
-                if r != 0 {
-                    self.overlap[r] = 0;
-                }
-            }
+            let i = self.latch(word);
             self.execute(bus, i)
         };
         self.gpr[0] = 0;
@@ -243,6 +241,23 @@ impl Cpu {
                     }
                 };
             }
+        }
+    }
+
+    // Keep the operand snapshot in the issuing row, not a by-value
+    // Instruction returned across a call on every stock instruction.
+    #[inline(always)]
+    fn latch(&mut self, word: u32) -> Instruction {
+        let i = Instruction::decode(word, &self.gpr);
+        for reg in i.dependencies() {
+            self.end_overlap(reg);
+        }
+        i
+    }
+
+    fn end_overlap(&mut self, reg: usize) {
+        if reg != 0 {
+            self.overlap[reg] = 0;
         }
     }
 

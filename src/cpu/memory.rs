@@ -158,6 +158,7 @@ impl Cpu {
         (value & mask(width), latency)
     }
 
+    #[cfg_attr(feature = "cpu-toolkit", inline(always))]
     pub(super) fn load_memory(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
         let address = i.a.wrapping_add(i.imm);
         let lane = address & 3;

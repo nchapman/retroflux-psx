@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Test-only predecode. Record input identities before optimization so an
 //! algebraic simplification cannot erase a dependency or cache a live value.
-use super::super::{Alu, Cpu, Outcome, integer};
-use super::{Load, Probe, assert_same};
+use super::super::Alu;
+use super::{Cpu, Direct, Load, Outcome, Plan, Probe, compare_with, integer};
 use retroflux_cpu::record::{Expr, Flag};
 
 struct Recorder {
@@ -50,13 +50,13 @@ impl Prepared {
                 word,
                 reads: Vec::new(),
             },
-            word,
+            Plan::decode(word),
         )
     }
 
     fn issue(
         &self,
-        cpu: &mut Cpu,
+        direct: &mut Direct<'_, Probe>,
         fetched: u32,
         eval: impl FnOnce(&[u32; 32]) -> u32,
     ) -> Option<Outcome> {
@@ -64,15 +64,18 @@ impl Prepared {
             return None;
         }
         for &reg in &self.reads {
-            cpu.end_overlap(reg);
+            direct.cpu.end_overlap(reg);
         }
-        let value = eval(&cpu.gpr);
-        let overflow = self.overflow.as_ref().map(|flag| flag.eval(|i| cpu.gpr[i]));
-        cpu.finish(self.dst, value, overflow)
+        let value = eval(&direct.cpu.gpr);
+        let overflow = self
+            .overflow
+            .as_ref()
+            .map(|flag| flag.eval(|i| direct.cpu.gpr[i]));
+        direct.finish(self.dst, value, overflow)
     }
 
-    fn cached(&self, cpu: &mut Cpu, fetched: u32) -> Option<Outcome> {
-        self.issue(cpu, fetched, |regs| self.value.eval(|i| regs[i]))
+    fn cached(&self, direct: &mut Direct<'_, Probe>, fetched: u32) -> Option<Outcome> {
+        self.issue(direct, fetched, |regs| self.value.eval(|i| regs[i]))
     }
 }
 
@@ -92,7 +95,7 @@ const CASES: [u32; 11] = [
     0x0020_1023, // SUBU r2, r1, zero
 ];
 
-fn verify(plan: &Prepared, mut run: impl FnMut(&mut Cpu, u32) -> Option<Outcome>) {
+fn verify(plan: &Prepared, mut run: impl FnMut(&mut Direct<'_, Probe>, u32) -> Option<Outcome>) {
     for value in [0, 1, u32::MAX, 0x8000_0000, 0x7fff_ffff] {
         for pending in [None, Some(1), Some(2)] {
             for word in [plan.word, plan.word ^ (1 << 21), 0x8c22_0000] {
@@ -105,19 +108,7 @@ fn verify(plan: &Prepared, mut run: impl FnMut(&mut Cpu, u32) -> Option<Outcome>
                     value: 42,
                     latency: 5,
                 });
-                let mut candidate = stock.clone();
-                let mut reference = Probe::new(word);
-                let mut actual = reference.clone();
-                stock.step_with(&mut reference, |_, _| None);
-                let mut hit = false;
-                candidate.step_with(&mut actual, |cpu, fetched| {
-                    let result = run(cpu, fetched);
-                    hit = result.is_some();
-                    result
-                });
-                assert_eq!(hit, word == plan.word, "prepared {word:08x}");
-                assert_eq!(reference.events, actual.events, "bus {word:08x}");
-                assert_same(word, &stock, &candidate);
+                compare_with(stock, word, word == plan.word, &mut run);
             }
         }
     }
@@ -127,9 +118,17 @@ fn verify(plan: &Prepared, mut run: impl FnMut(&mut Cpu, u32) -> Option<Outcome>
 fn prepared_rows_rebind_live_values_and_reject_stale_words() {
     for word in CASES.into_iter().chain([0x0022_0820, 0x0002_17c0, 0]) {
         let plan = Prepared::new(word).unwrap();
-        verify(&plan, |cpu, fetched| plan.cached(cpu, fetched));
+        verify(&plan, |direct, fetched| plan.cached(direct, fetched));
+        let compact = Plan::decode(word);
+        verify(&plan, |direct, fetched| compact.guarded(direct, fetched));
     }
-    for word in [0x0022_1822, 0x8c22_0000] {
+    for word in [
+        0x0022_1822,
+        0x1022_0000,
+        0x1422_0000,
+        0x8c22_0000,
+        0xac22_0000,
+    ] {
         assert!(Prepared::new(word).is_none());
     }
 }

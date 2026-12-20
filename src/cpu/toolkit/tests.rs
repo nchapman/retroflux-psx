@@ -1,8 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+use super::{Direct, Outcome, Plan, integer};
 use crate::cpu::{Bus, CAUSE, Cpu, Load, SR};
 use retroflux_state::{State, encode};
 
+mod effects;
 mod prepared;
+
+const _: () = assert!(size_of::<Plan>() <= 8);
+
+impl Plan {
+    // A guessed entry must not even clear a dependency before the timed fetch
+    // confirms the complete word (not just its opcode or the plan's row).
+    fn guarded(self, direct: &mut Direct<'_, impl Bus>, fetched: u32) -> Option<Outcome> {
+        if self.word() != fetched {
+            return None;
+        }
+        integer(direct, self)
+    }
+}
 
 fn assert_dispatch(word: u32, hit: bool, expected: bool) {
     let path = |hit| if hit { "pilot" } else { "stock fallback" };
@@ -72,14 +87,19 @@ fn assert_same(word: u32, stock: &Cpu, candidate: &Cpu) {
     }
 }
 
-fn compare(mut stock: Cpu, word: u32, expect_hit: bool) -> Cpu {
+fn compare_with(
+    mut stock: Cpu,
+    word: u32,
+    expect_hit: bool,
+    run: impl FnOnce(&mut Direct<'_, Probe>, u32) -> Option<Outcome>,
+) -> Cpu {
     let mut candidate = stock.clone();
     let mut reference = Probe::new(word);
     let mut actual = Probe::new(word);
-    stock.step_with(&mut reference, |_, _| None);
+    stock.step_with(&mut reference, |_, _, _| None);
     let mut hit = false;
-    candidate.step_with(&mut actual, |cpu, fetched| {
-        let result = cpu.toolkit(fetched);
+    candidate.step_with(&mut actual, |cpu, bus, fetched| {
+        let result = run(&mut Direct { cpu, bus }, fetched);
         hit = result.is_some();
         result
     });
@@ -89,6 +109,19 @@ fn compare(mut stock: Cpu, word: u32, expect_hit: bool) -> Cpu {
     candidate
 }
 
+fn compare_plan(cpu: Cpu, word: u32, expect_hit: bool, plan: Plan) -> Cpu {
+    compare_with(cpu.clone(), word, expect_hit, |direct, fetched| {
+        direct.toolkit(fetched)
+    });
+    compare_with(cpu, word, expect_hit, |direct, fetched| {
+        plan.guarded(direct, fetched)
+    })
+}
+
+fn compare(cpu: Cpu, word: u32, expect_hit: bool) -> Cpu {
+    compare_plan(cpu, word, expect_hit, Plan::decode(word))
+}
+
 // An accidentally narrowed pattern could pass state comparison by falling back.
 #[test]
 fn pilot_claims_exactly_its_primary_and_special_encodings() {
@@ -96,8 +129,9 @@ fn pilot_claims_exactly_its_primary_and_special_encodings() {
         for function in 0..64 {
             for fields in [0, 0x0155_5540, 0x02aa_aa80, 0x03ff_ffc0] {
                 let word = op << 26 | fields | function;
-                let expected = op == 9 || (op == 0 && matches!(function, 0 | 32 | 33 | 35));
-                assert_dispatch(word, Cpu::default().toolkit(word).is_some(), expected);
+                let expected = matches!(op, 4 | 5 | 9 | 35 | 43)
+                    || (op == 0 && matches!(function, 0 | 32 | 33 | 35));
+                compare(Cpu::default(), word, expected);
             }
         }
     }
@@ -151,12 +185,30 @@ fn cached_load_overlap_ends_at_first_consumer() {
     stock.write_data(&mut reference, 0xfffe_0130, 4, 0x800);
     let mut candidate = stock.clone();
     let mut actual = reference.clone();
-    for (word, cycles) in words.into_iter().zip([15, 16, 16, 17]) {
-        stock.step_with(&mut reference, |_, _| None);
+    let mut compact = stock.clone();
+    let mut guarded = reference.clone();
+    for (index, cycles) in [15, 16, 16, 17].into_iter().enumerate() {
+        let word = words[index];
+        if index == 1 {
+            // The backing word changed after the line fill. A store planned
+            // from memory must miss when the I-cache still delivers NOP.
+            reference.words[index] = 0xac04_0010;
+            actual.words[index] = reference.words[index];
+            guarded.words[index] = reference.words[index];
+        }
+        let plan = Plan::decode(guarded.words[index]);
+        stock.step_with(&mut reference, |_, _, _| None);
         candidate.step(&mut actual);
+        compact.step_with(&mut guarded, |cpu, bus, fetched| {
+            let result = plan.guarded(&mut Direct { cpu, bus }, fetched);
+            assert_dispatch(word, result.is_some(), index != 1);
+            result
+        });
         assert_eq!(reference.events, actual.events, "bus {word:08x}");
+        assert_eq!(reference.events, guarded.events, "guarded bus {word:08x}");
         assert_eq!(candidate.cycles(), cycles);
         assert_same(word, &stock, &candidate);
+        assert_same(word, &stock, &compact);
     }
 }
 
@@ -188,8 +240,21 @@ fn irq_preempts_dispatch_and_other_words_fall_back() {
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= 0x401;
     cpu.set_irq(true);
-    compare(cpu, 0x2421_0001, false);
-    for word in [0x0022_1822, 0xffff_ffff, 0x8c22_0000, 0xac22_0000] {
+    cpu.load = Some(Load {
+        reg: 2,
+        value: 42,
+        latency: 5,
+    });
+    for word in [
+        0x2421_0001,
+        0x1022_0001,
+        0x1422_0001,
+        0x8c22_0000,
+        0xac22_0000,
+    ] {
+        compare(cpu.clone(), word, false);
+    }
+    for word in [0x0022_1822, 0xffff_ffff, 0x8422_0000, 0xa422_0000] {
         let mut cpu = Cpu::default();
         cpu.gpr[1] = 0x1f80_1100; // MMIO read/write with synchronization
         cpu.gpr[2] = 42;
@@ -203,7 +268,7 @@ fn checker_detects_corrupt_result() {
     let mut stock = Cpu::default();
     let mut candidate = stock.clone();
     let word = 0x2401_0001;
-    stock.step_with(&mut Probe::new(word), |_, _| None);
+    stock.step_with(&mut Probe::new(word), |_, _, _| None);
     candidate.step(&mut Probe::new(word));
     candidate.gpr[1] ^= 1;
     assert_same(word, &stock, &candidate);
