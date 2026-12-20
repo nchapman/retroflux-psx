@@ -25,3 +25,14 @@ group = "acceptance"
 plan = "suites/gameplay/acceptance/ntsc.json"
 pins = "suites/gameplay/acceptance/ntsc.sha256"
 workspace = "gameplay/ntsc"
+# Jet Moto and Twisted Metal 2 leave the card unchanged on these routes.
+saves = { minimum_routes = 17 }
+
+# Beetle registers the stock patch switches only when this disc is loaded.
+[suites.ntsc-wipeout]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/ntsc-wipeout.json"
+pins = "suites/gameplay/acceptance/ntsc-wipeout.sha256"
+workspace = "gameplay/ntsc-wipeout"
+saves = { minimum_routes = 1 }

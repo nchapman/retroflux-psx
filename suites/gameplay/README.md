@@ -25,10 +25,19 @@ no core, BIOS or game data is distributed with this project.
 
 ## Frozen coverage
 
-The `ntsc` acceptance suite contains 20 distinct reviewed games, 21 observed
-milestones and 113,280 frames. All matched the pinned reference offline on
-`video,audio,av,system,save` with 59 reference options. This is not candidate
-parity. Follow [verification](#verify) using the standard project tasks.
+Both NTSC-U suites are required: `ntsc` (19 games) and `ntsc-wipeout`
+(1 game). Together they cover 20 distinct games, 21 observed milestones
+and 114,720 frames. Both use the same 59 stock reference options and check
+`video,audio,av,system,save` from load. A reference self-match is not
+candidate parity. Follow [verification](#verify) for the full gate.
+
+Beetle exposes seven Wipeout patch switches only when that disc is loaded.
+Lab applies options suite-wide and rejects unknown keys, so `ntsc-wipeout`
+disables all seven in its own plan. Its recording preserves the original
+5,400 inputs and adds 1,440 model-played frames to account for stock loading
+time. At frame 5,700 the racer approaches the FEISAR banner on lap one.
+For future titles, check resolved per-game options before recording: native
+CD speed alone does not turn off Fast I/O.
 
 ## Reviewed pilot
 
@@ -99,7 +108,8 @@ to install and pin the reviewed inputs.
 ## Verify
 
 Implementation agents use frozen inputs, **not generation**. The release
-target is 20 NTSC-U single-disc games. Expected suite IDs: `ntsc`.
+target is 20 NTSC-U single-disc games. Expected suite IDs: `ntsc` and
+`ntsc-wipeout`.
 Check `mise run lab -- suite list` and `mise run doctor:public`. An empty
 project or missing manifest means the handoff is incomplete. Do not turn
 a pilot into a passing release gate by itself.
@@ -129,18 +139,21 @@ the release export and executes both cores for frozen acceptance replay.
 mise run build:export
 mise run doctor
 mise run lab -- --local retroflux.local.toml suite run --suite ntsc --case crash-bandicoot
+mise run lab -- --local retroflux.local.toml suite run --suite ntsc-wipeout --case wipeout
 mise run verify
 mise run lab -- --local retroflux.local.toml suite transitions --group acceptance
+mise run lab -- --local retroflux.local.toml suite saves
 ```
 
 Run transitions **after** complete gameplay parity. Check per-probe
 counts, not only exit status: reset and full-context replay must cover
 every route. The project sets host-owned saves and checks `system,save`
-on restore and during replay. For suites with measured save coverage and
-a configured save minimum, run `mise run lab -- --local retroflux.local.toml suite saves --suite NAME`
-and require the write, state ownership and cold restart to be exercised.
-If frozen gameplay never writes a save, use a separate authorized persistence
-fixture and report that gap; do not relabel skipped probes as successes.
+on restore and during replay. The midpoint window can miss writes. `suite saves`
+finds the first card change and requires state-only save ownership, full-context
+replay and cold transfer on at least 17 `ntsc` routes and on `ntsc-wipeout`.
+Jet Moto and Twisted Metal 2 leave the card unchanged; report those skips
+separately. The [serial tests](../../src/frontio/tests.rs) also exercise a
+sector write, host file and readback in a fresh process.
 
 No synthetic route counts as game coverage. Keep setup instructions,
 measured results and resolved investigations separate.

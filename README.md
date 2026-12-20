@@ -1,9 +1,11 @@
 # retroflux-psx
 
-**Incomplete Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
+**Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
 and [libretro export](libretro/) run the same [PlayStation machine](src/system.rs).
-The port executes BIOS code and produces video and stereo audio, but gameplay
-compatibility and parity with the pinned software reference are not established.
+The export matched the pinned software reference on all 20 [frozen gameplay
+routes](suites/gameplay/README.md#frozen-coverage): 114,720 frames of video,
+audio, AV metadata, system RAM and save RAM. This covers the recorded inputs
+and settings, not every game or hardware configuration.
 
 The target is single-disc NTSC-U with full BIOS boot, an interpreter, stock
 clocks and disc speed, 1× software rendering, a digital pad on port 1, port 2

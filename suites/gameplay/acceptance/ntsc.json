@@ -321,31 +321,6 @@
       ]
     },
     {
-      "id": "wipeout",
-      "single_pad": true,
-      "content": "roms/WipEout (USA).chd",
-      "recording": "recordings/wipeout.rfr",
-      "goal": "Play Wipeout. Resume with B after a pause. Accelerate with B held. Steer with Left+B or Right+B. Avoid Start which pauses the race.",
-      "choices": [
-        "idle",
-        "start",
-        "b",
-        "left+b",
-        "right+b",
-        "y"
-      ],
-      "decisions": 90,
-      "hold": 60,
-      "compare": "video,audio,av,system,save",
-      "fast": false,
-      "milestones": [
-        {
-          "frame": 4800,
-          "label": "The racer accelerates past the FEISAR banner into the first left bend in eighth place on lap one."
-        }
-      ]
-    },
-    {
       "id": "jetmoto",
       "single_pad": true,
       "content": "roms/Jet Moto (USA).chd",
