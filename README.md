@@ -26,7 +26,7 @@ checkpoint with its original card.
 
 ## Building locally
 
-**The SDK pin `575b0a2` is unpublished.** It is a local commit in the sibling
+**The SDK pin `b2bd383` is unpublished.** It is a local commit in the sibling
 `../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
 it must already have the revision cached or be configured to fetch it from
 that checkout. A fresh fetch from the public URL alone is insufficient.
@@ -56,14 +56,16 @@ cat target/retroflux_psx_libretro.info
 
 ## CPU toolkit pilot
 
-Stock execution remains the default. With `cpu-toolkit`, [four R3000A rows](src/cpu/toolkit.rs)
-handle ADD, ADDU, ADDIU and SLL. Other words go to the stock interpreter
-after the same timed fetch. Each row names its reads inside a single write;
-the guest latches them before committing a pending load. The release core
+Stock execution remains the default. With `cpu-toolkit`, [five R3000A rows](src/cpu/toolkit.rs)
+handle ADD, ADDU, SUBU, ADDIU and SLL. Other words go to the stock interpreter
+after the same timed fetch. Each register read ends overlap;
+the guest latches the result and optional signed overflow before committing
+a pending load. The release core
 executes on `u32` without a decode cache, runtime IR or compiler.
 
 The [test-only recorder](src/cpu/toolkit/tests/prepared.rs) uses those same
-rows to prepare ADDU and ADDIU. It caches operands, not their values, and
+rows to prepare all five operations with the shared `Word` vocabulary.
+It records dependencies separately from the arithmetic, binds live values and
 checks the actual fetched word before touching CPU state. The differential
 tests reuse each entry with changed registers, pending loads and stale words.
 

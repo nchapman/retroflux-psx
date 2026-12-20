@@ -96,7 +96,7 @@ fn pilot_claims_exactly_its_primary_and_special_encodings() {
         for function in 0..64 {
             for fields in [0, 0x0155_5540, 0x02aa_aa80, 0x03ff_ffc0] {
                 let word = op << 26 | fields | function;
-                let expected = op == 9 || (op == 0 && matches!(function, 0 | 32 | 33));
+                let expected = op == 9 || (op == 0 && matches!(function, 0 | 32 | 33 | 35));
                 assert_dispatch(word, Cpu::default().toolkit(word).is_some(), expected);
             }
         }
@@ -109,6 +109,8 @@ fn aliases_and_pending_loads() {
         0x0022_1820, // add r3,r1,r2
         0x0022_0fe0, // add r1,r1,r2 with ignored shamt
         0x0022_1021, // addu r2,r1,r2
+        0x0022_0fe3, // subu r1,r1,r2 with ignored shamt
+        0x0041_1023, // subu r2,r2,r1
         0x0021_0821, // addu r1,r1,r1
         0x0022_0021, // addu zero,r1,r2
         0x2421_8000, // addiu r1,r1,-32768
