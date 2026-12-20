@@ -1,0 +1,20 @@
+version = 1
+
+[project]
+name = "retroflux-psx"
+system = "Sony PlayStation (PSX)"
+
+# Enable after selecting a trusted reference binary and reviewing its digest.
+# [reference]
+# name = "beetle-psx-libretro"
+# sha256 = "<64 lowercase hex digits>"
+
+# [modes.default]
+# presets = "suites/gameplay/presets/default.json"
+
+# [suites.default]
+# mode = "default"
+# group = "acceptance"
+# plan = "suites/gameplay/acceptance/default.json"
+# workspace = "gameplay/default"
+# pins = "suites/gameplay/acceptance/default.sha256"

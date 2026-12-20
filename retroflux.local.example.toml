@@ -1,0 +1,5 @@
+# Copy to retroflux.local.toml. Use .so instead of .dylib on Linux.
+[paths]
+reference = "/absolute/path/to/trusted_reference.dylib"
+candidate = "target/release/libretroflux_psx_libretro.dylib"
+content = "/absolute/path/to/private/content"
