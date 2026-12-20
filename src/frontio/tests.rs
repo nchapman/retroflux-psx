@@ -175,15 +175,61 @@ fn serial_write_commits_at_final_ack_then_reads_back_with_checksum() {
     branch.restore_serial(checkpoint);
     branch.advance(1);
     assert_eq!(branch.card_changes(), 1);
-    card(&mut io, b'R', 1023, 0);
+    read_last_sector(&mut io, 0);
+}
+
+fn read_last_sector(io: &mut FrontIo, flag: u8) {
+    card(io, b'R', 1023, flag);
     for expected in [0x5c, 0x5d, 3, 0xff]
         .into_iter()
         .chain(0..127)
         .chain([0xfe, 0x7d])
     {
-        assert_eq!(transfer(&mut io, 0, 256), expected);
+        assert_eq!(transfer(io, 0, 256), expected);
     }
+    assert_eq!(transfer(io, 0, 0), b'G');
+}
+
+#[test]
+fn serial_sector_survives_a_host_file_and_fresh_process() -> std::io::Result<()> {
+    use std::fs::{self, File};
+    use std::io::{Read, Write};
+    use std::process::Command;
+
+    const CHILD: &str = "PSX_TEST_CARD_READER";
+    let mut io = FrontIo::default();
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(io.card()[CARD_SIZE - 1], 0);
+        std::io::stdin().read_exact(io.card_mut())?;
+        read_last_sector(&mut io, 8);
+        return Ok(());
+    }
+
+    stage(&mut io, 1023, 0x7d);
+    assert_eq!(transfer(&mut io, 0, 256), 0x5d);
     assert_eq!(transfer(&mut io, 0, 0), b'G');
+    let path = std::env::temp_dir().join(format!("psx-card-{}.mcr", std::process::id()));
+    let mut file = File::create_new(&path)?;
+    file.write_all(io.card())?;
+    file.sync_all()?;
+    drop(file);
+    let reader = File::open(&path)?;
+    fs::remove_file(path)?;
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "frontio::tests::serial_sector_survives_a_host_file_and_fresh_process",
+        ])
+        .env(CHILD, "1")
+        .stdin(reader)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+    Ok(())
 }
 
 #[test]
