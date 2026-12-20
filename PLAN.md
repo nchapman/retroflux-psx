@@ -58,6 +58,12 @@ pin every deterministic, layout-compatible region for exact byte comparison.
 Document unavailable or incomparable observations; required gaps are blocked,
 not passes. Never drop a failing channel or repin to hide drift.
 
+During hardware implementation, test repeated branching at cold power-on
+and mid-game. Try distinct inputs, restoring the same checkpoint after each
+branch, including the full memory card context. Require the chosen continuation
+to match an uninterrupted run exactly on every frame: video bytes, stereo
+samples, AV mode and changes, and subsequent machine and storage state.
+
 Run [the roadmap](ROADMAP.md) gates separately for lifecycle and integration.
 Report revisions, mode, lock digest, event frames and matched/differing/blocked
 counts separately for self-replay and candidate parity. Include the last match,

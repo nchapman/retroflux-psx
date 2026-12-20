@@ -33,6 +33,59 @@ fn checkpoint_replays_the_same_column_and_rejects_invalid_positions() {
     assert!(host.restore_state(&[16]).is_err());
 }
 
+#[test]
+fn repeated_branches_leave_the_chosen_continuation_unchanged() {
+    use retroflux_sdk::{Step, StereoSample};
+
+    fn step(host: &mut TestHost<Core>, reverse: i16) -> &[StereoSample] {
+        let frames = host.video.presentations();
+        let start = host.audio.samples().len();
+        host.input.push([((0, REVERSE), reverse)].into());
+        assert_eq!(host.run_frames(1).unwrap(), Step::Continue);
+        assert_eq!(host.video.presentations(), frames + 1);
+        let samples = &host.audio.samples()[start..];
+        assert_eq!(samples.len(), 800);
+        samples
+    }
+
+    for prefix in [0, 5] {
+        let mut host = TestHost::<Core>::load(Content::None).unwrap();
+        let mut witness = TestHost::<Core>::load(Content::None).unwrap();
+        host.run_frames(prefix).unwrap();
+        witness.run_frames(prefix).unwrap();
+        let checkpoint = host.capture_state().unwrap();
+        let mode = witness.session().av_info();
+
+        // End both probes moving forward so color alone cannot distinguish them.
+        step(&mut host, 0);
+        step(&mut host, 0);
+        step(&mut host, 0);
+        let forward = host.video.last_frame().unwrap().data.to_vec();
+        let forward_state = host.capture_state().unwrap();
+        host.restore_state(&checkpoint).unwrap();
+        assert_eq!(host.capture_state().unwrap(), checkpoint);
+        step(&mut host, 1);
+        step(&mut host, 1);
+        step(&mut host, 0);
+        assert_ne!(host.video.last_frame().unwrap().data, forward);
+        assert_ne!(host.capture_state().unwrap(), forward_state);
+        host.restore_state(&checkpoint).unwrap();
+        assert_eq!(host.capture_state().unwrap(), checkpoint);
+
+        // Restore reannounces the mode; it does not rewind host recordings.
+        for reverse in [1, 0, 0, 1, 1, 1, 0] {
+            assert_eq!(step(&mut host, reverse), step(&mut witness, reverse));
+            assert_eq!(host.video.last_frame(), witness.video.last_frame());
+            assert_eq!(host.av.changes(), &[mode; 3]);
+            assert_eq!(witness.av.changes(), &[mode]);
+            assert_eq!(
+                host.capture_state().unwrap(),
+                witness.capture_state().unwrap()
+            );
+        }
+    }
+}
+
 #[cfg(feature = "profile")]
 #[test]
 fn profile_counts_reverse_steps_and_drains_to_zero() {
