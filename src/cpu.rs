@@ -10,6 +10,8 @@ mod memory;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "cpu-toolkit")]
+mod toolkit;
 
 use crate::gte::Gte;
 use cop0::{CAUSE, Exception, SR};
@@ -191,19 +193,33 @@ impl Cpu {
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
     pub fn step(&mut self, bus: &mut impl Bus) {
+        #[cfg(feature = "cpu-toolkit")]
+        self.step_with(bus, Self::toolkit);
+        #[cfg(not(feature = "cpu-toolkit"))]
+        self.step_with(bus, |_, _| None);
+    }
+
+    fn step_with(
+        &mut self,
+        bus: &mut impl Bus,
+        try_execute: impl FnOnce(&mut Self, u32) -> Option<Outcome>,
+    ) {
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
             return;
         }
-        let i = Instruction::decode(self.fetch(bus), &self.gpr);
+        let word = self.fetch(bus);
         self.issue_clock();
 
         let status = self.cop0[SR];
         let irq = status & 1 != 0 && status & self.cop0[CAUSE] & 0xff00 != 0;
-        let result = if irq && i.op != 18 {
+        let result = if irq && word >> 26 != 18 {
             self.commit_load(None);
             Err(Exception::Interrupt)
+        } else if let Some(result) = try_execute(self, word) {
+            result
         } else {
+            let i = Instruction::decode(word, &self.gpr);
             for r in i.dependencies() {
                 if r != 0 {
                     self.overlap[r] = 0;
@@ -213,7 +229,7 @@ impl Cpu {
         };
         self.gpr[0] = 0;
         match result {
-            Err(e) => self.exception(e, i.word),
+            Err(e) => self.exception(e, word),
             Ok(flow) => {
                 self.pc = self.next;
                 self.next = self.next.wrapping_add(4);

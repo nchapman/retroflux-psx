@@ -54,6 +54,21 @@ mise run lab -- core-info --core "$core" --metadata libretro/core-info.toml --ou
 cat target/retroflux_psx_libretro.info
 ```
 
+## CPU toolkit pilot
+
+Stock execution remains the default. With `cpu-toolkit`, [four R3000A rows](src/cpu/toolkit.rs)
+handle ADD, ADDU, ADDIU and SLL. Other words go to the stock interpreter
+after the same timed fetch. No decode cache or compiler is involved.
+
+```sh
+mise run test:cpu
+cargo build --locked --release -p retroflux-psx-libretro --features cpu-toolkit --target-dir target/pilot
+```
+
+For replay, point a separate private local config at that pilot export and
+run `mise run lab -- --local CONFIG verify`. The ordinary `mise run verify`
+rebuilds the stock export.
+
 ## Verification
 
 See [quality checks](docs/quality.md) for opt-in BIOS tests, native/export

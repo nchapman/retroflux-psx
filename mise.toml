@@ -42,6 +42,10 @@ description = "Run workspace tests with all features, excluding opt-in BIOS test
 depends = ["lock"]
 run = "cargo test --locked --workspace --all-features"
 
+[tasks."test:cpu"]
+description = "Compare the opt-in CPU rows to stock, including ordered bus events"
+run = "cargo test --locked --release --lib --features cpu-toolkit toolkit"
+
 [tasks.audit]
 depends = ["lock"]
 description = "Check locked dependencies, advisory data, sources and licenses"

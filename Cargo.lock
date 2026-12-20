@@ -346,6 +346,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "retroflux-cpu"
+version = "0.1.0"
+source = "git+https://github.com/nchapman/retroflux.git?rev=575b0a2b02111d2655825747c556c3eb894db0d5#575b0a2b02111d2655825747c556c3eb894db0d5"
+dependencies = [
+ "retroflux-cpu-macros",
+]
+
+[[package]]
+name = "retroflux-cpu-macros"
+version = "0.1.0"
+source = "git+https://github.com/nchapman/retroflux.git?rev=575b0a2b02111d2655825747c556c3eb894db0d5#575b0a2b02111d2655825747c556c3eb894db0d5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "retroflux-input"
 version = "0.1.0"
 source = "git+https://github.com/nchapman/retroflux.git?rev=575b0a2b02111d2655825747c556c3eb894db0d5#575b0a2b02111d2655825747c556c3eb894db0d5"
@@ -375,6 +393,7 @@ dependencies = [
  "blake3",
  "chd",
  "retroflux-core",
+ "retroflux-cpu",
  "retroflux-sdk",
  "retroflux-state",
  "retroflux-test-host",

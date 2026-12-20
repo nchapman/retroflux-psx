@@ -3,6 +3,7 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "575b0a2b02111d2655825747c556c3eb894db0d5" }
 retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "575b0a2b02111d2655825747c556c3eb894db0d5" }
 retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "575b0a2b02111d2655825747c556c3eb894db0d5" }
 retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "575b0a2b02111d2655825747c556c3eb894db0d5" }
@@ -28,10 +29,12 @@ license.workspace = true
 name = "native_retroflux_psx"
 
 [features]
+cpu-toolkit = ["dep:retroflux-cpu"]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
 
 [dependencies]
+retroflux-cpu = { workspace = true, optional = true }
 blake3 = "1"
 chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true
