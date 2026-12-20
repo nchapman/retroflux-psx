@@ -145,7 +145,7 @@ impl Cpu {
             // Dispatch before the register wait. Only SPU and serial reads
             // catch up through the wait; timers add their last clock locally.
             let dispatch = match address {
-                0x1f80_1040..=0x1f80_104f | 0x1f80_1c00..=0x1f80_1fff => strobe,
+                0x1f80_1040..=0x1f80_105f | 0x1f80_1c00..=0x1f80_1fff => strobe,
                 _ => strobe - u64::from(wait(address, width)),
             };
             bus.synchronize(dispatch);

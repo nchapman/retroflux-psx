@@ -1,6 +1,7 @@
 //! Stock NTSC-U power-on, CPU bus and device deadlines.
 
 mod devices;
+mod link;
 mod state;
 use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Cpu};
@@ -23,6 +24,7 @@ struct SystemBus {
     disc: Option<ChdDisc>,
     interrupts: Interrupts,
     serial: FrontIo,
+    link: link::Link,
     timers: Timers,
     dma: Dma,
     dma_elapsed: u32,
@@ -46,6 +48,7 @@ impl System {
                 devices: Devices::new(memory),
                 interrupts: Interrupts::default(),
                 serial: FrontIo::default(),
+                link: link::Link::default(),
                 timers,
                 dma: Dma::default(),
                 dma_elapsed: 0,
@@ -72,6 +75,7 @@ impl System {
         self.audio.clear();
         let bus = &mut self.bus;
         bus.devices.memory.reset();
+        bus.link = link::Link::default();
         bus.devices.gpu.reset();
         bus.devices.spu = Default::default();
         bus.devices.mdec = Default::default();
@@ -195,6 +199,7 @@ impl SystemBus {
         self.interrupts.set(1 << 2, self.devices.cd.irq());
         self.interrupts.set(1 << 3, self.dma.irq());
         self.interrupts.set(1 << 7, self.serial.irq());
+        self.interrupts.set(1 << 8, self.link.irq);
         self.interrupts.set(1 << 9, self.devices.spu.irq_asserted());
     }
 
@@ -203,6 +208,7 @@ impl SystemBus {
         (d.gpu.cycles_until_event() as u32)
             .min(self.dma.next_event_in() - self.dma_elapsed)
             .min(self.timers.next_event_in())
+            .min(self.link.next_event())
             .min(d.spu.cycles_until_sample())
             .min(d.cd.next_event().unwrap_or(u32::MAX))
             .min(self.serial.next_event().unwrap_or(u32::MAX))
@@ -245,6 +251,7 @@ impl SystemBus {
             self.service_dma();
         }
         self.serial.advance(step);
+        self.link.advance(step);
         self.sample_lines();
         Ok(())
     }
@@ -309,6 +316,7 @@ impl SystemBus {
     fn read(&mut self, address: u32, width: u32) -> u32 {
         let value = match address {
             0x1f80_1040..=0x1f80_104f => self.serial.read(address, width),
+            0x1f80_1050..=0x1f80_105f => self.link.read(address),
             0x1f80_1070..=0x1f80_1077 => self.interrupts.read(address),
             0x1f80_1080..=0x1f80_10ff => self.dma.read(address),
             0x1f80_1100..=0x1f80_113f => self.timers.read(address),
@@ -326,6 +334,7 @@ impl SystemBus {
         let value = value & mask(width);
         match address {
             0x1f80_1040..=0x1f80_104f => self.serial.write(address, width, value),
+            0x1f80_1050..=0x1f80_105f => self.link.write(address, value),
             0x1f80_1070..=0x1f80_1077 => self.interrupts.write(address, value),
             0x1f80_1080..=0x1f80_10ff => {
                 self.service_dma();
@@ -347,6 +356,35 @@ impl SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+
+    #[test]
+    fn disconnected_link_retains_control_and_shifts_without_a_peer() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let bus = &mut machine.bus;
+        let data = 0x1f80_1050;
+        bus.write(data + 10, 2, 0x300);
+        assert_eq!(bus.read(data + 10, 2), 0x300);
+        assert_eq!(bus.read(data, 1), 0xff);
+        assert_eq!(bus.read(data + 4, 2), 5);
+        bus.write(data, 1, 0xab);
+        assert_eq!(bus.read(data + 4, 2), 0);
+        bus.write(data + 10, 2, 0x401);
+        bus.write(data, 1, 0xcd);
+        bus.advance(55).unwrap();
+        let mut bytes = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut bytes).unwrap();
+        for _ in 0..2 {
+            let bus = &mut machine.bus;
+            assert_eq!(bus.read(data + 4, 2), 0);
+            bus.advance(1).unwrap();
+            assert_eq!(bus.read(data + 4, 2), 0x201);
+            assert_ne!(bus.read(0x1f80_1070, 2) & 0x100, 0);
+            bus.write(data + 10, 2, 0x10);
+            bus.advance(56).unwrap();
+            assert_eq!(bus.read(data + 4, 2), 5);
+            machine.unserialize(&bytes).unwrap();
+        }
+    }
 
     #[cfg(feature = "diagnostics")]
     #[test]

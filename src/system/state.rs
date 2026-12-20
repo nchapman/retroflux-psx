@@ -1,11 +1,11 @@
 //! Versioned stock NTSC-U continuation. Immutable media, host card bytes and
 //! already delivered audio are not part of the emulated execution stream.
-use super::{Cpu, Dma, Interrupts, System, Timers};
+use super::{Cpu, Dma, Interrupts, System, Timers, link::Link};
 use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::Mdec, spu::Spu};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
 
@@ -23,6 +23,7 @@ impl System {
         + Dma::SIZE
         + 4
         + SerialState::SIZE
+        + Link::SIZE
         + Gpu::SIZE
         + Spu::SIZE
         + Mdec::SIZE
@@ -56,6 +57,7 @@ impl System {
         w.write(&bus.dma)?;
         w.write(&bus.dma_elapsed)?;
         w.write(&bus.serial.serial_state())?;
+        w.write(&bus.link)?;
         w.write(&d.gpu)?;
         w.write(&d.spu)?;
         w.write(&d.mdec)?;
@@ -94,6 +96,7 @@ impl System {
         let dma = r.read::<Dma>()?;
         let dma_elapsed = r.read::<u32>()?;
         let serial = r.read::<SerialState>()?;
+        let link = r.read::<Link>()?;
         let gpu = r.read::<Gpu>()?;
         let spu = r.read::<Spu>()?;
         let mdec = r.read::<Mdec>()?;
@@ -106,6 +109,7 @@ impl System {
         if (levels & 2 != 0) != gpu.irq_pending()
             || (levels & 4 != 0) != cd.irq()
             || (levels & 8 != 0) != dma.irq()
+            || (levels & 256 != 0) != link.irq
             || (levels & 512 != 0) != spu.irq_asserted()
         {
             return Err(invalid("device and IRQ line disagree"));
@@ -119,6 +123,7 @@ impl System {
         bus.dma = dma;
         bus.dma_elapsed = dma_elapsed;
         bus.serial.restore_serial(serial);
+        bus.link = link;
         bus.devices.gpu = gpu;
         bus.devices.spu = spu;
         bus.devices.mdec = mdec;
