@@ -10,3 +10,6 @@ export_core!(
         .with_base_width(320)
         .with_base_height(240)
 );
+
+#[cfg(test)]
+mod parity;

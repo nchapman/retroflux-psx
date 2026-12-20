@@ -154,6 +154,7 @@ impl Gpu {
                 if word >> 24 == 0 {
                     self.drawing = Drawing::default();
                     self.display = Display::default();
+                    self.update_display_timing();
                     self.irq = false;
                     self.dma = 0;
                     // GPUREAD survives a soft reset, its partial-update latch does not.
@@ -169,7 +170,10 @@ impl Gpu {
             }
             6 => self.display.horizontal = [word & 4095, (word >> 12) & 4095],
             7 => self.display.vertical = [word & 1023, (word >> 10) & 1023],
-            8 => self.display.mode = word & 255,
+            8 => {
+                self.display.mode = word & 255;
+                self.update_display_timing();
+            }
             9 => self.drawing.allow_disable = word & 1 != 0,
             0x10 => {
                 self.latch = match word & 15 {

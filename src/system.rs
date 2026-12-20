@@ -34,12 +34,16 @@ impl System {
     /// # Errors
     /// Rejects unknown or damaged firmware before executing any instructions.
     pub fn power(name: &str, bios: &[u8]) -> Result<Self, &'static str> {
+        Ok(Self::from_memory(Memory::new(name, bios)?))
+    }
+
+    fn from_memory(memory: Memory) -> Self {
         let mut timers = Timers::default();
         timers.set_vblank(true);
-        Ok(Self {
+        Self {
             cpu: Cpu::default(),
             bus: SystemBus {
-                devices: Devices::new(Memory::new(name, bios)?),
+                devices: Devices::new(memory),
                 interrupts: Interrupts::default(),
                 serial: FrontIo::default(),
                 timers,
@@ -48,7 +52,7 @@ impl System {
                 disc: None,
             },
             audio: Vec::new(),
-        })
+        }
     }
 
     /// Mount one disc for the lifetime of this console.
@@ -100,6 +104,12 @@ impl System {
     pub fn frame(&self) -> (&[u32], usize, usize) {
         self.bus.devices.gpu.frame()
     }
+    /// Presentation metadata can change without a pixel dimension change.
+    pub fn display_timing(&self) -> (u32, bool) {
+        let gpu = &self.bus.devices.gpu;
+        (gpu.crop_clocks(), gpu.timing_interlaced())
+    }
+
     /// Stereo sample pairs produced by the last frame.
     pub fn audio(&self) -> &[[i16; 2]] {
         &self.audio
@@ -114,7 +124,7 @@ impl System {
         let start = self.bus.devices.gpu.frame_count();
         let limit = self.cpu.cycles() + 3_000_000;
         while self.bus.devices.gpu.frame_count() == start {
-            self.step()?;
+            self.execute(true)?;
             if self.cpu.cycles() >= limit {
                 return Err(io::Error::other("display deadline exceeded"));
             }
@@ -129,6 +139,10 @@ impl System {
     /// # Errors
     /// Fails when the mounted media cannot supply requested sectors.
     pub fn step(&mut self) -> io::Result<()> {
+        self.execute(false)
+    }
+
+    fn execute(&mut self, batch: bool) -> io::Result<()> {
         let before = self.cpu.cycles();
         let bus = &mut self.bus;
         if bus.dma.cpu_halted(&bus.devices) {
@@ -137,7 +151,27 @@ impl System {
             self.cpu
                 .set_dma_cycle_steal(bus.dma.cycle_steal(&bus.devices));
             self.cpu.set_irq(bus.interrupts.pending());
-            self.cpu.step(bus);
+            // A CPU access can change the next deadline or IRQ level. Never
+            // batch past it, even when a delayed load hides all its cycles.
+            let deadline = if batch && !bus.timers.dot_clock_active() {
+                before + u64::from(bus.next_event())
+            } else {
+                before
+            };
+            let mut port = CpuPort {
+                bus,
+                accessed: false,
+                now: before,
+                result: Ok(()),
+            };
+            loop {
+                self.cpu.step(&mut port);
+                if port.accessed || self.cpu.cycles() >= deadline {
+                    break;
+                }
+            }
+            port.result?;
+            return port.bus.advance((self.cpu.cycles() - port.now) as u32);
         }
         bus.advance((self.cpu.cycles() - before) as u32)
     }
@@ -155,16 +189,20 @@ impl SystemBus {
         self.interrupts.set(1 << 9, self.devices.spu.irq_asserted());
     }
 
+    fn next_event(&self) -> u32 {
+        let d = &self.devices;
+        (d.gpu.cycles_until_event() as u32)
+            .min(self.dma.next_event_in() - self.dma_elapsed)
+            .min(self.timers.next_event_in())
+            .min(d.spu.cycles_until_sample())
+            .min(d.cd.next_event().unwrap_or(u32::MAX))
+            .min(self.serial.next_event().unwrap_or(u32::MAX))
+    }
+
     fn advance(&mut self, mut elapsed: u32) -> io::Result<()> {
         while elapsed > 0 {
+            let step = elapsed.min(self.next_event());
             let d = &mut self.devices;
-            let step = elapsed
-                .min(d.gpu.cycles_until_event() as u32)
-                .min(self.dma.next_event_in() - self.dma_elapsed)
-                .min(self.timers.next_event_in())
-                .min(d.spu.cycles_until_sample())
-                .min(d.cd.next_event().unwrap_or(u32::MAX))
-                .min(self.serial.next_event().unwrap_or(u32::MAX));
             debug_assert!(step > 0);
             elapsed -= step;
             self.timers.advance(step);
@@ -203,7 +241,39 @@ impl SystemBus {
     }
 }
 
-impl Bus for SystemBus {
+// The CPU can retire an instruction after its device access. Keep the cursor
+// local so a checkpoint never contains a second copy of the machine clock.
+struct CpuPort<'a> {
+    bus: &'a mut SystemBus,
+    now: u64,
+    accessed: bool,
+    result: io::Result<()>,
+}
+
+impl Bus for CpuPort<'_> {
+    fn synchronize(&mut self, cycle: u64) {
+        self.accessed = true;
+        if self.result.is_ok() {
+            self.result = self.bus.advance((cycle - self.now) as u32);
+            self.now = cycle;
+        }
+    }
+
+    fn read(&mut self, address: u32, width: u32) -> u32 {
+        if self.result.is_err() {
+            return 0;
+        }
+        self.bus.read(address, width)
+    }
+
+    fn write(&mut self, address: u32, width: u32, value: u32) {
+        if self.result.is_ok() {
+            self.bus.write(address, width, value);
+        }
+    }
+}
+
+impl SystemBus {
     fn read(&mut self, address: u32, width: u32) -> u32 {
         let value = match address {
             0x1f80_1040..=0x1f80_104f => self.serial.read(address, width),
@@ -245,6 +315,54 @@ impl Bus for SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+
+    #[test]
+    fn deadline_batches_match_single_issue_through_timer_and_audio_edges() {
+        // Read timer zero in an uncached loop with a branch delay slot.
+        let program = [0x3c08_1f80, 0x9509_1100, 0x1000_fffe, 0];
+        let mut machine = System::from_memory(Memory::with_program(&program));
+        machine.bus.timers.write(0x1f80_1108, 59);
+        machine.bus.timers.write(0x1f80_1104, 0x58);
+        let mut start = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut start).unwrap();
+        for _ in 0..400 {
+            machine.execute(true).unwrap();
+        }
+        let end = machine.cpu.cycles();
+        let mut expected = start.clone();
+        machine.serialize(&mut expected).unwrap();
+        machine.unserialize(&start).unwrap();
+        while machine.cpu.cycles() < end {
+            machine.step().unwrap();
+        }
+        machine.serialize(&mut start).unwrap();
+        assert!(expected == start);
+    }
+
+    #[test]
+    fn spu_status_samples_the_mixer_edge_during_a_bus_wait() {
+        let mut program = vec![0; 150];
+        // lui t0, 1f80; lhu t1, 1dae(t0); nop
+        program.extend([0x3c08_1f80, 0x9509_1dae, 0]);
+        let mut system = System::from_memory(Memory::with_program(&program));
+        system.bus.devices.spu.write(0x1f80_1daa, 0x10);
+        for _ in program {
+            system.step().unwrap();
+        }
+        assert_eq!(system.cpu().reg(9) & 0x10, 0x10);
+    }
+
+    #[test]
+    fn timer_read_samples_after_fetch_and_port_wait_before_load_retirement() {
+        // lui t0, 1f80; lhu t1, 1100(t0); nop
+        let mut system = System::from_memory(Memory::with_program(&[0x3c08_1f80, 0x9509_1100, 0]));
+        system.bus.timers.write(0x1f80_1104, 0);
+        for _ in 0..3 {
+            system.step().unwrap();
+        }
+        // Two uncached fetches with issue (10), read fudge (2), MMIO wait (1).
+        assert_eq!(system.cpu().reg(9), 13);
+    }
 
     #[test]
     #[ignore = "requires the pinned local US BIOS and PSX_DISC"]

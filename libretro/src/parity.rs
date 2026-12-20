@@ -1,0 +1,343 @@
+//! Exercise this crate's generated symbols, not a second test-only export.
+#![allow(unsafe_code, reason = "act as a synchronous libretro C frontend")]
+
+use native_core::{Core, bus::BIOS_NAME};
+use retroflux_libretro_export::sys;
+use retroflux_sdk::{AvInfo, Button, CoreError, NativeSession, Step, StereoSample};
+use retroflux_test_host::{PixelFormat, TestHost};
+use std::cell::{Cell, RefCell};
+use std::ffi::{CString, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::{ptr, slice};
+
+// SAFETY: export_core! checks these entry points against the pinned bindings.
+unsafe extern "C" {
+    fn retro_set_environment(cb: sys::retro_environment_t);
+    fn retro_set_video_refresh(cb: sys::retro_video_refresh_t);
+    fn retro_set_audio_sample_batch(cb: sys::retro_audio_sample_batch_t);
+    fn retro_set_input_poll(cb: sys::retro_input_poll_t);
+    fn retro_set_input_state(cb: sys::retro_input_state_t);
+    fn retro_init();
+    fn retro_load_game(game: *const sys::retro_game_info) -> bool;
+    fn retro_get_system_av_info(out: *mut sys::retro_system_av_info);
+    fn retro_run();
+    fn retro_get_memory_size(id: u32) -> usize;
+    fn retro_get_memory_data(id: u32) -> *mut c_void;
+    fn retro_serialize_size() -> usize;
+    fn retro_serialize(data: *mut c_void, len: usize) -> bool;
+    fn retro_unserialize(data: *const c_void, len: usize) -> bool;
+    fn retro_unload_game();
+    fn retro_deinit();
+}
+
+#[derive(Default, PartialEq)]
+struct Output {
+    frames: usize,
+    raster: (u32, u32, usize),
+    pixels: Vec<u8>,
+    audio: Vec<[i16; 2]>,
+}
+
+thread_local! {
+    static DIRECTORY: Cell<*const c_char> = const { Cell::new(ptr::null()) };
+    static FRONTEND_AV: Cell<Option<sys::retro_system_av_info>> = const { Cell::new(None) };
+    static START: Cell<bool> = const { Cell::new(false) };
+    static OUTPUT: RefCell<Output> = RefCell::default();
+}
+
+unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
+    // SAFETY: command-specific ABI payloads, borrowed for this callback only.
+    unsafe {
+        match cmd {
+            sys::RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY => {
+                data.cast::<*const c_char>().write(DIRECTORY.get());
+                true
+            }
+            sys::RETRO_ENVIRONMENT_SET_PIXEL_FORMAT => {
+                *data.cast::<sys::retro_pixel_format>() == sys::RETRO_PIXEL_FORMAT_XRGB8888
+            }
+            sys::RETRO_ENVIRONMENT_SET_GEOMETRY => {
+                let Some(mut info) = FRONTEND_AV.get() else {
+                    return false;
+                };
+                info.geometry = *data.cast::<sys::retro_game_geometry>();
+                FRONTEND_AV.set(Some(info));
+                true
+            }
+            sys::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO => {
+                FRONTEND_AV.set(Some(*data.cast::<sys::retro_system_av_info>()));
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+extern "C" fn poll() {}
+extern "C" fn input(port: u32, device: u32, index: u32, id: u32) -> i16 {
+    i16::from(
+        START.get()
+            && (port, device, index, id)
+                == (0, sys::RETRO_DEVICE_JOYPAD, 0, Button::Start.control().id),
+    )
+}
+
+unsafe extern "C" fn video(data: *const c_void, w: u32, h: u32, pitch: usize) {
+    OUTPUT.with_borrow_mut(|out| {
+        out.frames += 1;
+        out.raster = (w, h, pitch);
+        if !data.is_null() && pitch == w as usize * 4 {
+            // SAFETY: tightly packed XRGB8888 rows live through this callback.
+            let bytes = unsafe { slice::from_raw_parts(data.cast(), pitch * h as usize) };
+            out.pixels.extend_from_slice(bytes);
+        }
+    });
+}
+
+unsafe extern "C" fn audio(data: *const i16, count: usize) -> usize {
+    if count != 0 {
+        // SAFETY: the batch contains count interleaved stereo pairs.
+        let pairs = unsafe { slice::from_raw_parts(data.cast(), count) };
+        OUTPUT.with_borrow_mut(|out| out.audio.extend_from_slice(pairs));
+    }
+    count
+}
+
+fn load(path: &Path, bios: &[u8]) -> Result<TestHost<Core>, CoreError> {
+    let session = NativeSession::<Core>::load_path(path, &[], &[(BIOS_NAME, bios)])?;
+    let path = CString::new(path.to_str().unwrap())?;
+    let game = sys::retro_game_info {
+        path: path.as_ptr(),
+        data: ptr::null(),
+        size: 0,
+        meta: ptr::null(),
+    };
+    // SAFETY: live full path and game struct; one owner between init and deinit.
+    unsafe { assert!(retro_load_game(&game)) };
+    let av = session.av_info();
+    assert_eq!((av.geometry.width, av.geometry.height), (320, 240));
+    assert_eq!(session.system_ram().len(), 2 << 20);
+    FRONTEND_AV.set(Some(export_av()));
+    Ok(TestHost::from_session(
+        session,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    ))
+}
+
+fn export_av() -> sys::retro_system_av_info {
+    let mut info = std::mem::MaybeUninit::uninit();
+    // SAFETY: loaded export initializes the aligned output struct.
+    unsafe {
+        retro_get_system_av_info(info.as_mut_ptr());
+        info.assume_init()
+    }
+}
+
+fn assert_av(av: AvInfo, info: sys::retro_system_av_info) {
+    let g = info.geometry;
+    // The export advertises a fixed base; the callback carries the actual raster.
+    assert_eq!(
+        (g.base_width, g.base_height, g.max_width, g.max_height),
+        (320, 240, 700, 576)
+    );
+    assert_eq!(Some(g.aspect_ratio), av.geometry.aspect_ratio);
+    assert_eq!(info.timing.fps, av.frames_per_second);
+    assert_eq!(info.timing.sample_rate, av.sample_rate_hz);
+}
+
+fn check_memory(id: u32, expected: &[u8]) {
+    // SAFETY: consume the freshly queried snapshot before any other ABI call.
+    unsafe {
+        assert_eq!(retro_get_memory_size(id), expected.len());
+        let data = retro_get_memory_data(id).cast::<u8>();
+        assert!(!data.is_null());
+        assert!(
+            slice::from_raw_parts(data, expected.len()) == expected,
+            "memory id {id}"
+        );
+    }
+}
+
+fn set_card(host: &mut TestHost<Core>, card: &[u8]) -> Result<(), CoreError> {
+    host.restore_save_ram(card)?;
+    // SAFETY: only the host writes this separate battery buffer between calls.
+    unsafe {
+        let id = sys::RETRO_MEMORY_SAVE_RAM;
+        assert_eq!(retro_get_memory_size(id), card.len());
+        let data = retro_get_memory_data(id).cast::<u8>();
+        assert!(!data.is_null());
+        ptr::copy_nonoverlapping(card.as_ptr(), data, card.len());
+    }
+    Ok(())
+}
+
+struct Checkpoint {
+    native: Vec<u8>,
+    export: Vec<u8>,
+    card: Vec<u8>,
+    av: AvInfo,
+    output: Output,
+}
+
+fn capture(host: &mut TestHost<Core>) -> Result<Checkpoint, CoreError> {
+    let card = host.save_ram()?;
+    assert_eq!(card.len(), 128 << 10);
+    check_memory(sys::RETRO_MEMORY_SAVE_RAM, &card);
+    check_memory(sys::RETRO_MEMORY_SYSTEM_RAM, host.session().system_ram());
+    let native = host.capture_state()?;
+    assert!(!native.is_empty());
+    let mut export = vec![0; native.len()];
+    // SAFETY: exclusive, disjoint buffer of the advertised size.
+    unsafe {
+        assert_eq!(retro_serialize_size(), export.len());
+        assert!(retro_serialize(export.as_mut_ptr().cast(), export.len()));
+    }
+    assert!(native == export, "serialized states differ");
+    let av = host.session().av_info();
+    assert_av(av, export_av());
+    assert_av(av, FRONTEND_AV.get().unwrap());
+    Ok(Checkpoint {
+        native,
+        export,
+        card,
+        av,
+        output: OUTPUT.take(),
+    })
+}
+
+fn step(host: &mut TestHost<Core>, frame: usize) -> Result<Checkpoint, CoreError> {
+    START.set(frame % 2 == 1);
+    host.input
+        .push([((0, Button::Start.control()), i16::from(START.get()))].into());
+    let samples = host.audio.samples().len();
+    let presentations = host.video.presentations();
+    assert_eq!(host.run_frames(1)?, Step::Continue);
+    // SAFETY: synchronous owner-thread call with live callbacks and loaded game.
+    unsafe { retro_run() };
+    let point = capture(host)?;
+    let out = &point.output;
+    assert_eq!(host.video.presentations(), presentations + 1);
+    assert_eq!(out.frames, 1);
+    let video = host.video.last_frame().unwrap();
+    assert_eq!(video.format, PixelFormat::Xrgb8888);
+    assert_eq!(out.raster, (video.width, video.height, video.pitch));
+    assert_eq!(
+        (video.width, video.height),
+        (point.av.geometry.width, point.av.geometry.height)
+    );
+    assert!(out.pixels == video.data, "video frame {frame}");
+    assert!(!out.audio.is_empty());
+    assert!(
+        out.audio == StereoSample::as_pairs(&host.audio.samples()[samples..]),
+        "audio frame {frame}"
+    );
+    Ok(point)
+}
+
+fn replay(
+    host: &mut TestHost<Core>,
+    frame: usize,
+    from: &Checkpoint,
+    future: &[Checkpoint],
+) -> Result<(), CoreError> {
+    let mut edited = from.card.clone();
+    edited[8192] ^= 1;
+    set_card(host, &edited)?;
+    host.restore_state(&from.export)?;
+    // SAFETY: immutable native state is disjoint from the loaded export.
+    unsafe {
+        assert!(retro_unserialize(
+            from.native.as_ptr().cast(),
+            from.native.len()
+        ))
+    };
+    let restored = capture(host)?;
+    assert!(restored.native == from.native);
+    assert!(
+        restored.card == edited,
+        "state-only restore replaced the card"
+    );
+    set_card(host, &from.card)?;
+    for (offset, expected) in future.iter().enumerate() {
+        let n = frame + offset + 1;
+        let actual = step(host, n)?;
+        assert_eq!(actual.av, expected.av);
+        assert!(
+            actual.output == expected.output,
+            "replayed output frame {n}"
+        );
+        assert!(actual.card == expected.card, "replayed card frame {n}");
+        assert!(actual.native == expected.native, "replayed state frame {n}");
+    }
+    Ok(())
+}
+
+/// Set PSX_CHD and PSX_BIOS to absolute paths and run cargo test --release -p retroflux-psx-libretro -- --ignored
+#[test]
+#[ignore = "requires a local US CHD and pinned scph5501.bin"]
+fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
+    let path = PathBuf::from(std::env::var_os("PSX_CHD").ok_or("set PSX_CHD")?).canonicalize()?;
+    let firmware =
+        PathBuf::from(std::env::var_os("PSX_BIOS").ok_or("set PSX_BIOS")?).canonicalize()?;
+    assert_eq!(firmware.file_name().unwrap(), BIOS_NAME);
+    let bios = std::fs::read(&firmware)?;
+    let dir = CString::new(firmware.parent().unwrap().to_str().unwrap())?;
+    DIRECTORY.set(dir.as_ptr());
+    // SAFETY: one test owns the export on this thread; callbacks and directory
+    // remain live through deinit and never reenter the core.
+    unsafe {
+        retro_set_environment(Some(environment));
+        retro_set_video_refresh(Some(video));
+        retro_set_audio_sample_batch(Some(audio));
+        retro_set_input_poll(Some(poll));
+        retro_set_input_state(Some(input));
+        retro_init();
+    }
+    let mut host = load(&path, &bios)?;
+    let initial = capture(&mut host)?;
+    let early = [step(&mut host, 1)?, step(&mut host, 2)?];
+    let [mut prior, mut before] = [step(&mut host, 3)?, step(&mut host, 4)?];
+    for frame in 5..=300 {
+        let during = step(&mut host, frame)?;
+        if during.av == before.av {
+            prior = before;
+            before = during;
+            continue;
+        }
+        eprintln!(
+            "BIOS mode change at frame {frame}: {:?} -> {:?}",
+            before.av, during.av
+        );
+        let future = [
+            before,
+            during,
+            step(&mut host, frame + 1)?,
+            step(&mut host, frame + 2)?,
+        ];
+        // First force a presentation in the old mode after discarding the new one,
+        // then restore immediately before and on the transition itself.
+        replay(&mut host, frame - 2, &prior, &future)?;
+        replay(&mut host, frame - 1, &future[0], &future[1..])?;
+        replay(&mut host, frame, &future[1], &future[2..])?;
+
+        let mut dirty = initial.card.clone();
+        dirty[8192] ^= 1;
+        set_card(&mut host, &dirty)?;
+        // SAFETY: no borrowed memory or pending callbacks survive unload.
+        unsafe { retro_unload_game() };
+        host = load(&path, &bios)?;
+        let fresh = capture(&mut host)?;
+        assert!(fresh.native == initial.native && fresh.card == initial.card);
+        replay(&mut host, frame, &future[1], &future[2..])?;
+        replay(&mut host, 0, &initial, &early)?;
+        // SAFETY: final owner-thread teardown, all output copied.
+        unsafe {
+            retro_unload_game();
+            retro_deinit();
+        }
+        return Ok(());
+    }
+    Err("no BIOS display mode change within 300 frames".into())
+}

@@ -33,6 +33,15 @@ impl Memory {
         Ok(Self::power(bios.into()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_program(program: &[u32]) -> Self {
+        let mut bios = vec![0; BIOS_LEN];
+        for (slot, word) in bios.as_chunks_mut::<4>().0.iter_mut().zip(program) {
+            slot.copy_from_slice(&word.to_le_bytes());
+        }
+        Self::power(bios.into())
+    }
+
     fn power(bios: Box<[u8]>) -> Self {
         Self {
             bios,

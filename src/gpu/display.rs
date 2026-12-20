@@ -45,7 +45,7 @@ impl Display {
         }
     }
 
-    fn crop(&self) -> (u32, usize) {
+    fn crop_window(&self) -> (u32, u32) {
         let [left, right] = self.horizontal;
         let width = right.saturating_sub(left).clamp(2560, 2800);
         let start = if width == 2560 {
@@ -55,12 +55,14 @@ impl Display {
         } else {
             left.min(728)
         };
+        (start, width.min(3288 - start))
+    }
+
+    fn crop(&self) -> (u32, usize) {
+        let (start, width) = self.crop_window();
         let div = self.divisor();
         let remaining = 2800 / div - (start / div - 488 / div);
-        (
-            start,
-            ((width.min(3288 - start) + div / 2) / div).min(remaining) as usize,
-        )
+        (start, ((width + div / 2) / div).min(remaining) as usize)
     }
 }
 
@@ -83,6 +85,8 @@ pub(super) struct Scan {
     started: bool,
     count: u64,
     interlace: bool,
+    startup_updates: u8,
+    timing_interlaced: bool,
     crop_start: u32,
     width: usize,
     height: usize,
@@ -111,6 +115,8 @@ impl Default for Scan {
             started: false,
             count: 0,
             interlace: false,
+            startup_updates: 0,
+            timing_interlaced: true,
             crop_start: 608,
             width: 0,
             height: 0,
@@ -122,6 +128,28 @@ impl Default for Scan {
 }
 
 impl Gpu {
+    // rhi_intf_set_display_mode suppresses timing changes for the first
+    // twenty mode notifications (including GP1 reset and repeated writes).
+    pub(super) fn update_display_timing(&mut self) {
+        let height = self.frame().2;
+        let s = &mut self.scan;
+        if s.startup_updates < 20 {
+            s.startup_updates += 1;
+        } else {
+            s.timing_interlaced = self.display.mode & 0x24 == 0x24 || height > 240;
+        }
+    }
+
+    /// The rate for the next frontend call follows the last display notification.
+    pub fn timing_interlaced(&self) -> bool {
+        self.scan.timing_interlaced
+    }
+
+    /// Smart horizontal window in GPU clocks, before rounding to whole pixels.
+    pub fn crop_clocks(&self) -> u32 {
+        self.display.crop_window().1
+    }
+
     /// Completed presentations, not VBlank IRQs. Beetle waits for line zero
     /// before presenting even on the first step after power-on.
     pub fn frame_count(&self) -> u64 {
@@ -220,9 +248,6 @@ impl Gpu {
             };
             let (_, lines) = d.vertical_window();
             s.height = (lines as usize) << interlace as usize;
-            if interlace && lines == 239 {
-                s.height = 472;
-            }
             (s.crop_start, s.width) = d.crop();
             if pal {
                 s.width = 384;
@@ -252,7 +277,21 @@ impl Gpu {
             s.offset = (s.offset + 1) & 511;
         }
         if s.started && (s.line == 256 || (entering && s.line >= 232)) {
-            s.published.clone_from(&s.pixels);
+            // The software frontend trims the startup window at presentation,
+            // testing the live range against the height latched at line zero.
+            let height =
+                if (s.timing_interlaced || s.interlace) && d.vertical[1] == d.vertical[0] + 239 {
+                    match s.height {
+                        239 => 236,
+                        478 => 472,
+                        h => h,
+                    }
+                } else {
+                    s.height
+                };
+            // Hidden rows still belong to the weave buffer for the next field.
+            s.published.clear();
+            s.published.extend_from_slice(&s.pixels[..s.width * height]);
             s.published_width = s.width;
             s.count = s.count.wrapping_add(1);
             s.started = false;
@@ -391,7 +430,7 @@ fn read_frame(r: &mut Reader<'_>) -> Result<(usize, usize, Vec<u32>)> {
 }
 
 impl State for Scan {
-    const SIZE: usize = 9 * u32::SIZE + 2 * u64::SIZE + 7 * bool::SIZE + 2 * FRAME_SIZE;
+    const SIZE: usize = 9 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.remaining)?;
@@ -413,6 +452,8 @@ impl State for Scan {
         w.write(&self.interlace)?;
         w.write(&self.crop_start)?;
         write_frame(w, self.width, &self.pixels)?;
+        w.write(&self.startup_updates)?;
+        w.write(&self.timing_interlaced)?;
         write_frame(w, self.published_width, &self.published)
     }
 
@@ -460,9 +501,18 @@ impl State for Scan {
             ));
         }
         (s.width, s.height, s.pixels) = read_frame(r)?;
-        (s.published_width, _, s.published) = read_frame(r)?;
-        if (s.started && (s.width == 0 || s.line >= 256))
-            || (!s.started && (s.width != s.published_width || s.pixels != s.published))
+        s.startup_updates = r.read()?;
+        s.timing_interlaced = r.read()?;
+        let published_height;
+        (s.published_width, published_height, s.published) = read_frame(r)?;
+        if s.startup_updates > 20
+            || (s.startup_updates < 20 && !s.timing_interlaced)
+            || (s.started && (s.width == 0 || s.line >= 256))
+            || (!s.started
+                && (s.width != s.published_width
+                    || (s.height != published_height
+                        && !matches!((s.height, published_height), (239, 236) | (478, 472)))
+                    || !s.pixels.starts_with(&s.published)))
             || (s.count != 0 && s.published_width == 0)
             || (s.interlace && !s.height.is_multiple_of(2))
             || (!s.interlace && s.height > 240)
@@ -473,5 +523,83 @@ impl State for Scan {
             ));
         }
         Ok(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Gpu;
+
+    const GP1: u32 = 0x1f80_1814;
+
+    fn present(gpu: &mut Gpu) {
+        let previous = gpu.frame_count();
+        while gpu.frame_count() == previous {
+            gpu.advance(gpu.cycles_until_event());
+        }
+    }
+
+    #[test]
+    fn timing_counts_resets_and_repeated_modes_and_survives_restore() {
+        use retroflux_state::{State, decode, encode};
+
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0);
+        for _ in 0..19 {
+            gpu.write(GP1, 0x0800_0000);
+        }
+        assert!(gpu.timing_interlaced());
+        let mut bytes = vec![0; Gpu::SIZE];
+        encode(&gpu, &mut bytes).unwrap();
+        let mut restored: Gpu = decode(&bytes).unwrap();
+        restored.write(GP1, 0x0800_0000);
+        assert!(!restored.timing_interlaced());
+        restored.write(GP1, 0x0700_0000 | (255 << 10) | 16);
+        present(&mut restored);
+        assert_eq!(restored.frame().2, 239);
+        restored.write(GP1, 0x0800_0024);
+        assert!(restored.timing_interlaced());
+        present(&mut restored);
+        assert_eq!(restored.frame().2, 472);
+        restored.write(GP1, 0x0800_0000);
+        // The previous software image is still woven.
+        assert!(restored.timing_interlaced());
+        present(&mut restored);
+        restored.write(GP1, 0x0800_0000);
+        assert!(!restored.timing_interlaced());
+    }
+
+    #[test]
+    fn cropping_does_not_discard_hidden_weave_rows() {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0700_0000 | (255 << 10) | 16);
+        gpu.write(GP1, 0x0800_0024);
+        gpu.write(GP1, 0x0300_0000);
+        gpu.vram.fill(31);
+        present(&mut gpu);
+        present(&mut gpu);
+        assert_eq!(gpu.frame().2, 472);
+        while gpu.scanline() != 100 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        gpu.write(GP1, 0x0700_0000 | (252 << 10) | 16);
+        present(&mut gpu);
+        let (pixels, w, h) = gpu.frame();
+        assert_eq!(h, 478);
+        assert!(pixels[w * 472..].iter().all(|&p| p == 0xf80000));
+    }
+
+    #[test]
+    fn smart_crop_checks_the_programmed_range_at_presentation() {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0700_0000 | (255 << 10) | 16);
+        present(&mut gpu);
+        assert_eq!(gpu.frame().2, 236);
+        while gpu.scanline() != 100 {
+            gpu.advance(gpu.cycles_until_event());
+        }
+        gpu.write(GP1, 0x0700_0000 | (256 << 10) | 16);
+        present(&mut gpu);
+        assert_eq!(gpu.frame().2, 239);
     }
 }

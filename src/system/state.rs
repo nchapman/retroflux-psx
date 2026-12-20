@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
 
@@ -124,5 +124,45 @@ impl System {
         bus.devices.mdec = mdec;
         bus.devices.cd = cd;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Memory;
+
+    #[test]
+    fn incompatible_and_inconsistent_states_leave_the_live_machine_intact() {
+        let mut machine = System::from_memory(Memory::with_program(&[0]));
+        let mut bytes = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut bytes).unwrap();
+        machine.step().unwrap();
+        machine.card_mut()[8192] = 0x55;
+        machine.bus.devices.memory.ram_mut()[0] = 0xaa;
+        let ptr = machine.ram().as_ptr();
+        let mut before = bytes.clone();
+        machine.serialize(&mut before).unwrap();
+        assert!(machine.unserialize(&bytes[1..]).is_err());
+        let mut broken = bytes.clone();
+        broken[HEADER] ^= 1;
+        assert!(machine.unserialize(&broken).is_err());
+        let irq = HEADER + MemoryState::SIZE + Cpu::SIZE;
+        for (offset, bit) in [
+            (PROFILE.len(), 1),
+            (HEADER - DIGEST, 1),
+            (HEADER - 2 * DIGEST, 1),
+            (irq, 8),
+        ] {
+            broken.copy_from_slice(&bytes);
+            let (body, digest) = broken.split_at_mut(System::STATE_BYTES - DIGEST);
+            body[offset] ^= bit;
+            digest.copy_from_slice(blake3::hash(body).as_bytes());
+            assert!(machine.unserialize(&broken).is_err());
+        }
+        machine.serialize(&mut broken).unwrap();
+        assert!(before == broken);
+        assert_eq!(machine.ram().as_ptr(), ptr);
+        assert_eq!(machine.card()[8192], 0x55);
     }
 }

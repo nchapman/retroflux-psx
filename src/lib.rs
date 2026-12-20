@@ -77,8 +77,8 @@ fn buttons(pad: Joypad) -> u16 {
 
 // rhi/rhi_intf.c: the corrected aspect starts as float, then rounds back
 // to float after each double-precision scale. Smart crop only shortens 240p.
-fn mode(width: u32, height: u32) -> AvInfo {
-    let horizontal = (f64::from(4.0_f32 / 3.0) * (2560.0 / 2800.0)) as f32;
+fn mode(width: u32, height: u32, clocks: u32, interlaced: bool) -> AvInfo {
+    let horizontal = (f64::from(4.0_f32 / 3.0) * (f64::from(clocks) / 2800.0)) as f32;
     let aspect = f64::from(horizontal) * (240.0 / f64::from(height.min(240)));
     AvInfo {
         geometry: Geometry {
@@ -87,7 +87,7 @@ fn mode(width: u32, height: u32) -> AvInfo {
             aspect_ratio: Some(aspect as f32),
         },
         // Beetle starts in NTSC interlaced timing, not 60000/1001.
-        frames_per_second: 59.940,
+        frames_per_second: if interlaced { 59.940 } else { 59.826 },
         sample_rate_hz: 44_100.0,
     }
 }
@@ -146,7 +146,7 @@ impl Emulator for Core {
         let disc = ChdDisc::from_content(content)?;
         Ok(Self {
             system: System::load(BIOS_NAME, bios, disc)?,
-            av: mode(320, 240),
+            av: mode(320, 240, 2560, true),
         })
     }
 
@@ -170,7 +170,8 @@ impl Emulator for Core {
         self.system.run_frame(buttons(frame.joypad(0)))?;
         frame.copy_save_ram_from(self.system.card())?;
         let (pixels, width, height) = self.system.frame();
-        let next = mode(width.try_into()?, height.try_into()?);
+        let (clocks, interlaced) = self.system.display_timing();
+        let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
         if next != self.av {
             if !frame.configure(next) {
                 return Err("host rejected PlayStation display mode".into());
@@ -208,12 +209,28 @@ mod tests {
     }
 
     #[test]
+    fn corrected_aspect_uses_clocks_not_rounded_pixels_or_timing() {
+        let mut gpu = gpu::Gpu::default();
+        gpu.write(0x1f80_1814, 0x0600_0000 | (3169 << 12) | 608);
+        assert_eq!(gpu.crop_clocks(), 2561);
+        let av = mode(320, 240, gpu.crop_clocks(), false);
+        assert_eq!(av.frames_per_second, 59.826);
+        assert_ne!(
+            av.geometry.aspect_ratio,
+            mode(320, 240, 2560, true).geometry.aspect_ratio
+        );
+        let boot = mode(640, 236, 2560, true);
+        assert_eq!(boot.geometry.aspect_ratio, Some(1.2397095));
+        assert_eq!(boot.frames_per_second, 59.940);
+    }
+
+    #[test]
     fn smart_crop_corrects_short_progressive_windows_not_woven_fields() {
-        let base = mode(320, 240).geometry.aspect_ratio.unwrap();
+        let base = mode(320, 240, 2560, true).geometry.aspect_ratio.unwrap();
         assert_eq!(base.to_bits(), 0x3f9c_09c1);
-        assert_eq!(mode(640, 472).geometry.aspect_ratio, Some(base));
+        assert_eq!(mode(640, 472, 2560, true).geometry.aspect_ratio, Some(base));
         assert_eq!(
-            mode(320, 224).geometry.aspect_ratio,
+            mode(320, 224, 2560, false).geometry.aspect_ratio,
             Some((f64::from(base) * (240.0 / 224.0)) as f32)
         );
     }

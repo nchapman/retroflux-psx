@@ -388,6 +388,8 @@ version = "0.1.0"
 dependencies = [
  "retroflux-libretro-export",
  "retroflux-psx",
+ "retroflux-sdk",
+ "retroflux-test-host",
 ]
 
 [[package]]

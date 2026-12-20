@@ -13,3 +13,7 @@ retroflux-libretro-export.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+retroflux-sdk.workspace = true
+retroflux-test-host.workspace = true

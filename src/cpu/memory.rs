@@ -128,6 +128,10 @@ impl Cpu {
             self.dma_steal + wait(address, width) + if cop { 1 } else { 2 }
         };
         self.cycles += u64::from(latency);
+        if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
+            // The final load-use delay follows the device's own read strobe.
+            bus.synchronize(self.cycles - if cop { 1 } else { 2 });
+        }
         let value = if address == BIU {
             self.cache.control
         } else {
@@ -200,7 +204,11 @@ impl Cpu {
         } else if start == BIU {
             self.cache.control = value & !0x440;
         } else {
-            bus.write(physical(start), width, value);
+            let address = physical(start);
+            if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
+                bus.synchronize(self.cycles);
+            }
+            bus.write(address, width, value);
         }
     }
 }

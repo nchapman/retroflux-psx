@@ -18,6 +18,8 @@ use memory::Cache;
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
 pub trait Bus {
+    /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
+    fn synchronize(&mut self, _cycle: u64) {}
     /// Read the low `width` bytes, including instruction fetches.
     fn read(&mut self, address: u32, width: u32) -> u32;
     /// Write the low `width` bytes in one transaction.
