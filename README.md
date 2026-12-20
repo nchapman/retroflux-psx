@@ -58,7 +58,14 @@ cat target/retroflux_psx_libretro.info
 
 Stock execution remains the default. With `cpu-toolkit`, [four R3000A rows](src/cpu/toolkit.rs)
 handle ADD, ADDU, ADDIU and SLL. Other words go to the stock interpreter
-after the same timed fetch. No decode cache or compiler is involved.
+after the same timed fetch. Each row names its reads inside a single write;
+the guest latches them before committing a pending load. The release core
+executes on `u32` without a decode cache, runtime IR or compiler.
+
+The [test-only recorder](src/cpu/toolkit/tests/prepared.rs) uses those same
+rows to prepare ADDU and ADDIU. It caches operands, not their values, and
+checks the actual fetched word before touching CPU state. The differential
+tests reuse each entry with changed registers, pending loads and stale words.
 
 ```sh
 mise run test:cpu

@@ -2,6 +2,21 @@
 use crate::cpu::{Bus, CAUSE, Cpu, Load, SR};
 use retroflux_state::{State, encode};
 
+mod prepared;
+
+fn assert_dispatch(word: u32, hit: bool, expected: bool) {
+    let path = |hit| if hit { "pilot" } else { "stock fallback" };
+    assert!(
+        hit == expected,
+        "word={word:08x} op={} funct={} shamt={}: expected {}, got {}",
+        word >> 26,
+        word & 63,
+        word >> 6 & 31,
+        path(expected),
+        path(hit)
+    );
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Event {
     Sync(u64),
@@ -68,7 +83,7 @@ fn compare(mut stock: Cpu, word: u32, expect_hit: bool) -> Cpu {
         hit = result.is_some();
         result
     });
-    assert_eq!(hit, expect_hit, "toolkit dispatch {word:08x}");
+    assert_dispatch(word, hit, expect_hit);
     assert_eq!(reference.events, actual.events, "bus {word:08x}");
     assert_same(word, &stock, &candidate);
     candidate
@@ -82,11 +97,7 @@ fn pilot_claims_exactly_its_primary_and_special_encodings() {
             for fields in [0, 0x0155_5540, 0x02aa_aa80, 0x03ff_ffc0] {
                 let word = op << 26 | fields | function;
                 let expected = op == 9 || (op == 0 && matches!(function, 0 | 32 | 33));
-                assert_eq!(
-                    Cpu::default().toolkit(word).is_some(),
-                    expected,
-                    "{word:08x}"
-                );
+                assert_dispatch(word, Cpu::default().toolkit(word).is_some(), expected);
             }
         }
     }
