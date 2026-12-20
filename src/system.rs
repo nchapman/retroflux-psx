@@ -399,6 +399,18 @@ mod tests {
     }
 
     #[test]
+    fn gpu_status_read_precedes_scanline_at_the_end_of_its_wait() {
+        let mut machine = System::from_memory(Memory::with_program(&[0x3c08_1f80, 0x8d09_1814, 0]));
+        let line_17 = ((3412u64 * 17 + 8) << 16).div_ceil(103_896);
+        machine.bus.advance(line_17 as u32 - 13).unwrap();
+        for _ in 0..3 {
+            machine.step().unwrap();
+        }
+        assert_eq!(machine.cpu.reg(9) >> 31, 0);
+        assert_eq!(machine.bus.devices.gpu.status() >> 31, 1);
+    }
+
+    #[test]
     fn timer_read_precedes_retrace_at_the_end_of_its_wait() {
         let mut machine = System::from_memory(Memory::with_program(&[0x3c08_1f80, 0x9509_1110, 0]));
         machine.bus.timers.write(0x1f80_1114, 0x100);

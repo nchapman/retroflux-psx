@@ -9,6 +9,7 @@ const BIU: u32 = 0xfffe_0130;
 struct Memory {
     bytes: BTreeMap<u32, u8>,
     reads: Vec<(u32, u32)>,
+    synchronized: Option<u64>,
     writes: Vec<(u32, u32, u32)>,
 }
 
@@ -27,6 +28,10 @@ impl Memory {
 }
 
 impl Bus for Memory {
+    fn synchronize(&mut self, cycle: u64) {
+        self.synchronized = Some(cycle);
+    }
+
     fn read(&mut self, address: u32, width: u32) -> u32 {
         self.reads.push((address, width));
         let mut result = 0;
@@ -269,6 +274,16 @@ fn divide_edge_cases_and_dma_stalls() {
         run(&mut cpu, &mut bus, 2);
         assert_eq!((cpu.reg(3), cpu.reg(4), cpu.cycles()), (q, r, 47));
     }
+}
+
+#[test]
+fn dma_register_read_dispatches_events_before_the_register_wait() {
+    let mut cpu = Cpu::default();
+    let mut bus = Memory::bios(&[0x8c22_0000]);
+    cpu.gpr[1] = 0x1f80_10a8;
+    cpu.step(&mut bus);
+    assert_eq!(bus.synchronized, Some(7));
+    assert_eq!(cpu.cycles(), 10);
 }
 
 #[test]
