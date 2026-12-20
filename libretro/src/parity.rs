@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn retro_load_game(game: *const sys::retro_game_info) -> bool;
     fn retro_get_system_av_info(out: *mut sys::retro_system_av_info);
     fn retro_run();
+    fn retro_reset();
     fn retro_get_memory_size(id: u32) -> usize;
     fn retro_get_memory_data(id: u32) -> *mut c_void;
     fn retro_serialize_size() -> usize;
@@ -325,18 +326,47 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         let mut dirty = initial.card.clone();
         dirty[8192] ^= 1;
         set_card(&mut host, &dirty)?;
+        host.reset()?;
+        // SAFETY: both sessions remain loaded on the owner thread.
+        unsafe { retro_reset() };
+        let reset = capture(&mut host)?;
+        assert!(reset.card == dirty);
+        let restarted = step(&mut host, 1)?;
+        assert!(restarted.card == dirty);
+        assert!(restarted.output == early[0].output);
+        assert!(restarted.native == early[0].native);
         // SAFETY: no borrowed memory or pending callbacks survive unload.
         unsafe { retro_unload_game() };
-        host = load(&path, &bios)?;
-        let fresh = capture(&mut host)?;
+        let mut fresh_host = load(&path, &bios)?;
+        let fresh = capture(&mut fresh_host)?;
         assert!(fresh.native == initial.native && fresh.card == initial.card);
-        replay(&mut host, frame, &future[1], &future[2..])?;
-        replay(&mut host, 0, &initial, &early)?;
-        // SAFETY: final owner-thread teardown, all output copied.
-        unsafe {
-            retro_unload_game();
-            retro_deinit();
+        replay(&mut fresh_host, frame, &future[1], &future[2..])?;
+        replay(&mut fresh_host, 0, &initial, &early)?;
+        // SAFETY: all snapshots are owned; the first game is no longer running.
+        unsafe { retro_unload_game() };
+        // A rejected state ends the export session until deinit. Test it last.
+        if let Some(other) = std::env::var_os("PSX_OTHER_CHD") {
+            let mut second = load(Path::new(&other), &bios)?;
+            let cold = capture(&mut second)?;
+            assert!(cold.card == initial.card);
+            step(&mut second, 1)?;
+            assert!(second.restore_state(&initial.export).is_err());
+            // SAFETY: valid storage from the other title, not aliased with the export.
+            unsafe {
+                assert!(!retro_unserialize(
+                    initial.native.as_ptr().cast(),
+                    initial.native.len()
+                ));
+            }
+            // SDK sessions fail closed after an unsuccessful restore.
+            assert!(second.capture_state().is_err());
+            assert!(host.capture_state()? == restarted.native);
+            assert!(host.save_ram()? == dirty);
+            // SAFETY: the second title has finished and the snapshots are owned.
+            unsafe { retro_unload_game() };
         }
+        // SAFETY: final owner-thread teardown, all output copied.
+        unsafe { retro_deinit() };
         return Ok(());
     }
     Err("no BIOS display mode change within 300 frames".into())

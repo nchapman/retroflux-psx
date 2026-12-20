@@ -51,7 +51,10 @@ cargo test --release --locked -p retroflux-psx-libretro -- --ignored
 The first compares native output with direct machine execution and checks
 card ownership, restore, reset and counters. The [export test](../libretro/src/parity.rs)
 compares the two adapters and exercises cross-restore at load and around a
-BIOS display mode change. Neither compares against Beetle PSX.
+BIOS display mode change, then checks reset and cold reload. Set `PSX_OTHER_CHD`
+to the absolute path of a different supported US disc to also exercise
+concurrent native sessions and rejection of a foreign title’s state by both
+adapters. Neither test compares against Beetle PSX.
 
 The lower-level [system tests](../src/system.rs) instead read the BIOS from
 `firmware/scph5501.bin` in the workspace, **not** `PSX_BIOS`. The RAM test
