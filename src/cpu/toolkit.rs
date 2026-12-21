@@ -3,25 +3,10 @@
 // Copyright (C) 2011-2016 Mednafen Team. See NOTICE-Beetle.
 use super::memory::Access::*;
 use super::{Bus, Cpu, Exception, Flow, Outcome};
-use retroflux_cpu::{Word, decoder};
+use alu::*;
+use retroflux_cpu::decoder;
 
-// Keep the arithmetic independent of issue so test expressions can rebind
-// operands without recording any pipeline or bus effects.
-fn add<W: Word>(a: W, b: W) -> (W, W::Flag) {
-    a.overflowing_signed_add(b)
-}
-
-fn addu<W: Word>(a: W, b: W) -> W {
-    a.wrapping_add(b)
-}
-
-fn subu<W: Word>(a: W, b: W) -> W {
-    a.wrapping_sub(b)
-}
-
-fn sll<W: Word>(value: W, shift: u32) -> W {
-    value.wrapping_shl(shift)
-}
+mod alu;
 
 impl Cpu {
     // Latch operands before issue. Consuming or replacing a register ends
@@ -113,10 +98,9 @@ impl Cpu {
             Bgtz(0x07) => self.conditional([rs], imm, self.gpr[rs] as i32 > 0),
             Addi(0x08) => self.checked_result([rs], rt, add(self.gpr[rs], imm)),
             Addiu(0x09) => self.write_result([rs], rt, addu(self.gpr[rs], imm)),
-            Slti(0x0a) => {
-                self.write_result([rs], rt, u32::from((self.gpr[rs] as i32) < imm as i32))
-            }
-            Sltiu(0x0b) => self.write_result([rs], rt, u32::from(self.gpr[rs] < imm)),
+            // Both comparisons sign-extend the immediate, even SLTIU.
+            Slti(0x0a) => self.write_result([rs], rt, slt(self.gpr[rs], imm)),
+            Sltiu(0x0b) => self.write_result([rs], rt, sltu(self.gpr[rs], imm)),
             Andi(0x0c) => self.write_result([rs], rt, self.gpr[rs] & bits),
             Ori(0x0d) => self.write_result([rs], rt, self.gpr[rs] | bits),
             Xori(0x0e) => self.write_result([rs], rt, self.gpr[rs] ^ bits),
@@ -154,11 +138,11 @@ impl Cpu {
         let both = [rs, rt];
         match function {
             Sll(0x00) => self.write_result([rt], rd, sll(b, shift)),
-            Srl(0x02) => self.write_result([rt], rd, b >> shift),
-            Sra(0x03) => self.write_result([rt], rd, (b as i32 >> shift) as u32),
-            Sllv(0x04) => self.write_result(both, rd, b.wrapping_shl(a)),
-            Srlv(0x06) => self.write_result(both, rd, b.wrapping_shr(a)),
-            Srav(0x07) => self.write_result(both, rd, (b as i32).wrapping_shr(a) as u32),
+            Srl(0x02) => self.write_result([rt], rd, srl(b, shift)),
+            Sra(0x03) => self.write_result([rt], rd, sra(b, shift)),
+            Sllv(0x04) => self.write_result(both, rd, sll(b, a)),
+            Srlv(0x06) => self.write_result(both, rd, srl(b, a)),
+            Srav(0x07) => self.write_result(both, rd, sra(b, a)),
             JumpRegister("0000100 link:bool") => {
                 self.issue([rs, rd]);
                 if link {
@@ -180,31 +164,28 @@ impl Cpu {
                 self.lo = a;
                 Ok(Flow::Next)
             }
-            Mult("0001100 unsigned:bool") => {
-                self.issue(both);
-                self.multiply(a, b, !unsigned);
-                Ok(Flow::Next)
-            }
-            Div("0001101 unsigned:bool") => {
-                self.issue(both);
-                self.divide(a, b, !unsigned);
-                Ok(Flow::Next)
-            }
+            Mult("0001100 unsigned:bool") => self.write_hilo(both, multiply(a, b, unsigned)),
+            Div("0001101 unsigned:bool") => self.write_hilo(both, divide(a, b, unsigned)),
             Add(0x20) => self.checked_result(both, rd, add(a, b)),
             Addu(0x21) => self.write_result(both, rd, addu(a, b)),
-            Sub(0x22) => {
-                let (value, overflow) = (a as i32).overflowing_sub(b as i32);
-                self.checked_result(both, rd, (value as u32, overflow))
-            }
+            Sub(0x22) => self.checked_result(both, rd, sub(a, b)),
             Subu(0x23) => self.write_result(both, rd, subu(a, b)),
             And(0x24) => self.write_result(both, rd, a & b),
             Or(0x25) => self.write_result(both, rd, a | b),
             Xor(0x26) => self.write_result(both, rd, a ^ b),
             Nor(0x27) => self.write_result(both, rd, !(a | b)),
-            Slt(0x2a) => self.write_result(both, rd, u32::from((a as i32) < b as i32)),
-            Sltu(0x2b) => self.write_result(both, rd, u32::from(a < b)),
+            Slt(0x2a) => self.write_result(both, rd, slt(a, b)),
+            Sltu(0x2b) => self.write_result(both, rd, sltu(a, b)),
             _ => self.trap(Exception::Reserved),
         }
+    }
+
+    fn write_hilo(&mut self, sources: [usize; 2], result: HiLo) -> Outcome {
+        self.issue(sources);
+        self.hi = result.hi;
+        self.lo = result.lo;
+        self.muldiv_done = self.cycles + result.latency;
+        Ok(Flow::Next)
     }
 
     fn read_product(&mut self, rd: usize, value: u32) -> Outcome {

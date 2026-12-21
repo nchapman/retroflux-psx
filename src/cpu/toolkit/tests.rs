@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use crate::cpu::{Bus, CAUSE, Cpu, Load, SR};
 
+mod arithmetic;
 mod effects;
 mod encodings;
 mod prepared;

@@ -202,40 +202,4 @@ impl Cpu {
     fn branch(&self, imm: u32, taken: bool) -> Flow {
         Flow::Branch(taken, self.next.wrapping_add(imm << 2))
     }
-
-    fn multiply(&mut self, a: u32, b: u32, signed: bool) {
-        let product = if signed {
-            (a as i32 as i64 * b as i32 as i64) as u64
-        } else {
-            u64::from(a) * u64::from(b)
-        };
-        self.lo = product as u32;
-        self.hi = (product >> 32) as u32;
-        let magnitude = if signed && (a as i32) < 0 { !a } else { a };
-        self.muldiv_done = self.cycles
-            + match magnitude.leading_zeros() {
-                0..=11 => 14,
-                12..=20 => 10,
-                _ => 7,
-            };
-    }
-
-    fn divide(&mut self, a: u32, b: u32, signed: bool) {
-        (self.lo, self.hi) = if b == 0 {
-            (
-                if signed && (a as i32) < 0 {
-                    1
-                } else {
-                    u32::MAX
-                },
-                a,
-            )
-        } else if signed {
-            let (a, b) = (a as i32, b as i32);
-            (a.wrapping_div(b) as u32, a.wrapping_rem(b) as u32)
-        } else {
-            (a / b, a % b)
-        };
-        self.muldiv_done = self.cycles + 37;
-    }
 }
