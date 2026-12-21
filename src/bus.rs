@@ -12,7 +12,7 @@ const RAM_LEN: usize = 2 * 1024 * 1024;
 /// Physical memories and address configuration registers.
 pub struct Memory {
     bios: Box<[u8]>,
-    ram: Box<[u8]>,
+    ram: Box<[u8; RAM_LEN]>,
     scratch: [u8; 1024],
     control: [u32; 8],
 }
@@ -45,7 +45,7 @@ impl Memory {
     fn power(bios: Box<[u8]>) -> Self {
         Self {
             bios,
-            ram: vec![0; RAM_LEN].into_boxed_slice(),
+            ram: vec![0; RAM_LEN].into_boxed_slice().try_into().unwrap(),
             scratch: [0; 1024],
             control: [0; 8],
         }
@@ -53,12 +53,12 @@ impl Memory {
 
     /// Exposed system RAM, without its bus mirrors.
     pub fn ram(&self) -> &[u8] {
-        &self.ram
+        self.ram.as_slice()
     }
 
     /// Writable mapping of the same RAM accessed by the CPU and DMA.
     pub fn ram_mut(&mut self) -> &mut [u8] {
-        &mut self.ram
+        self.ram.as_mut_slice()
     }
 
     /// Clear volatile storage without moving host-visible mappings.
@@ -78,7 +78,7 @@ impl Memory {
             0..=0x007f_ffff => {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::BusRamReads, 1);
-                load(&self.ram, address)
+                load(self.ram.as_slice(), address)
             }
             0x1f00_0000..=0x1f7f_ffff => u32::MAX,
             0x1f80_0000..=0x1f80_03ff => {
@@ -103,7 +103,7 @@ impl Memory {
     }
 
     /// Store one to four bytes within a naturally aligned word.
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, address: u32, width: u32, value: u32) {
         if width == 0 || width > 4 - (address & 3) {
             return;
@@ -112,7 +112,7 @@ impl Memory {
             0..=0x007f_ffff => {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::BusRamWrites, 1);
-                store(&mut self.ram, address, width, value)
+                store(self.ram.as_mut_slice(), address, width, value)
             }
             0x1f80_0000..=0x1f80_03ff => {
                 #[cfg(feature = "profile")]
@@ -147,12 +147,14 @@ pub(crate) fn mask(width: u32) -> u32 {
 
 // All three memories are power-of-two arrays of complete words. Read the
 // containing word once; the caller masks the requested lanes after shifting.
+#[inline(always)]
 fn load(bytes: &[u8], address: u32) -> u32 {
     let words = bytes.as_chunks::<4>().0;
     let index = (address as usize >> 2) & (words.len() - 1);
     u32::from_le_bytes(words[index]) >> lane(address)
 }
 
+#[inline(always)]
 fn store(bytes: &mut [u8], address: u32, width: u32, value: u32) {
     let offset = address as usize & (bytes.len() - 1);
     match width {

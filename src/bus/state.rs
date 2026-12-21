@@ -14,7 +14,7 @@ impl Memory {
     }
     pub(crate) fn snapshot(&self) -> MemoryState<'_> {
         MemoryState {
-            ram: &self.ram,
+            ram: self.ram(),
             scratch: &self.scratch,
             control: self.control,
         }
