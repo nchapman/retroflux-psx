@@ -386,6 +386,30 @@ impl Bus for CpuPort<'_> {
         }
     }
 
+    fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
+        // A scheduled window excludes DMA transfers, GPU command issue and
+        // scan edges in its interior. Only defer clocks for passive reads
+        // whose value is invariant throughout that interval.
+        let elapsed = (cycle - self.now) as u32;
+        if !self.accessed && elapsed < self.scheduled {
+            match address {
+                0x1f80_1080..=0x1f80_10ff => return self.bus.dma.read(address) & mask(width),
+                0x1f80_1814..=0x1f80_1817 if self.bus.devices.gpu.status_stable_until_event() => {
+                    return self.bus.devices.gpu.read(address) & mask(width);
+                }
+                // Timer reads include an additional cycle before the sample.
+                0x1f80_1110..=0x1f80_1113 if elapsed + 1 < self.scheduled => {
+                    if let Some(count) = self.bus.timers.scanline_count() {
+                        return (count >> (8 * (address & 3))) & mask(width);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.synchronize(cycle);
+        self.read(address, width)
+    }
+
     fn synchronize(&mut self, cycle: u64) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
@@ -669,6 +693,21 @@ mod tests {
         // Select bank 1, read flags, branch back and reselect bank 1.
         let mut program = [0x240a_0001, 0xa10a_1800, 0x9109_1803, 0, 0x1000_fffc, 0];
         check_device_poll(&program, 0, true);
+        // Reload the bank selector from a ROM constant (the boot ORI's low bits).
+        check_device_poll(
+            &[
+                0x3c0b_bfc0,
+                0x8d6a_0004,
+                0,
+                0xa10a_1800,
+                0x9109_1803,
+                0,
+                0x1000_fffa,
+                0,
+            ],
+            0,
+            true,
+        );
         program[2] = 0x9109_1801; // destructive result FIFO read
         check_device_poll(&program, 0, false);
         program[2] = 0x9109_1803;
@@ -955,12 +994,21 @@ mod tests {
 
     #[test]
     fn passive_status_batches_match_single_issue_across_irq_edges() {
-        // Alternate GPUSTAT and DMA channel control in an uncached loop.
-        let program = [0x3c08_1f80, 0x8d09_1814, 0x8d0a_10a8, 0x1000_fffd, 0];
+        // Alternate GPUSTAT, DMA control and the high byte of timer 1.
+        let program = [
+            0x3c08_1f80,
+            0x8d09_1814,
+            0x8d0a_10a8,
+            0x910b_1111,
+            0x1000_fffc,
+            0,
+        ];
         let new = || System::from_memory(Memory::with_program(&program));
         let mut batch = new();
         let mut single = new();
         for machine in [&mut batch, &mut single] {
+            machine.bus.timers.write(0x1f80_1114, 0x100);
+            machine.bus.timers.write(0x1f80_1110, 0x12ff);
             machine.bus.timers.write(0x1f80_1108, 181);
             machine.bus.timers.write(0x1f80_1104, 0x58);
             machine.bus.write(0x1f80_1074, 4, 1 << 4);

@@ -24,6 +24,12 @@ use memory::Cache;
 pub trait Bus {
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
+    /// Observe a device register at the specified dispatch cycle.
+    fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
+        self.synchronize(cycle);
+        self.read(address, width)
+    }
+
     /// Read the low `width` bytes, including instruction fetches.
     fn read(&mut self, address: u32, width: u32) -> u32;
     /// Write the low `width` bytes in one transaction.

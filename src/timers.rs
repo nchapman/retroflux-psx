@@ -160,6 +160,10 @@ pub struct Timers {
 }
 
 impl Timers {
+    pub(crate) fn scanline_count(&self) -> Option<u32> {
+        self.counts_scanlines().then_some(self.channels[1].count)
+    }
+
     pub(crate) fn counts_scanlines(&self) -> bool {
         self.channels[1].mode & GPU_CLOCK != 0
     }

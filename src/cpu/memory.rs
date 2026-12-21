@@ -274,7 +274,10 @@ impl Cpu {
                 };
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::CpuMmioReads, 1);
-                bus.synchronize(dispatch);
+                return (
+                    bus.read_device(dispatch, address, width) & mask(width),
+                    latency,
+                );
             }
             latency
         };

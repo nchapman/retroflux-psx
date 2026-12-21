@@ -251,6 +251,8 @@ impl Cpu {
                     }
                     return self.finish_turn(bus, deadline, start, None);
                 }
+                // Firmware can load constants from its own immutable image.
+                35 if (0x1fc0_0000..0x1fc8_0000).contains(&addr) && addr & 3 == 0 => (),
                 32 | 33 | 35..=37 => {
                     self.ram_word(word, true)?;
                 }

@@ -123,6 +123,12 @@ impl Gpu {
         }
     }
 
+    // Between command and scan edges, only the idle bit can change:
+    // servicing draw clocks may pay off an empty FIFO's outstanding work.
+    pub(crate) fn status_stable_until_event(&self) -> bool {
+        self.credit >= 0 || !self.fifo.is_empty() || !matches!(self.pending, Pending::Command)
+    }
+
     /// Non-consuming GPUSTAT inspection.
     pub fn status(&self) -> u32 {
         let idle =
