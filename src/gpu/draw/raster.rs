@@ -334,12 +334,14 @@ impl Gpu {
 
     #[inline]
     fn texel<const DEPTH: u32>(&mut self, u: u32, v: u32, mode: u32, window: u32) -> u16 {
-        let (u, x, slot) = self.texture_location::<DEPTH>(u, v, mode, window);
-        let word = self.drawing.texture[slot][(x & 3) as usize];
+        let (u, line) = self.texture_line::<DEPTH>(u, v, mode, window);
+        // Page bases are line aligned. Only the low six bits of the bit
+        // offset select a texel within the fetched 64-bit line.
+        let value = line.wrapping_shr(u << (2 + DEPTH));
         match DEPTH {
-            0 => self.drawing.palette[((word >> ((u & 3) * 4)) & 15) as usize],
-            1 => self.drawing.palette[((word >> ((u & 1) * 8)) & 255) as usize],
-            _ => word,
+            0 => self.drawing.palette[(value & 15) as usize],
+            1 => self.drawing.palette[(value & 255) as usize],
+            _ => value as u16,
         }
     }
 
@@ -357,22 +359,15 @@ impl Gpu {
         let (first, line) = self.texture_line::<DEPTH>(u, v, mode, window);
         match DEPTH {
             0 => {
-                let base = (first as usize >> 2) & 2;
-                std::array::from_fn(|i| {
-                    let word = line[base + (i >> 2)];
-                    self.drawing.palette[((word >> ((i & 3) * 4)) & 15) as usize]
-                })
+                let half = line >> ((first & 8) * 4);
+                std::array::from_fn(|i| self.drawing.palette[((half >> (4 * i)) & 15) as usize])
             }
-            1 => std::array::from_fn(|i| {
-                let word = line[i >> 1];
-                self.drawing.palette[((word >> ((i & 1) * 8)) & 255) as usize]
-            }),
+            1 => line
+                .to_le_bytes()
+                .map(|index| self.drawing.palette[index as usize]),
             _ => {
                 let (_, second) = self.texture_line::<DEPTH>(u + 4, v, mode, window);
-                let mut out = [0; 8];
-                out[..4].copy_from_slice(&line);
-                out[4..].copy_from_slice(&second);
-                out
+                std::array::from_fn(|i| ([line, second][i / 4] >> (16 * (i & 3))) as u16)
             }
         }
     }
@@ -384,19 +379,7 @@ impl Gpu {
         v: u32,
         mode: u32,
         window: u32,
-    ) -> (u32, [u16; 4]) {
-        let (u, _, slot) = self.texture_location::<DEPTH>(u, v, mode, window);
-        (u, self.drawing.texture[slot])
-    }
-
-    #[inline]
-    fn texture_location<const DEPTH: u32>(
-        &mut self,
-        u: u32,
-        v: u32,
-        mode: u32,
-        window: u32,
-    ) -> (u32, u32, usize) {
+    ) -> (u32, u64) {
         let d = &mut self.drawing;
         let apply = |value: u32, bits: u32| {
             let mask = (bits & 31) << 3;
@@ -413,15 +396,38 @@ impl Gpu {
             crate::profile::add(crate::profile::Counter::GpuTextureMisses, 1);
             self.credit -= 4;
             d.tags[slot] = tag;
-            d.texture[slot].copy_from_slice(&self.vram[tag as usize..][..4]);
+            let [w0, w1, w2, w3] = self.vram[tag as usize..]
+                .first_chunk::<4>()
+                .unwrap()
+                .map(u64::from);
+            d.texture[slot] = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
         }
-        (u, x, slot)
+        (u, d.texture[slot])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Gpu, Paint, Span, blend, disjoint_page};
+
+    #[test]
+    fn packed_line_selects_low_to_high_texels_at_each_depth() {
+        let mut gpu = Gpu::default();
+        gpu.drawing.palette = std::array::from_fn(|i| 0x100 + i as u16);
+        let words = [0x3210, 0x7654, 0xba98, 0xfedc];
+        gpu.vram[4..8].copy_from_slice(&words);
+        for i in 0..16 {
+            assert_eq!(gpu.texel::<0>(16 + i, 0, 0, 0), 0x100 + i as u16);
+        }
+        gpu.drawing.invalidate_texture();
+        for i in 0..8 {
+            assert_eq!(gpu.texel::<1>(8 + i, 0, 0, 0), 0x110 + 0x22 * i as u16);
+        }
+        gpu.drawing.invalidate_texture();
+        for (i, word) in words.into_iter().enumerate() {
+            assert_eq!(gpu.texel::<2>(4 + i as u32, 0, 0, 0), word);
+        }
+    }
 
     #[test]
     fn texture_page_guard_covers_wrapped_columns_and_both_row_banks() {

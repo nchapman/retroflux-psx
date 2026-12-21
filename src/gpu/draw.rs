@@ -24,7 +24,8 @@ pub(super) struct Drawing {
     palette_key: u32,
     palette: [u16; 256],
     tags: [u32; 256],
-    texture: [[u16; 4]; 256],
+    // Four VRAM words, low word first, matching the state's byte order.
+    texture: [u64; 256],
 }
 
 impl Default for Drawing {
@@ -39,7 +40,7 @@ impl Default for Drawing {
             palette_key: u32::MAX,
             palette: [0; 256],
             tags: [u32::MAX; 256],
-            texture: [[0; 4]; 256],
+            texture: [0; 256],
         }
     }
 }
