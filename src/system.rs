@@ -191,10 +191,13 @@ impl System {
                 );
                 let deadline = before + u64::from(port.scheduled);
                 if port.scheduled >= 64 {
-                    let scan = port.bus.timers.counts_scanlines();
-                    let bank = port.bus.devices.cd.peek(0) & 3;
+                    let window = crate::cpu::PollWindow {
+                        scanlines: port.bus.timers.counts_scanlines(),
+                        gpu_status: port.bus.devices.gpu.status_stable_until_event(),
+                        cd_bank: port.bus.devices.cd.peek(0) & 3,
+                    };
                     self.cpu
-                        .seek_poll(&mut port, deadline, scan, bank, |p| p.accessed);
+                        .seek_poll(&mut port, deadline, window, |p| p.accessed);
                 }
                 while self.cpu.cycles() < deadline && !port.accessed {
                     self.cpu.run_chunk(&mut port, deadline);
@@ -397,6 +400,19 @@ impl Bus for CpuPort<'_> {
         let elapsed = (cycle - self.now) as u32;
         if !self.accessed && elapsed < self.scheduled {
             match address {
+                // Beetle 0e58788 FrontIO_Read only observes STATUS. The
+                // transfer and both ACK edges bound the window; cycle here
+                // already includes the serial wait. DATA still consumes.
+                0x1f80_1044 => return self.bus.serial.read(address, width),
+                // IRQ_Read observes the latch or mask. No source can rise
+                // before this deadline. Sample any pending lines from a
+                // restored state just as advancing to the read would.
+                0x1f80_1070..=0x1f80_1077 => {
+                    if address < 0x1f80_1074 && elapsed != 0 {
+                        self.bus.sample_lines();
+                    }
+                    return self.bus.interrupts.read(address) & mask(width);
+                }
                 0x1f80_1080..=0x1f80_10ff => return self.bus.dma.read(address) & mask(width),
                 0x1f80_1814..=0x1f80_1817 if self.bus.devices.gpu.status_stable_until_event() => {
                     return self.bus.devices.gpu.read(address) & mask(width);
@@ -706,6 +722,14 @@ mod tests {
     }
 
     #[test]
+    fn cached_status_polls_require_a_repeatable_turn() {
+        for load in [0x8d09_1814, 0x8d09_10a8, 0x9509_1044, 0x8d09_1074] {
+            check_device_poll(&[load, 0, 0x1000_fffd, 0], 0, true);
+        }
+        check_device_poll(&[0x8d09_1814, 0, 0x1000_fffd, 0x2463_0001], 0, false);
+    }
+
+    #[test]
     fn cached_cd_poll_only_folds_passive_reads_and_unchanged_banks() {
         // Select bank 1, read flags, branch back and reselect bank 1.
         let mut program = [0x240a_0001, 0xa10a_1800, 0x9109_1803, 0, 0x1000_fffc, 0];
@@ -1011,13 +1035,14 @@ mod tests {
 
     #[test]
     fn passive_status_batches_match_single_issue_across_irq_edges() {
-        // Alternate GPUSTAT, DMA control and the high byte of timer 1.
+        // Alternate GPUSTAT, DMA control, timer 1 and I_STAT.
         let program = [
             0x3c08_1f80,
             0x8d09_1814,
             0x8d0a_10a8,
             0x910b_1111,
-            0x1000_fffc,
+            0x950c_1070,
+            0x1000_fffb,
             0,
         ];
         let new = || System::from_memory(Memory::with_program(&program));
@@ -1044,6 +1069,37 @@ mod tests {
             single.serialize(&mut expected).unwrap();
             assert!(actual == expected);
         }
+    }
+
+    #[test]
+    fn serial_status_batches_observe_transfer_completion_after_the_bus_wait() {
+        // LHU JOY_STAT, LW I_MASK, loop. The final bit raises the receive IRQ.
+        let program = [0x3c08_1f80, 0x9509_1044, 0x8d0a_1074, 0x1000_fffd, 0];
+        let new = || {
+            let mut m = System::from_memory(Memory::with_program(&program));
+            m.bus.write(0x1f80_1074, 4, 0x80);
+            m.bus.write(0x1f80_1048, 2, 0xfffe);
+            m.bus.write(0x1f80_104e, 2, 3);
+            m.bus.write(0x1f80_1040, 1, 1);
+            m.bus.read(0x1f80_1040, 1);
+            m.bus.write(0x1f80_104a, 2, 0x803);
+            m
+        };
+        let mut batch = new();
+        let mut single = new();
+        let mut actual = vec![0; System::STATE_BYTES];
+        let mut expected = actual.clone();
+        while batch.cpu.cycles() < 512 {
+            batch.execute(true).unwrap();
+            while single.cpu.cycles() < batch.cpu.cycles() {
+                single.step().unwrap();
+            }
+            batch.serialize(&mut actual).unwrap();
+            single.serialize(&mut expected).unwrap();
+            assert!(actual == expected);
+        }
+        assert_eq!(batch.cpu.reg(9), 0x203);
+        assert_eq!(batch.cpu.reg(10), 0x1f80_0080);
     }
 
     #[test]

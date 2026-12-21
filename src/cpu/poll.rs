@@ -7,6 +7,13 @@
 use super::memory::physical;
 use super::{Bus, CAUSE, Cpu, Load, SR};
 
+#[derive(Clone, Copy)]
+pub(crate) struct PollWindow {
+    pub scanlines: bool,
+    pub gpu_status: bool,
+    pub cd_bank: u8,
+}
+
 // Only the integer pipeline can change in the accepted instruction subset.
 struct Head {
     pc: u32,
@@ -84,8 +91,7 @@ impl Cpu {
         &mut self,
         bus: &mut B,
         deadline: u64,
-        scan: bool,
-        bank: u8,
+        window: PollWindow,
         accessed: impl Fn(&B) -> bool,
     ) {
         // Long firmware waits may call into cached RAM and return to ROM.
@@ -98,7 +104,7 @@ impl Cpu {
         {
             for _ in 0..16 {
                 if self.load.is_some() {
-                    self.fixed_turn(bus, deadline, scan, bank);
+                    self.fixed_turn(bus, deadline, window);
                     return;
                 }
                 self.step(bus);
@@ -121,8 +127,8 @@ impl Cpu {
                         && self
                             .cached_word(self.next)
                             .is_some_and(|w| w & 0xfc00_003f == 8));
-                if returns || self.previous_device_read(scan) {
-                    self.fixed_turn(bus, deadline, scan, bank);
+                if returns || self.previous_device_read(window) {
+                    self.fixed_turn(bus, deadline, window);
                     return;
                 }
                 if word == 0 {
@@ -185,18 +191,22 @@ impl Cpu {
         })
     }
 
-    // Between scheduler deadlines, neither retrace-clocked timer 1 nor CD
-    // interrupt flags can change without a write. Reading either is passive
-    // (Beetle 0e58788: timer.c TIMER_Read, cdc.c PS_CDC_Read). The preceding
-    // load is only a trigger; prove the actual turn through its final read.
-    fn stable_read(op: u32, addr: u32, scan: bool) -> bool {
-        (scan && op == 37 && addr == 0x1f80_1110) || (op == 36 && addr == 0x1f80_1803)
+    // Only passive loads with no intervening source edge can end a
+    // repeatable turn. See CpuPort::read_device for the window bounds
+    // and Beetle 0e58788 TIMER_Read and PS_CDC_Read for the narrow reads.
+    fn stable_read(op: u32, addr: u32, window: PollWindow) -> bool {
+        match (op, addr) {
+            (37, 0x1f80_1110) => window.scanlines,
+            (35, 0x1f80_1814) => window.gpu_status,
+            (35, 0x1f80_10a8) | (35 | 37, 0x1f80_1044 | 0x1f80_1074) | (36, 0x1f80_1803) => true,
+            _ => false,
+        }
     }
 
-    fn previous_device_read(&self, scan: bool) -> bool {
+    fn previous_device_read(&self, window: PollWindow) -> bool {
         self.cached_word(self.pc.wrapping_sub(4)).is_some_and(|w| {
             let addr = physical(self.gpr[(w >> 21 & 31) as usize].wrapping_add(w as i16 as u32));
-            Self::stable_read(w >> 26, addr, scan)
+            Self::stable_read(w >> 26, addr, window)
         })
     }
 
@@ -205,8 +215,7 @@ impl Cpu {
         &mut self,
         bus: &mut impl Bus,
         deadline: u64,
-        scan: bool,
-        bank: u8,
+        window: PollWindow,
     ) -> Option<Probe> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
@@ -238,8 +247,8 @@ impl Cpu {
                 // PS_CDC_Write at offset zero only selects a bank. Re-selecting
                 // the current bank still synchronizes, but changes no deadline.
                 40 if addr == 0x1f80_1800
-                    && self.gpr[(word >> 16 & 31) as usize] as u8 & 3 == bank => {}
-                op if Self::stable_read(op, addr, scan) => {
+                    && self.gpr[(word >> 16 & 31) as usize] as u8 & 3 == window.cd_bank => {}
+                op if Self::stable_read(op, addr, window) => {
                     // The only allowed device read ends the probe. Issue it normally
                     // (including synchronization) even if the read overshoots.
                     start.step(self, bus);

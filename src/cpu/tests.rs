@@ -558,6 +558,49 @@ fn check_poll(program: &[u32], initial: u32, stop: u32, folds: bool) {
 }
 
 #[test]
+fn status_poll_skips_reads_only_while_the_register_is_stable() {
+    for (load, gpu_status, folds) in [
+        (0x8d09_1814, true, true),
+        (0x8d09_1814, false, false), // draw credit may change the idle bit
+        (0x8d09_10a8, false, true),
+        (0x9509_1044, false, true),
+        (0x8d09_1074, false, true),
+        (0x8d09_1040, false, false), // consuming serial DATA
+    ] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        cpu.gpr[8] = 0x1f80_0000;
+        bus.put(0, &[load, 0, 0x1000_fffd, 0]);
+        run(&mut cpu, &mut bus, 9);
+        assert_eq!(cpu.pc(), 4);
+        bus.reads.clear();
+        bus.synchronized = None;
+        let deadline = cpu.cycles() + 768;
+        let window = PollWindow {
+            scanlines: false,
+            gpu_status,
+            cd_bank: 0,
+        };
+        let reads = |batch: bool| {
+            let mut core = cpu.clone();
+            let mut ram = bus.clone();
+            if batch {
+                core.seek_poll(&mut ram, deadline, window, Memory::accessed);
+                assert!(core.cycles() < deadline);
+            }
+            while core.cycles() < deadline {
+                core.step(&mut ram);
+            }
+            ram.reads.len()
+        };
+        assert_eq!(
+            reads(true) < reads(false),
+            folds,
+            "load={load:x} stable={gpu_status}"
+        );
+    }
+}
+
+#[test]
 fn cached_ram_poll_stops_before_deadlines_and_rejects_device_reads() {
     let mut program = [0x8c02_0200, 0, 0x1444_fffd, 0];
     check_poll(&program, 1, 0, true);

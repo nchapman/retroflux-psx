@@ -171,8 +171,49 @@ order, take medians, and keep the checkpoint and inputs fixed.
   bypass interpolation. Use both released-heavy and interpolation-heavy
   windows when evaluating mixer changes.
 
-The scheduler considers only cached RAM polls with repeatable pipeline
-state. Unlike Beetle PSX `0e58788ab10521f18a96c5b0a956589044a7c6c1`
+### Targeted release measurements
+
+Use one-based positions in the frozen NTSC manifest, not playback order.
+These are median frames/s for six runs per binary, reversing binary order
+on alternate runs. Each row uses one checkpoint and requires identical
+final machine-plus-card digests. The columns show successive changes from
+the profiling baseline (`91bb794`) through the reverb and packed texture
+line changes. Small differences can be noise; these are not full-route
+comparisons to Beetle.
+
+| Position | PSX_SKIP | Baseline | Reverb | Reverb + packed lines |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 240 | 1542.6 | 1540.9 | 1547.4 |
+| 4 | 2040 | 770.1 | 778.3 | 786.0 |
+| 4 | 3480 | 430.7 | 431.9 | 433.2 |
+| 7 | 2040 | 982.1 | 992.8 | 985.1 |
+| 7 | 2520 | 737.5 | 739.7 | 737.7 |
+| 7 | 3480 | 591.9 | 593.2 | 595.1 |
+| 17 | 1200 | 1126.8 | 1133.4 | 1131.8 |
+| 17 | 3000 | 975.6 | 976.7 | 989.1 |
+| 19 | 2640 | 563.1 | 565.4 | 568.1 |
+| 19 | 5520 | 618.1 | 622.7 | 622.4 |
+
+### Polling and synchronization
+
+For the passive status read and polling changes, compare against `be63a2e`
+with the same six-run protocol. The separate instrumented runs repeated
+twice with matching counters and digests. Executed plus folded instruction
+counts agreed across builds.
+
+| Position | PSX_SKIP | Synchronizations before → after | Frames/s before → after |
+| ---: | ---: | ---: | ---: |
+| 4 | 240 | 45,766 → 26,408 | 1551.2 → 1655.4 |
+| 7 | 2520 | 503,725 → 169,478 | 744.8 → 834.9 |
+| 17 | 1200 | 62,361 → 48,886 | 1134.5 → 1141.8 |
+| 19 | 2640 | 121,290 → 54,522 | 573.0 → 581.8 |
+
+The first window also increased folded instructions from 17,739,276 to
+19,177,298. Check the actual read count without profiling using
+`cargo test --locked --lib status_poll`.
+
+The scheduler considers polling turns in cached code and immutable
+firmware with repeatable pipeline state. Unlike Beetle PSX `0e58788ab10521f18a96c5b0a956589044a7c6c1`
 (`cpu.c`, `CPU_PollStep`), discovery needs no patch list. A turn must finish
 before the next device deadline. Counter stores are never combined under
 `diagnostics`, so watchpoints see every write.

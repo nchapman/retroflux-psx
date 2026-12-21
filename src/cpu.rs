@@ -10,6 +10,7 @@ pub(crate) use dispatch::BatchBus;
 mod cop2;
 mod memory;
 mod poll;
+pub(crate) use poll::PollWindow;
 mod state;
 #[cfg(test)]
 mod tests;
