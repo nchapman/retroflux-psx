@@ -1,9 +1,31 @@
 use super::{Bus, Cpu, Exception, Flow, Load, Outcome, SR};
 
+/// I-type memory operands. Keep the register indices for overlap tracking;
+/// sample the base before retiring the preceding load, even if rs == rt.
+#[derive(Clone, Copy)]
+pub(super) struct Mem {
+    pub rs: usize,
+    pub rt: usize,
+    pub offset: u32,
+}
+
+impl Mem {
+    pub(super) fn address(self, cpu: &Cpu) -> u32 {
+        cpu.gpr[self.rs].wrapping_add(self.offset)
+    }
+}
+
+pub(super) enum LoadTarget {
+    Gpr,
+    Coprocessor,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Access {
     Byte,
+    SignedByte,
     Half,
+    SignedHalf,
     Full,
     Left,
     Right,
@@ -13,12 +35,27 @@ impl Access {
     fn span(self, address: u32) -> Option<(u32, u32)> {
         let lane = address & 3;
         match self {
-            Self::Byte => Some((address, 1)),
-            Self::Half if lane & 1 == 0 => Some((address, 2)),
+            Self::Byte | Self::SignedByte => Some((address, 1)),
+            Self::Half | Self::SignedHalf if lane & 1 == 0 => Some((address, 2)),
             Self::Full if lane == 0 => Some((address, 4)),
             Self::Left => Some((address & !3, lane + 1)),
             Self::Right => Some((address, 4 - lane)),
             _ => None,
+        }
+    }
+
+    // The bus supplies only the selected bytes. Left transfers use the high
+    // end of rt; right transfers use its low end, including 3-byte strobes.
+    fn load_value(self, width: u32, data: u32, previous: u32) -> u32 {
+        match self {
+            Self::SignedByte => data as i8 as u32,
+            Self::SignedHalf => data as i16 as u32,
+            Self::Left => {
+                let shift = 8 * (4 - width);
+                (previous & !(mask(width) << shift)) | (data << shift)
+            }
+            Self::Right => (previous & !mask(width)) | data,
+            Self::Byte | Self::Half | Self::Full => data,
         }
     }
 }
@@ -149,8 +186,12 @@ impl Cpu {
         address: u32,
         width: u32,
         consecutive: bool,
-        cop: bool,
+        target: LoadTarget,
     ) -> (u32, u8) {
+        let tail = match target {
+            LoadTarget::Gpr => 2,
+            LoadTarget::Coprocessor => 1,
+        };
         self.stop_overlap();
         let address = physical(address);
         let latency = if (SCRATCH..SCRATCH + 1024).contains(&address) {
@@ -159,12 +200,12 @@ impl Cpu {
             if !consecutive {
                 self.cycles += 2;
             }
-            self.dma_steal + wait(address, width) + if cop { 1 } else { 2 }
+            self.dma_steal + wait(address, width) + tail
         };
         self.cycles += u64::from(latency);
         if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
             // The final load-use delay follows the device's own read strobe.
-            let strobe = self.cycles - if cop { 1 } else { 2 };
+            let strobe = self.cycles - u64::from(tail);
             // Dispatch before the register wait. Only SPU and serial reads
             // catch up through the wait; timers add their last clock locally.
             let dispatch = match address {
@@ -182,62 +223,44 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn load_memory(
-        &mut self,
-        bus: &mut impl Bus,
-        rs: usize,
-        rt: usize,
-        imm: u32,
-        access: Access,
-        signed: bool,
-    ) -> Outcome {
-        let address = self.gpr[rs].wrapping_add(imm);
-        let old = self.gpr[rt];
-        self.end_overlap(rs);
+    pub(super) fn load_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+        let address = mem.address(self);
+        self.end_overlap(mem.rs);
+        // A fault retires even a matching load; only a valid read replaces it.
         let Some((start, width)) = access.span(address) else {
             self.commit_load(None);
             return Err(Exception::Load(address));
         };
         let consecutive = self.load.is_some();
-        let previous = self.commit_load(Some(rt)).unwrap_or(old);
-        let (data, latency) = self.read_data(bus, start, width, consecutive, false);
-        let value = match access {
-            Access::Byte if signed => data as i8 as u32,
-            Access::Half if signed => data as i16 as u32,
-            Access::Left => {
-                let shift = 8 * (4 - width);
-                (previous & !(mask(width) << shift)) | (data << shift)
-            }
-            Access::Right => (previous & !mask(width)) | data,
-            _ => data,
-        };
+        let old = self.gpr[mem.rt];
+        let previous = self.commit_load(Some(mem.rt)).unwrap_or(old);
+        let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
         self.load = Some(Load {
-            reg: rt,
-            value,
+            reg: mem.rt,
+            value: access.load_value(width, data, previous),
             latency,
         });
         Ok(Flow::Next)
     }
 
-    pub(super) fn store_memory(
-        &mut self,
-        bus: &mut impl Bus,
-        rs: usize,
-        rt: usize,
-        imm: u32,
-        access: Access,
-    ) -> Outcome {
-        let address = self.gpr[rs].wrapping_add(imm);
-        let mut value = self.gpr[rt];
-        self.end_overlap(rs);
-        self.end_overlap(rt);
+    pub(super) fn store_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+        let address = mem.address(self);
+        self.end_overlap(mem.rs);
+        self.end_overlap(mem.rt);
+        // Stores source the live GPR, never the pending load. As for SWC2,
+        // retire that load after the transaction or alignment check.
+        let result = if let Some((start, width)) = access.span(address) {
+            let mut value = self.gpr[mem.rt];
+            if matches!(access, Access::Left) {
+                value >>= 8 * (4 - width);
+            }
+            self.write_data(bus, start, width, value);
+            Ok(Flow::Next)
+        } else {
+            Err(Exception::Store(address))
+        };
         self.commit_load(None);
-        let (start, width) = access.span(address).ok_or(Exception::Store(address))?;
-        if matches!(access, Access::Left) {
-            value >>= 8 * (4 - width);
-        }
-        self.write_data(bus, start, width, value);
-        Ok(Flow::Next)
+        result
     }
 
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {

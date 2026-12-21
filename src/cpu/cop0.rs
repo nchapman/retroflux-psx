@@ -1,3 +1,4 @@
+use super::memory::{LoadTarget, Mem};
 use super::{Bus, Cpu, Flow, Load, Outcome};
 use retroflux_cpu::decoder;
 
@@ -138,13 +139,8 @@ impl Cpu {
         }
     }
 
-    pub(super) fn load_cop(
-        &mut self,
-        bus: &mut impl Bus,
-        number: u32,
-        rt: usize,
-        address: u32,
-    ) -> Outcome {
+    pub(super) fn load_cop(&mut self, bus: &mut impl Bus, number: u32, mem: Mem) -> Outcome {
+        let address = mem.address(self);
         let consecutive = self.load.is_some();
         self.commit_load(None);
         if !self.cop_enabled(number) {
@@ -156,20 +152,15 @@ impl Cpu {
         if number == 2 {
             self.wait_gte();
         }
-        let (value, _) = self.read_data(bus, address, 4, consecutive, true);
+        let (value, _) = self.read_data(bus, address, 4, consecutive, LoadTarget::Coprocessor);
         if number == 2 {
-            self.gte.write_data(rt, value);
+            self.gte.write_data(mem.rt, value);
         }
         Ok(Flow::Next)
     }
 
-    pub(super) fn store_cop(
-        &mut self,
-        bus: &mut impl Bus,
-        number: u32,
-        rt: usize,
-        address: u32,
-    ) -> Outcome {
+    pub(super) fn store_cop(&mut self, bus: &mut impl Bus, number: u32, mem: Mem) -> Outcome {
+        let address = mem.address(self);
         // Only SWC2 retires the previous load after the store or fault.
         if number != 2 {
             self.commit_load(None);
@@ -181,7 +172,7 @@ impl Cpu {
         } else {
             if number == 2 {
                 self.wait_gte();
-                self.write_data(bus, address, 4, self.gte.read_data(rt));
+                self.write_data(bus, address, 4, self.gte.read_data(mem.rt));
             }
             Ok(Flow::Next)
         };

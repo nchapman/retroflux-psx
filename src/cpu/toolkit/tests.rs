@@ -4,6 +4,7 @@ use crate::cpu::{Bus, CAUSE, Cpu, Load, SR};
 mod arithmetic;
 mod effects;
 mod encodings;
+mod memory;
 mod prepared;
 
 #[derive(Debug, PartialEq)]

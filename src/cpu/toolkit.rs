@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Beetle PSX mednafen/psx/cpu_run.h at 0e58788ab10521f18a96c5b0a956589044a7c6c1.
 // Copyright (C) 2011-2016 Mednafen Team. See NOTICE-Beetle.
-use super::memory::Access::*;
+use super::memory::{Access::*, Mem};
 use super::{Bus, Cpu, Exception, Flow, Outcome};
 use alu::*;
 use retroflux_cpu::decoder;
@@ -61,6 +61,11 @@ impl Cpu {
         let rt = (word >> 16 & 31) as usize;
         let imm = word as i16 as u32;
         let bits = word & 0xffff;
+        let mem = Mem {
+            rs,
+            rt,
+            offset: imm,
+        };
         match op {
             Special(0x00) => {
                 let rd = (word >> 11 & 31) as usize;
@@ -109,20 +114,20 @@ impl Cpu {
             Cop1(0x11) => self.cop13(1, word),
             Cop2(0x12) => self.cop2(word),
             Cop3(0x13) => self.cop13(3, word),
-            Lb(0x20) => self.load_memory(bus, rs, rt, imm, Byte, true),
-            Lh(0x21) => self.load_memory(bus, rs, rt, imm, Half, true),
-            Lwl(0x22) => self.load_memory(bus, rs, rt, imm, Left, false),
-            Lw(0x23) => self.load_memory(bus, rs, rt, imm, Full, false),
-            Lbu(0x24) => self.load_memory(bus, rs, rt, imm, Byte, false),
-            Lhu(0x25) => self.load_memory(bus, rs, rt, imm, Half, false),
-            Lwr(0x26) => self.load_memory(bus, rs, rt, imm, Right, false),
-            Sb(0x28) => self.store_memory(bus, rs, rt, imm, Byte),
-            Sh(0x29) => self.store_memory(bus, rs, rt, imm, Half),
-            Swl(0x2a) => self.store_memory(bus, rs, rt, imm, Left),
-            Sw(0x2b) => self.store_memory(bus, rs, rt, imm, Full),
-            Swr(0x2e) => self.store_memory(bus, rs, rt, imm, Right),
-            Lwc("001100 cop:u2") => self.load_cop(bus, cop, rt, self.gpr[rs].wrapping_add(imm)),
-            Swc("001110 cop:u2") => self.store_cop(bus, cop, rt, self.gpr[rs].wrapping_add(imm)),
+            Lb(0x20) => self.load_memory(bus, mem, SignedByte),
+            Lh(0x21) => self.load_memory(bus, mem, SignedHalf),
+            Lwl(0x22) => self.load_memory(bus, mem, Left),
+            Lw(0x23) => self.load_memory(bus, mem, Full),
+            Lbu(0x24) => self.load_memory(bus, mem, Byte),
+            Lhu(0x25) => self.load_memory(bus, mem, Half),
+            Lwr(0x26) => self.load_memory(bus, mem, Right),
+            Sb(0x28) => self.store_memory(bus, mem, Byte),
+            Sh(0x29) => self.store_memory(bus, mem, Half),
+            Swl(0x2a) => self.store_memory(bus, mem, Left),
+            Sw(0x2b) => self.store_memory(bus, mem, Full),
+            Swr(0x2e) => self.store_memory(bus, mem, Right),
+            Lwc("001100 cop:u2") => self.load_cop(bus, cop, mem),
+            Swc("001110 cop:u2") => self.store_cop(bus, cop, mem),
             _ => self.trap(Exception::Reserved),
         }
     }
