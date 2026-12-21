@@ -202,6 +202,38 @@ fn decoder_irq_waits_until_after_key_on_and_key_writes_replace() {
 }
 
 #[test]
+fn disabled_reverb_still_checks_reflection_reads_and_retains_input() {
+    for (register, right) in [(17, true), (24, true), (10, false), (18, false)] {
+        let address = 40;
+        let mut s = Spu::default();
+        s.reverb.regs[register] = 10;
+        s.ram.irq_enabled = true;
+        s.ram.irq_address = address;
+        s.ram.words[address] = 123;
+        // A left-channel destination reads word 40 but would write word 41.
+        s.ram.words[address + 1] = 456;
+        // Right runs at cursor 0; left at cursor 1 reads destination - 1.
+        s.reverb.run(&mut s.ram, [0; 2], false);
+        assert_eq!(s.irq_asserted(), right);
+        s.reverb.run(&mut s.ram, [0; 2], false);
+        assert!(s.irq_asserted());
+        assert_eq!(s.ram.words[address], 123);
+        assert_eq!(s.ram.words[address + 1], 456);
+    }
+
+    let mut s = Spu::default();
+    s.reverb.regs[2] = 0x4000;
+    s.reverb.regs[30] = 0x4000;
+    s.reverb.regs[10] = 10;
+    s.reverb.run(&mut s.ram, [0x4000, 0], false);
+    for _ in 1..19 {
+        s.reverb.run(&mut s.ram, [0; 2], false);
+    }
+    s.reverb.run(&mut s.ram, [0; 2], true);
+    assert_eq!(s.ram.words[50], 2048);
+}
+
+#[test]
 fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_restore() {
     let mut s = Spu::default();
     for (offset, value) in [

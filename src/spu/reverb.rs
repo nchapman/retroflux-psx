@@ -55,11 +55,18 @@ impl Reverb {
             sat((((i32::from(drive) * alpha) >> 14) + (feedback >> 14)) >> 1)
         };
         // Both reflections sample old RAM, even when the destinations alias.
-        let same = reflect(ram, 16 + ch, 10 + ch);
-        let cross = reflect(ram, 24 + (ch ^ 1), 18 + ch);
         if write {
+            let same = reflect(ram, 16 + ch, 10 + ch);
+            let cross = reflect(ram, 24 + (ch ^ 1), 18 + ch);
             ram.write(self.address(r[10 + ch], false), same as u16);
             ram.write(self.address(r[18 + ch], false), cross as u16);
+        } else if ram.irq_enabled {
+            // The reflections only feed work-area writes. Keep the four
+            // read-side IRQ checks even when their values are discarded.
+            ram.check(self.address(r[16 + ch], false));
+            ram.check(self.address(r[10 + ch], true));
+            ram.check(self.address(r[24 + (ch ^ 1)], false));
+            ram.check(self.address(r[18 + ch], true));
         }
         let mut comb = 0;
         for (i, src) in [12, 14, 20, 22].into_iter().enumerate() {
@@ -92,8 +99,12 @@ impl Reverb {
         let start = (index + 32 - 19) & 31;
         let middle = (self.pos + 64 - 19) & 63;
         let mut down = i32::from(self.input[ch][parity ^ 1][middle / 2]) * 0x4000;
-        for (i, tap) in FIR.into_iter().enumerate() {
-            down += tap * i32::from(self.input[ch][parity][(start + i) & 31]);
+        // Keep collecting input for later re-enabling, but only filter
+        // it when the reflection stage can write its result.
+        if write {
+            for (i, tap) in FIR.into_iter().enumerate() {
+                down += tap * i32::from(self.input[ch][parity][(start + i) & 31]);
+            }
         }
         self.output[ch][index] = self.channel(ram, ch, i32::from(sat(down >> 15)), write);
         if ch == 1 {
