@@ -1,5 +1,7 @@
 # retroflux-psx
 
+[Source v0.2.0](https://github.com/nchapman/retroflux-psx/tree/v0.2.0) · Technical preview (build from source)
+
 **Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
 and [libretro export](libretro/) run the same [PlayStation machine](src/system.rs).
 The export matched the pinned software reference on all 20 [frozen gameplay
@@ -100,10 +102,8 @@ export does not forward detailed core validation errors.
 
 ## Building locally
 
-**The SDK and Lab pin `5f0edbb` is unpublished.** It is a local commit in the sibling
-`../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
-it must already have the revision cached or be configured to fetch it from
-that checkout. A fresh fetch from the public URL alone is insufficient.
+Cargo fetches the pinned [SDK and Lab revision](https://github.com/nchapman/retroflux/commit/5f0edbb64e400f819bf04ff0456f3364cce81fd8)
+from GitHub.
 The [Lab wrapper](tools/lab.sh) builds
 and caches it on first use unless `RETROFLUX_LAB` selects a trusted executable.
 
