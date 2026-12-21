@@ -335,14 +335,19 @@ fn register_reads_dispatch_before_the_wait_unless_the_device_catches_up() {
         (0x8c22_0000, 0x1f80_1800, 24, 7),
         (0x8c22_0000, 0x1f80_1824, 1, 7),   // MDEC
         (0x9422_0000, 0x1f80_1dae, 16, 23), // SPU
-        (0x9422_0000, 0x1f80_1044, 1, 8),   // serial
+        (0x8c22_0000, 0x1f80_1c00, 36, 43),
+        (0x9422_0000, 0x1f80_1044, 1, 8), // serial
     ] {
-        let mut cpu = Cpu::default();
-        let mut bus = Memory::bios(&[op]);
-        cpu.gpr[1] = address;
-        cpu.step(&mut bus);
-        assert_eq!(bus.synchronized, Some(dispatch), "{address:#x}");
-        assert_eq!(cpu.cycles(), 9 + cost);
+        for steal in [0, 200] {
+            let mut cpu = Cpu::default();
+            let mut bus = Memory::bios(&[op]);
+            cpu.set_dma_cycle_steal(steal);
+            cpu.gpr[1] = address;
+            cpu.step(&mut bus);
+            let dma = u64::from(steal);
+            assert_eq!(bus.synchronized, Some(dispatch + dma), "{address:#x}");
+            assert_eq!(cpu.cycles(), 9 + dma + cost, "{address:#x}");
+        }
     }
 }
 

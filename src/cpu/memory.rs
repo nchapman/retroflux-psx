@@ -199,20 +199,23 @@ impl Cpu {
             if !consecutive {
                 self.cycles += 2;
             }
-            self.dma_steal + wait(address, width) + tail
+            let device_wait = wait(address, width);
+            let latency = self.dma_steal + device_wait + tail;
+            let arrival = self.cycles + u64::from(self.dma_steal);
+            self.cycles += u64::from(latency);
+            if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
+                // Only SPU and serial catch up through the register wait.
+                // The load-use tail never advances the device at dispatch.
+                let dispatch = match address {
+                    0x1f80_1040..=0x1f80_105f | 0x1f80_1c00..=0x1f80_1fff => {
+                        arrival + u64::from(device_wait)
+                    }
+                    _ => arrival,
+                };
+                bus.synchronize(dispatch);
+            }
+            latency
         };
-        self.cycles += u64::from(latency);
-        if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
-            // The final load-use delay follows the device's own read strobe.
-            let strobe = self.cycles - u64::from(tail);
-            // Dispatch before the register wait. Only SPU and serial reads
-            // catch up through the wait; timers add their last clock locally.
-            let dispatch = match address {
-                0x1f80_1040..=0x1f80_105f | 0x1f80_1c00..=0x1f80_1fff => strobe,
-                _ => strobe - u64::from(wait(address, width)),
-            };
-            bus.synchronize(dispatch);
-        }
         let value = if address == BIU {
             self.cache.control
         } else {
