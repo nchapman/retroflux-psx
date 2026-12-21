@@ -28,7 +28,6 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 }
 
 use bus::BIOS_NAME;
-use media::DiscImage;
 use retroflux_sdk::{
     AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
     FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
@@ -108,15 +107,20 @@ fn mode(width: u32, height: u32, clocks: u32, interlaced: bool) -> AvInfo {
     }
 }
 
-/// One disc and console, shared by the native SDK and libretro export.
+/// One mounted set and console, shared by the native SDK and libretro export.
 pub struct Core {
     system: System,
     av: AvInfo,
+    // UI state only. Restoring a checkpoint changes the drive, not the menu.
+    disc_setting: Option<u8>,
+    disc_notice: Option<&'static str>,
 }
 
 impl Core {
-    /// Returns the mounted disc identity used by snapshots and suitable for
-    /// keying per-disc host saves. Keep different card layouts separate.
+    /// Returns the mounted set identity used by snapshots and suitable for
+    /// keying host saves. Keep different card layouts separate. An M3U binds
+    /// every image in playlist order, independent of which disc is inserted.
+    /// A single image keeps its original identity.
     ///
     /// For CUE media this covers the sheet and every referenced sibling BIN.
     /// The SDK recording ID covers only the selected file; use it for recordings
@@ -124,11 +128,32 @@ impl Core {
     pub fn disc_id(&self) -> [u8; 32] {
         self.system.disc_id()
     }
+
+    /// Number of images available without reloading the console.
+    pub fn disc_count(&self) -> usize {
+        self.system.disc_count()
+    }
+
+    /// One-based image number, or `None` while the tray is open.
+    pub fn inserted_disc(&self) -> Option<u8> {
+        (!self.system.tray_open()).then(|| self.system.disc_number())
+    }
 }
 
 const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
+const DISC: &str = "retroflux_psx_disc";
+
+fn disc_setting(value: &str) -> Result<Option<u8>, CoreError> {
+    match value {
+        "open" => Ok(None),
+        _ => match value.parse() {
+            Ok(number @ 1..=8) => Ok(Some(number)),
+            _ => Err("expected open or an M3U disc number from 1 to 8".into()),
+        },
+    }
+}
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
@@ -157,6 +182,12 @@ impl Emulator for Core {
             default: "disabled",
             values: &["disabled", "enabled"],
         },
+        CoreOption {
+            key: DISC,
+            description: "M3U disc (open tray before changing)",
+            default: "1",
+            values: &["1", "open", "2", "3", "4", "5", "6", "7", "8"],
+        },
     ];
     const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[PAD1, PAD2, CARD2];
     const ATOMIC_RESTORE: bool = true;
@@ -164,7 +195,7 @@ impl Emulator for Core {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        extensions: &["chd", "cue", "bin"],
+        extensions: &["chd", "cue", "bin", "m3u"],
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         extensions: &["chd", "bin"],
         supports_no_content: false,
@@ -194,11 +225,13 @@ impl Emulator for Core {
     fn unserialize(&mut self, bytes: &[u8]) -> Result<(), CoreError> {
         // The SDK keeps its negotiated mode until the next frame callback.
         // The restored GPU, not the discarded future, supplies that frame's mode.
-        Ok(self.system.unserialize(bytes)?)
+        self.system.unserialize(bytes)?;
+        self.disc_notice = None;
+        Ok(())
     }
 
     fn load(_: Content<'_>) -> Result<Self, CoreError> {
-        Err("select a full-path .chd, .cue (macOS/Linux) or single-track .bin and supply scph5501.bin (US, 512 KiB) in the system directory".into())
+        Err("select a full-path .chd, .cue or .m3u (macOS/Linux) or single-track .bin and supply scph5501.bin (US, 512 KiB) in the system directory".into())
     }
 
     fn load_path(
@@ -209,16 +242,48 @@ impl Emulator for Core {
         let bios = firmware
             .get(BIOS_NAME)
             .ok_or("place scph5501.bin (US, 512 KiB) in the system directory")?;
-        let disc = DiscImage::from_content(content)
-            .map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
-        let mut system = System::load_configured(BIOS_NAME, bios, disc, socket2(options))?;
+        let discs =
+            media::open_set(content).map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
+        let mut system = System::load_configured(BIOS_NAME, bios, discs, socket2(options))?;
+        let setting = options
+            .iter()
+            .find(|(key, _)| *key == DISC)
+            .map_or("1", |(_, v)| *v);
+        let disc_setting = disc_setting(setting)?;
+        let mut disc_notice = None;
+        if let Some(number) = disc_setting {
+            system.boot_disc(number);
+            if system.disc_count() > 1 && system.disc_number() != number {
+                disc_notice = Some("Disc not in this playlist. Starting with disc 1.");
+            }
+        } else if system.disc_count() > 1 {
+            system.change_disc(None)?;
+        }
         system
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),
+            disc_setting,
+            disc_notice,
         })
+    }
+
+    fn set_option(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
+        if key != DISC {
+            return Err("unknown or startup-only PlayStation option".into());
+        }
+        let setting = disc_setting(value)?;
+        // The export repeats all settings on unrelated menu updates. A stale
+        // frontend value must not undo the tray restored by a save state.
+        if setting != self.disc_setting {
+            self.disc_setting = setting;
+            // An out-of-range selection is recoverable. Returning an error from
+            // a live option would terminate the SDK session and lose progress.
+            self.disc_notice = self.system.change_disc(setting).err();
+        }
+        Ok(())
     }
 
     fn av_info(&self) -> AvInfo {
@@ -238,6 +303,9 @@ impl Emulator for Core {
     }
 
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
+        if let Some(message) = self.disc_notice.take() {
+            frame.message(message, 180);
+        }
         // The frontend may restore or edit its stable battery buffer between calls.
         frame.copy_save_ram_into(self.system.card_mut())?;
         #[cfg(feature = "profile")]

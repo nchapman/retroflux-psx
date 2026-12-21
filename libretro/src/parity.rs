@@ -46,6 +46,7 @@ struct Output {
 thread_local! {
     static DIRECTORY: Cell<*const c_char> = const { Cell::new(ptr::null()) };
     static FRONTEND_AV: Cell<Option<sys::retro_system_av_info>> = const { Cell::new(None) };
+    static DISC: Cell<Option<&'static std::ffi::CStr>> = const { Cell::new(None) };
     static PAD: Cell<u16> = const { Cell::new(0) };
     static OUTPUT: RefCell<Output> = RefCell::default();
 }
@@ -54,6 +55,18 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
     // SAFETY: command-specific ABI payloads, borrowed for this callback only.
     unsafe {
         match cmd {
+            sys::RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE if DISC.get().is_some() => {
+                data.cast::<bool>().write(true);
+                true
+            }
+            sys::RETRO_ENVIRONMENT_GET_VARIABLE if DISC.get().is_some() => {
+                let var = &mut *data.cast::<sys::retro_variable>();
+                if std::ffi::CStr::from_ptr(var.key) != c"retroflux_psx_disc" {
+                    return false;
+                }
+                var.value = DISC.get().unwrap().as_ptr();
+                true
+            }
             sys::RETRO_ENVIRONMENT_GET_VARIABLE if controllers::ACTIVE.get() => {
                 let var = &mut *data.cast::<sys::retro_variable>();
                 match std::ffi::CStr::from_ptr(var.key).to_bytes() {
@@ -356,6 +369,48 @@ fn recorded_branches(
     Ok(())
 }
 
+fn playlist(path: &Path, bios: &[u8]) -> Result<(), CoreError> {
+    struct LoadedPlaylist;
+    impl Drop for LoadedPlaylist {
+        fn drop(&mut self) {
+            DISC.set(None);
+            // SAFETY: owner thread, outside the synchronous export calls.
+            unsafe { retro_unload_game() };
+        }
+    }
+    let mut host = load(path, bios)?;
+    let _loaded = LoadedPlaylist;
+    let initial = capture(&mut host)?;
+    let mut card = initial.card.clone();
+    card[8192] ^= 1;
+    set_card(&mut host, &card)?;
+    let change = |host: &mut TestHost<Core>, value: &'static std::ffi::CStr| {
+        DISC.set(Some(value));
+        host.session()
+            .set_option("retroflux_psx_disc", value.to_str().unwrap())
+    };
+    change(&mut host, c"open")?;
+    let open = step(&mut host, 1)?;
+    let empty = step(&mut host, 2)?;
+    change(&mut host, c"2")?;
+    let inserted = step(&mut host, 3)?;
+    let spinning = step(&mut host, 4)?;
+    host.reset()?;
+    // SAFETY: both sessions are loaded and no frame is in progress.
+    unsafe { retro_reset() };
+    let reset = capture(&mut host)?;
+    assert!(reset.native != initial.native && reset.card == card);
+    // The frontend keeps reporting disc 2 even after restoring the open tray.
+    replay(&mut host, 1, &open, &[empty])?;
+    replay(&mut host, 3, &inserted, &[spinning])?;
+    for n in 5..=75 {
+        advance(&mut host, n, 0)?;
+        OUTPUT.take();
+    }
+    assert!(capture(&mut host)?.card == card);
+    Ok(())
+}
+
 /// Set PSX_CHD and PSX_BIOS to absolute paths and run cargo test --release -p retroflux-psx-libretro -- --ignored
 #[test]
 #[ignore = "requires a local US CHD and pinned scph5501.bin"]
@@ -426,6 +481,9 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         // SAFETY: all snapshots are owned; the first game is no longer running.
         unsafe { retro_unload_game() };
         controllers::check(&path, &bios)?;
+        if let Some(list) = std::env::var_os("PSX_M3U") {
+            playlist(Path::new(&list), &bios)?;
+        }
         if let Some(recording) = std::env::var_os("PSX_RECORDING") {
             let mut gameplay = load(&path, &bios)?;
             recorded_branches(&mut gameplay, &path, Path::new(&recording))?;

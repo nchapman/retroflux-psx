@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fixed-width continuation. The enclosing machine binds the disc and version.
-use super::{Audio, CLOCK, Command, Data, Drive, END, Jitter, Motion, READY, Response};
+use super::{Audio, CLOCK, Command, Data, Drive, END, Jitter, Motion, Phase, READY, Response};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 use std::collections::VecDeque;
 
@@ -118,6 +118,8 @@ impl State for Drive {
         + 6
         + 1
         + Response::SIZE
+        + bool::SIZE
+        + u32::SIZE
         + 4
         + 5
         + 1
@@ -144,6 +146,8 @@ impl State for Drive {
         } else {
             w.bytes(&[0; 1 + Response::SIZE])?;
         }
+        w.write(&self.tray_open)?;
+        w.write(&self.startup_in)?;
         w.write(&self.changed)?;
         w.write(&self.mode)?;
         w.bytes(&self.filter)?;
@@ -186,6 +190,8 @@ impl State for Drive {
             mask: r.read()?,
             inhibit: r.read()?,
             pending: pending_response(r)?,
+            tray_open: r.read()?,
+            startup_in: r.read()?,
             changed: r.read()?,
             mode: r.read()?,
             filter: r.read()?,
@@ -237,6 +243,25 @@ impl Drive {
                 && (self.inhibit != 0 || (self.pending.is_none() && self.flags & 7 == 0)),
             "invalid CD IRQ timing",
         )?;
+        if !self.disc_ready() {
+            // Only Reset, ReadT and ReadTOC can reach phase two without
+            // media. In particular a forged GetID must not inspect the disc.
+            let command = &self.command;
+            check(
+                r,
+                self.startup_in <= CLOCK
+                    && matches!(self.motion, Motion::Stopped | Motion::Paused)
+                    && self.sector_in == 0
+                    && self.sectors_read == 0
+                    && self.pipe.is_empty()
+                    && self.header.is_none()
+                    && self.pending.is_none()
+                    && (command.phase != Phase::Second
+                        || command.delay == 0
+                        || matches!(command.op, 10 | 0x12 | 0x1e)),
+                "invalid CD state without ready media",
+            )?;
+        }
         // Allow lead-in, pause rewind, and scan overshoot beyond the maximum
         // 100-minute disc plus the controller's 300-sector lead-out grace.
         let head = -154..=450_311;

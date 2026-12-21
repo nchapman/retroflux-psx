@@ -12,15 +12,16 @@ and settings, not every game or hardware configuration.
 The default acceptance target is single-disc NTSC-U with full BIOS boot,
 an interpreter, stock clocks and disc speed, 1× software rendering, a digital
 pad on port 1, port 2 disconnected and one memory card in slot 1. DualShock
-and player 2 are opt-in playtest features on the development branch. Other
-regions, disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
+and player 2, along with multi-disc playlists, are opt-in playtest features
+on the development branch. Other regions and fast boot are out of scope. See [architecture](PLAN.md) and
 [acceptance requirements](ROADMAP.md).
 
 Loading requires both:
 
 - A full path to a self-contained CHD v5 CD image (raw Mode 2 and audio
   tracks), a raw single-track MODE2/2352 `.bin`, or, on macOS and Linux,
-  a `.cue` with sibling BIN files. No byte-backed or no-content launch.
+  a `.cue` with sibling BIN files or an `.m3u` playlist of supported images.
+  No byte-backed or no-content launch.
 - The pinned US `scph5501.bin` (512 KiB, checked by name, size and BLAKE3).
   Supply it separately to the SDK or in the libretro system directory.
 
@@ -72,7 +73,7 @@ file and may truncate, pad or overwrite it. Before changing the card option:
 3. To switch back, close the frontend, disable slot 2 and reselect the
    original save directory. Changes made in the new profile stay there.
 
-Development snapshots use version 7 and require the same pad types and card
+Development snapshots use version 8 and require the same pad types and card
 settings. Earlier snapshots, including version 6 from 0.2.0, are incompatible.
 Snapshot restore never restores the card contents. Save and restore the
 matching host buffer separately.
@@ -81,6 +82,36 @@ The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/be
 with DTR asserted, control bit `0x2000` selects the second socket. Switching
 sockets cancels the old ACK and any uncommitted sector write. Neither
 socket 2 nor DualShock is part of the frozen gameplay claim.
+
+## Multi-disc games (playtesting only)
+
+On macOS and Linux, open the **playlist**, not an individual disc. Use a
+UTF-8 `.m3u` (≤128 KiB) listing 1–8 images in order, one per line:
+
+```text
+Disc 1.chd
+Disc 2.chd
+```
+
+Blank lines and `#` comments are ignored. Use files in the playlist directory
+or its subdirectories. A single leading `/` means the playlist directory,
+not the filesystem root. No `..`, links, URLs or nested playlists. All images
+must load before boot. Use a CUE for each multi-track image.
+
+For two or more images, use the **M3U disc** core option (SDK key
+`retroflux_psx_disc`), not the frontend's disk-control menu. It defaults to
+`1`. At a swap prompt:
+
+1. Select `open` and resume so the game sees the open tray.
+2. Select the one-based disc number and resume. Allow one emulated second
+   for spin-up. Changing discs without opening first leaves the drive alone.
+
+The set shares one host save buffer. Keep launching the same playlist;
+opening an image directly may select a different save. Snapshots require the
+same images in the same order and restore the tray, selection and motor timer.
+The frontend menu may still show its last setting after restore. If necessary,
+cycle away and back to issue a new command. The stock replay suite does not
+exercise an in-game disc change.
 
 ## Playtesting and diagnosing load failures
 

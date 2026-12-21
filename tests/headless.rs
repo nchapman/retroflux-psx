@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 #[test]
 fn requires_a_full_path_disc() {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert_eq!(Core::INFO.extensions, ["chd", "cue", "bin"]);
+    assert_eq!(Core::INFO.extensions, ["chd", "cue", "bin", "m3u"]);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert_eq!(Core::INFO.extensions, ["chd", "bin"]);
     let error = Core::load(Content::None).err().unwrap().to_string();
-    for hint in [".cue", ".bin", ".chd", BIOS_NAME, "512 KiB"] {
+    for hint in [".cue", ".bin", ".chd", ".m3u", BIOS_NAME, "512 KiB"] {
         assert!(error.contains(hint), "{error}");
     }
     assert!(Core::load(Content::Bytes(b"MComprHD")).is_err());

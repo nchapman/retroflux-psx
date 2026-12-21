@@ -19,10 +19,13 @@ change the reference pins to make an enhancement pass.
 
 ## Multi-disc games
 
-- [ ] Load bounded M3U playlists and expose tray and disc selection to both hosts.
-- [ ] Model lid changes, no-disc responses, spin-up and disc handoff.
-- [ ] Share saves across a set. Bind states to the set, active disc and tray.
-- [ ] Replay a real disc transition and restore on either side of it.
+- [x] Load bounded M3U playlists and expose tray and disc selection to both hosts.
+- [x] Model lid changes, no-disc responses, spin-up and disc handoff.
+- [x] Share saves across a set. Bind states to the set, active disc and tray.
+- [x] Cross-restore an open tray and disc 2 spin-up on both hosts during boot
+  with a real two-disc playlist (`PSX_M3U` in the private export test).
+- [ ] Replay an in-game disc prompt against the reference and restore on
+  either side of the handoff.
 
 ## International compatibility
 

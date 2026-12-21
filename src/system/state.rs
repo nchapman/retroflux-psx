@@ -5,9 +5,9 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 7;
+const VERSION: u16 = 8;
 const DIGEST: usize = 32;
-const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
+const HEADER: usize = PROFILE.len() + 2 + 1 + 2 * DIGEST;
 
 fn invalid(reason: &'static str) -> Error {
     Error::new(0, Kind::Invariant(reason))
@@ -30,10 +30,6 @@ impl System {
         + Drive::SIZE
         + DIGEST;
 
-    pub(crate) fn disc_id(&self) -> [u8; 32] {
-        self.bus.disc.as_ref().map_or([0; 32], |d| d.identity())
-    }
-
     /// Encode the machine without the host-owned memory card.
     ///
     /// # Errors
@@ -48,6 +44,7 @@ impl System {
         let d = &bus.devices;
         w.bytes(PROFILE)?;
         w.version(VERSION)?;
+        w.write(&bus.selected)?;
         w.bytes(d.memory.firmware_id().as_bytes())?;
         w.bytes(&self.disc_id())?;
         d.memory.snapshot().encode(&mut w)?;
@@ -84,6 +81,10 @@ impl System {
             return Err(invalid("wrong system configuration"));
         }
         r.version(VERSION)?;
+        let selected = r.read::<u8>()?;
+        if usize::from(selected) >= self.bus.discs.len().max(1) {
+            return Err(invalid("disc index outside mounted set"));
+        }
         if r.bytes(DIGEST)? != self.bus.devices.memory.firmware_id().as_bytes()
             || r.bytes(DIGEST)? != self.disc_id()
         {
@@ -102,6 +103,9 @@ impl System {
         let mdec = r.read::<Mdec>()?;
         let cd = r.read::<Drive>()?;
         r.finish()?;
+        if cd.tray_open() && self.bus.discs.len() < 2 {
+            return Err(invalid("open tray requires a disc set"));
+        }
         if dma_elapsed >= dma.next_event_in() {
             return Err(invalid("overdue DMA event"));
         }
@@ -129,6 +133,9 @@ impl System {
         bus.devices.gpu = gpu;
         bus.devices.spu = spu;
         bus.devices.mdec = mdec;
+        // The decoded drive already contains the tray/seek timers. Re-inserting
+        // through the live control path would restart spin-up and raise an IRQ.
+        bus.selected = selected;
         bus.devices.cd = cd;
         Ok(())
     }
@@ -169,10 +176,12 @@ mod tests {
                 content_id,
             })?;
             let mut system = System::from_memory(Memory::with_program(&[]));
-            system.bus.disc = Some(disc);
+            system.bus.discs.push(disc);
             let mut core = Core {
                 system,
                 av: mode(320, 240, 2560, true),
+                disc_setting: Some(1),
+                disc_notice: None,
             };
             let id = core.disc_id();
             core.reset();
@@ -200,6 +209,8 @@ mod tests {
             Core {
                 system,
                 av: mode(320, 240, 2560, true),
+                disc_setting: Some(1),
+                disc_notice: None,
             }
         };
         let pad = (PAD2, "enabled");
@@ -277,6 +288,7 @@ mod tests {
         let irq = HEADER + MemoryState::SIZE + Cpu::SIZE;
         for (offset, bit) in [
             (PROFILE.len(), 1),
+            (PROFILE.len() + 2, 1),
             (HEADER - DIGEST, 1),
             (HEADER - 2 * DIGEST, 1),
             (irq, 8),

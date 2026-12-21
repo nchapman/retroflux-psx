@@ -6,7 +6,8 @@
 //! Power on with verified media already mounted. Advance before bus accesses,
 //! sample the IRQ line after events and writes, and pull one audio sample per
 //! SPU tick **after** coincident CD events. A clone retains all continuation
-//! state but no media handles. The caller must keep the same disc mounted.
+//! state but no media handles. The caller can change the selected disc only
+//! while the tray is open; the drive does not access it until spin-up ends.
 //!
 //! The bus mirrors these four registers through 0x1f80180f. Beetle performs
 //! one byte operation even on wider accesses, with read waits of 6, 12 or 24
@@ -159,6 +160,8 @@ pub struct Drive {
     mask: u8,
     inhibit: u32,
     pending: Option<(u8, Response)>,
+    tray_open: bool,
+    startup_in: u32,
     changed: bool,
     mode: u8,
     filter: [u8; 2],
@@ -196,6 +199,8 @@ impl Default for Drive {
             mask: 0,
             inhibit: 0,
             pending: None,
+            tray_open: false,
+            startup_in: 0,
             changed: true,
             mode: 0x20,
             filter: [0; 2],
@@ -231,6 +236,44 @@ impl Default for Drive {
 }
 
 impl Drive {
+    pub(crate) fn tray_open(&self) -> bool {
+        self.tray_open
+    }
+
+    /// Apply a lid edge at the current clock. Beetle's DMForceStop cancels
+    /// queued sector reports, not the latched IRQ, DMA bytes or decoded audio.
+    pub(crate) fn set_tray_open(&mut self, open: bool) {
+        if open == self.tray_open {
+            return;
+        }
+        self.tray_open = open;
+        self.header = None;
+        if open {
+            if !matches!(self.motion, Motion::Paused | Motion::Stopped)
+                || self.command.phase == Phase::Second
+            {
+                self.command.op = 0;
+                self.command.phase = Phase::Start;
+                self.command.count = 0;
+                self.command.delay = 0;
+            }
+            // DMForceStop leaves an earlier insertion timer running. It
+            // may still set the motor bit, but cannot make an open tray ready.
+            self.sector_in = 0;
+            self.motion = Motion::Stopped;
+            self.failed = true;
+            self.pending = None;
+            self.clear_pipe();
+        } else {
+            self.startup_in = CLOCK;
+            self.changed = true;
+        }
+    }
+
+    fn disc_ready(&self) -> bool {
+        !self.tray_open && self.startup_in == 0
+    }
+
     /// Level of the CD interrupt output (I_STAT bit 2 source).
     pub fn irq(&self) -> bool {
         self.flags & self.mask & 31 != 0
@@ -248,7 +291,9 @@ impl Drive {
         } else {
             0
         };
-        crate::earliest_countdown(self.command.delay, self.sector_in, ready)
+        // The optics cannot have a sector scheduled during spin-up.
+        let mechanical = self.startup_in.max(self.sector_in);
+        crate::earliest_countdown(self.command.delay, mechanical, ready)
     }
 
     /// Run elapsed CPU clocks, preserving the order of simultaneous events.
@@ -272,6 +317,14 @@ impl Drive {
     #[inline]
     pub(crate) fn advance_step(&mut self, step: u32, disc: &mut impl Disc) -> io::Result<()> {
         debug_assert!(self.next_event().is_none_or(|n| step <= n));
+        if self.startup_in != 0 {
+            self.startup_in -= step;
+            if self.startup_in == 0 {
+                self.target = self.lba;
+                self.logical = false;
+                self.motion = Motion::Paused;
+            }
+        }
         if self.flags & 15 == 0
             && (self.inhibit != 0 || self.sector_in != 0 || self.command.delay != 0)
         {
@@ -367,6 +420,8 @@ impl Drive {
                     let mut reset = Self {
                         jitter: self.jitter,
                         logical: self.logical,
+                        tray_open: self.tray_open,
+                        startup_in: self.startup_in,
                         ..Self::default()
                     };
                     reset.data.sector = self.data.sector;
@@ -400,7 +455,7 @@ impl Drive {
             Motion::Paused | Motion::Standby => 2,
             _ => 0x42,
         };
-        state | (u8::from(changed) << 4)
+        state | (u8::from(self.tray_open || changed) << 4)
     }
 
     fn respond(&mut self, irq: u8, bytes: &[u8]) {

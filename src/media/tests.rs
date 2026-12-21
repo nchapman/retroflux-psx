@@ -1,6 +1,9 @@
 use super::*;
 use std::io::{Cursor, Write};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod playlist;
+
 const HUNK: usize = FRAME_BYTES as usize * 4;
 const DATA: &str = "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:5";
 const AUDIO: &str =
@@ -177,8 +180,7 @@ fn short_reads_never_publish_a_partial_or_stale_hunk() {
     assert_eq!(disc.read_sector(0).unwrap(), first);
 }
 
-#[test]
-fn cd_zlib_map_and_hunk_checksums_are_verified() {
+fn compressed_fixture() -> Vec<u8> {
     let mut bytes = fixture(&[&DATA.replace("FRAMES:5", "FRAMES:4")], 1);
     bytes[16..20].copy_from_slice(b"cdzl");
     // Single-entry Huffman map: 16 four-bit codes, codec zero, 37 bytes
@@ -192,6 +194,12 @@ fn cd_zlib_map_and_hunk_checksums_are_verified() {
         0, 0, 27, 237, 193, 49, 1, 0, 0, 0, 194, 160, 158, 235, 31, 196, 24, 62, 64, 1, 0, 0, 0, 0,
         0, 0, 0, 0, 124, 12, 99, 96, 24, 5, 3, 9, 0,
     ]);
+    bytes
+}
+
+#[test]
+fn cd_zlib_map_and_hunk_checksums_are_verified() {
+    let mut bytes = compressed_fixture();
     let mut disc = ChdDisc::from_reader(Cursor::new(&bytes)).unwrap();
     assert_eq!(disc.read_sector(3).unwrap().bytes, [b'Z'; SECTOR_BYTES]);
     bytes[530] ^= 1;

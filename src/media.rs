@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Read-only CHD and BIN/CUE media. Track addressing, four-frame padding and CD-DA byte
+//! Read-only CHD, BIN/CUE and M3U media. Track addressing, four-frame padding and CD-DA byte
 //! order follow Mednafen/Beetle PSX `mednafen/cdrom/CDAccess_CHD.c` at
 //! `0e58788ab10521f18a96c5b0a956589044a7c6c1` (Mednafen and libretro contributors).
 //! The drive, not this cache, owns guest time and decides how to play gaps.
 
 mod layout;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod playlist;
 mod raw;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod siblings;
 pub use raw::DiscImage;
 #[cfg(test)]
 mod tests;
@@ -14,6 +18,31 @@ use chd::Chd;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Open one disc or a nonempty M3U in playlist order. No partial sets.
+pub(crate) fn open_set(content: retroflux_sdk::PathContent) -> io::Result<Vec<DiscImage>> {
+    // A missing descriptor path must not prevent self-contained CHD/BIN loads.
+    // Never infer a playlist by retrying a failed disc or CUE parse as text.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Ok(path) = siblings::path(&content.file)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"))
+    {
+        return playlist::open(content, &path);
+    }
+    let disc = DiscImage::from_content(content);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let disc = disc
+        .map_err(|e| io::Error::new(e.kind(), format!("{e}; M3U and CUE require macOS or Linux")));
+    Ok(vec![validated(disc?)?])
+}
+
+fn validated(mut disc: DiscImage) -> io::Result<DiscImage> {
+    disc.read_sector(0)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot read PlayStation sector 0: {e}")))?;
+    Ok(disc)
+}
 
 /// Bytes in one raw sector, excluding the 96 subchannel bytes.
 pub const SECTOR_BYTES: usize = 2352;
@@ -108,15 +137,8 @@ impl<R: Read + Seek> ChdDisc<R> {
             return Err(invalid("CHD exceeds the maximum container size"));
         }
         source.rewind()?;
-        // retroflux-recording::content_id(Some(reader)): distinguish content
-        // from no content, then hash every container byte, not the CHD SHA-1.
-        let mut hash = blake3::Hasher::new();
-        hash.update(&[1])
-            .update_reader(source.by_ref().take(byte_len))?;
-        if hash.count() - 1 != byte_len {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        Self::mount(source, byte_len, *hash.finalize().as_bytes())
+        let identity = content_id(&mut source, byte_len)?;
+        Self::mount(source, byte_len, identity)
     }
 
     fn mount(mut source: R, byte_len: u64, identity: [u8; 32]) -> io::Result<Self> {
@@ -216,6 +238,21 @@ fn sector(track: Track, lba: u32, bytes: [u8; SECTOR_BYTES]) -> Sector {
         kind: track.kind,
         bytes,
     }
+}
+
+// Match retroflux-recording::content_id(Some(reader)): hash the marker and
+// all bytes on the retained handle, including any trailing container data.
+fn content_id(source: &mut impl Read, size: u64) -> io::Result<[u8; 32]> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[1])
+        .update_reader(source.by_ref().take(size))?;
+    if hash.count() - 1 != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if source.read(&mut [0])? != 0 {
+        return Err(invalid("disc length changed during load"));
+    }
+    Ok(*hash.finalize().as_bytes())
 }
 
 fn invalid(message: &'static str) -> io::Error {

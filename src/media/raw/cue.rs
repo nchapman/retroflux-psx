@@ -2,13 +2,11 @@
 //! FILE boundaries reset offsets; INDEX 00 occupies file space, PREGAP does not.
 //! See Beetle PSX 0e58788, mednafen/cdrom/CDAccess_Image.c, CUE layout fixup.
 
-mod siblings;
-
 use super::{Raw, SectorType, Track, frame_count, invalid, layout, mode_two};
+use crate::media::siblings;
 use retroflux_sdk::PathContent;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-
-const MAX_SHEET: u64 = 128 * 1024;
 
 struct Entry<'a> {
     file: Option<&'a str>,
@@ -139,21 +137,26 @@ fn parse(text: &str) -> io::Result<Vec<Entry<'_>>> {
     Ok(entries)
 }
 
-pub(super) fn mount(mut content: PathContent) -> io::Result<Raw> {
-    let dir = siblings::directory(&content.file)?;
-    if content.size > MAX_SHEET {
-        return Err(invalid("CUE exceeds 128 KiB"));
+pub(super) fn mount(content: PathContent) -> io::Result<Raw> {
+    let path = siblings::path(&content.file).map_err(|_| {
+        invalid("cannot locate CUE/M3U directory from file handle; use a self-contained CHD")
+    })?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+    {
+        return Err(invalid(
+            "expected CHD v5 or a raw MODE2/2352 BIN with sector sync; select the local .cue for audio or multi-track images",
+        ));
     }
-    content.file.rewind()?;
-    let mut bytes = vec![0; content.size as usize];
-    content.file.read_exact(&mut bytes)?;
-    let mut sheet = blake3::Hasher::new();
-    sheet.update(&[1]).update(&bytes);
-    if *sheet.finalize().as_bytes() != content.content_id {
-        return Err(invalid("CUE changed during load"));
-    }
-    let entries =
-        parse(std::str::from_utf8(&bytes).map_err(|_| invalid("save the CUE as UTF-8"))?)?;
+    let dir = siblings::directory(&content.file, &path)?;
+    let id = content.content_id;
+    let text = siblings::verified_text(content, "CUE")?;
+    mount_in(&dir, &text, &id)
+}
+
+pub(super) fn mount_in(dir: &File, text: &str, id: &[u8; 32]) -> io::Result<Raw> {
+    let entries = parse(text)?;
     let mut raw = Raw {
         files: Vec::new(),
         file_indices: Vec::new(),
@@ -163,7 +166,7 @@ pub(super) fn mount(mut content: PathContent) -> io::Result<Raw> {
     };
     // Length prefixes distinguish different FILE boundaries over the same bytes.
     let mut hash = blake3::Hasher::new();
-    hash.update(b"PSX-CUE-v1\0").update(&content.content_id);
+    hash.update(b"PSX-CUE-v1\0").update(id);
     let mut frames = 0;
     let mut total = 0;
     for (i, t) in entries.iter().enumerate() {
@@ -172,7 +175,7 @@ pub(super) fn mount(mut content: PathContent) -> io::Result<Raw> {
             if t.zero.unwrap_or(start) != 0 {
                 return Err(invalid("each BIN must start at 00:00:00"));
             }
-            let mut file = siblings::open(&dir, name).map_err(|e| {
+            let mut file = siblings::open(dir, name).map_err(|e| {
                 let message = format!(
                     "CUE track {:02}: check sibling BIN name and permissions (regular files only, no links): {e}",
                     i + 1

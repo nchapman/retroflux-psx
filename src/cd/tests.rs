@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::{Disc, Drive, Track, sector};
+use super::{CLOCK, Disc, Drive, Track, sector};
 use retroflux_state::{State, decode, encode};
 use std::io;
 
@@ -75,6 +75,26 @@ impl Disc for Image {
     }
 }
 
+// Even metadata belongs to the selected image, not to the empty drive.
+struct Unavailable;
+impl Disc for Unavailable {
+    fn track_count(&self) -> u8 {
+        panic!("TOC access before spin-up")
+    }
+    fn track(&self, _: u8) -> Track {
+        panic!("track access before spin-up")
+    }
+    fn lead_out_lba(&self) -> u32 {
+        panic!("lead-out access before spin-up")
+    }
+    fn disc_id(&self) -> Option<[u8; 4]> {
+        panic!("disc ID access before spin-up")
+    }
+    fn read_sector(&mut self, _: u32) -> io::Result<[u8; 2352]> {
+        panic!("sector access before spin-up")
+    }
+}
+
 fn issue(d: &mut Drive, op: u8, args: &[u8]) {
     d.write(0, 0);
     for &arg in args {
@@ -83,7 +103,7 @@ fn issue(d: &mut Drive, op: u8, args: &[u8]) {
     d.write(1, op);
     assert_ne!(d.read(0) & 128, 0);
 }
-fn receive(d: &mut Drive, image: &mut Image, irq: u8) -> Vec<u8> {
+fn receive(d: &mut Drive, image: &mut impl Disc, irq: u8) -> Vec<u8> {
     d.write(0, 1);
     for _ in 0..256 {
         if d.read(3) & 15 != 0 {
@@ -136,6 +156,166 @@ fn boot_reset_waits_for_motor_and_identifies_disc() {
     assert_eq!(receive(&mut d, &mut image, 3), [2, 1, 2]);
     issue(&mut d, 0x14, &[0]);
     assert_eq!(receive(&mut d, &mut image, 3), [2, 2, 2]);
+}
+
+#[test]
+fn open_tray_keeps_shell_bit_and_rejects_disc_commands_before_media_access() {
+    let mut d = Drive::default();
+    assert!(!d.tray_open());
+    d.set_tray_open(true);
+    d.write(0, 1);
+    d.write(3, 0x80); // interface reset cannot close the tray
+    d = restored(&d);
+    assert!(d.tray_open());
+    for _ in 0..2 {
+        issue(&mut d, 1, &[]);
+        assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    }
+    for op in (3..=9).chain([0x10, 0x11, 0x13, 0x14, 0x15, 0x16, 0x1a, 0x1b]) {
+        let args = if op == 0x14 { &[0xff][..] } else { &[] };
+        issue(&mut d, op, args);
+        assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x11, 0x80]);
+    }
+    issue(&mut d, 0x14, &[]); // argument count is checked before presence
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x11, 0x20]);
+    issue(&mut d, 10, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    d.advance(69_999, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), Some(1));
+    assert_eq!(receive(&mut d, &mut Unavailable, 2), [0x10]);
+    issue(&mut d, 0x1e, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x10, 0x11, 0x80]);
+    d = restored(&d);
+    d.advance(25_999, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), Some(1));
+    assert_eq!(receive(&mut d, &mut Unavailable, 2), [0x10]);
+}
+
+#[test]
+fn eject_aborts_read_and_queued_irq_but_preserves_latched_irq_and_dma() {
+    let mut d = Drive::default();
+    let mut first = Image::default();
+    d.write(0, 1);
+    d.write(2, 0x1f);
+    issue(&mut d, 6, &[]);
+    d.advance(35_400_000, &mut first).unwrap();
+    assert_eq!(first.reads, [0, 1, 2]);
+    d.write(3, 128);
+    assert_eq!(d.dma_read().to_le_bytes(), [0, 2, 0, 2]);
+    issue(&mut d, 1, &[]); // also abort a command in reception during ReadN
+    d.set_tray_open(true);
+    assert_eq!(d.peek(0) & 128, 0);
+    assert!(d.irq());
+    assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    d.advance(CLOCK, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), None);
+    assert!(!d.irq());
+    d = restored(&d);
+    assert_eq!(d.dma_read(), 0);
+    assert_eq!(d.dma_read(), 0);
+    assert_eq!(d.dma_read().to_le_bytes(), [0, 1, 2, 3]);
+    d.write(3, 0);
+
+    issue(&mut d, 2, &[0, 2, 0x16]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    d.set_tray_open(false);
+    issue(&mut d, 6, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x11, 0x80]);
+    issue(&mut d, 0x1a, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [1, 0x80]);
+    d.advance(CLOCK, &mut Unavailable).unwrap();
+    assert!(!d.irq());
+    assert_eq!(d.next_event(), None);
+    let mut second = Image {
+        xa: true,
+        ..Image::default()
+    };
+    issue(&mut d, 6, &[]);
+    assert_eq!(receive(&mut d, &mut second, 3), [2]);
+    assert_eq!(receive(&mut d, &mut second, 1), [0x22]);
+    assert_eq!(second.reads, [16, 17, 18]);
+    d.write(3, 128);
+    assert_eq!(d.dma_read().to_le_bytes(), [0, 2, 0x16, 2]);
+    assert_eq!(d.dma_read().to_le_bytes(), [3, 7, 0x64, 1]);
+}
+
+#[test]
+fn eject_drains_decoded_audio_without_fetching_another_sector() {
+    let mut d = Drive::default();
+    let mut image = Image::default();
+    issue(&mut d, 3, &[2]);
+    receive(&mut d, &mut image, 3);
+    while image.reads.len() < 3 {
+        d.advance(d.next_event().unwrap(), &mut image).unwrap();
+    }
+    assert_eq!(d.audio_sample(), [1000, -100]);
+    d.set_tray_open(true);
+    d = restored(&d);
+    for i in 1..588 {
+        d.advance(768, &mut Unavailable).unwrap();
+        assert_eq!(d.audio_sample(), [1000 + i, -100]);
+    }
+    assert_eq!(d.audio_sample(), [0; 2]);
+    assert_eq!(d.next_event(), None);
+}
+
+#[test]
+fn insertion_deadline_precedes_coincident_command_and_survives_restore() {
+    let mut d = Drive::default();
+    d.set_tray_open(true);
+    d.set_tray_open(false);
+    assert_eq!(d.next_event(), Some(CLOCK));
+    d.advance(CLOCK - 21_952, &mut Unavailable).unwrap();
+    d.set_tray_open(false); // idempotent
+    d.write(0, 1);
+    d.write(3, 0x80); // soft reset preserves remaining startup time
+    assert_eq!(d.next_event(), Some(21_952));
+    issue(&mut d, 0x13, &[]);
+    let mut branch = restored(&d);
+    d.advance(21_951, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), Some(1));
+    let mut image = Image::default();
+    d.advance(1, &mut image).unwrap();
+    branch.advance(21_952, &mut image).unwrap();
+    assert_eq!(checkpoint(&d), checkpoint(&branch));
+    assert_eq!(receive(&mut d, &mut image, 3), [0x12, 1, 2]);
+    issue(&mut d, 1, &[]);
+    assert_eq!(receive(&mut d, &mut image, 3), [2]);
+    assert!(image.reads.is_empty());
+}
+
+#[test]
+fn reopening_during_spinup_never_grants_media_access() {
+    let mut d = Drive::default();
+    d.set_tray_open(true);
+    d.set_tray_open(false);
+    d.advance(CLOCK - 1, &mut Unavailable).unwrap();
+    d.set_tray_open(true);
+    d = restored(&d);
+    // Beetle leaves the motor timer running but still checks the open lid.
+    assert_eq!(d.next_event(), Some(1));
+    d.advance(1, &mut Unavailable).unwrap();
+    issue(&mut d, 0x1a, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x13, 0x80]);
+    d.advance(2000, &mut Unavailable).unwrap();
+    d.set_tray_open(false);
+    assert_eq!(d.next_event(), Some(CLOCK));
+}
+
+#[test]
+fn eject_preserves_initial_command_while_idle_but_aborts_second_phase() {
+    let mut d = Drive::default();
+    let mut image = Image::default();
+    issue(&mut d, 0x1a, &[]);
+    d.advance(13_452, &mut image).unwrap();
+    let mut early = d.clone();
+    early.set_tray_open(true);
+    assert_eq!(receive(&mut early, &mut Unavailable, 5), [0x11, 0x80]);
+    assert_eq!(receive(&mut d, &mut image, 3), [0x10]);
+    d.set_tray_open(true);
+    d.advance(CLOCK, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), None);
+    assert_eq!(d.peek(0) & 32, 0);
 }
 
 #[test]
@@ -380,7 +560,8 @@ fn checkpoint_rejects_bad_tags_cursors_and_padding() {
     use super::{Audio, Command, Jitter, Response};
     let original = checkpoint(&Drive::default());
     let result = 1 + Command::SIZE + Jitter::SIZE;
-    let motion = result + Response::SIZE + 6 + 1 + Response::SIZE + 4;
+    let tray = result + Response::SIZE + 6 + 1 + Response::SIZE;
+    let motion = tray + 1 + u32::SIZE + 4;
     let pipe = motion + 5 + 1 + 5 * 4;
     let audio = Drive::SIZE - 10 - Audio::SIZE;
     for (offset, value) in [
@@ -388,6 +569,8 @@ fn checkpoint_rejects_bad_tags_cursors_and_padding() {
         (6, 4),   // command phase
         (26, 33), // received argument count
         (result + 17, 16),
+        (tray, 2),
+        (tray + 4, 3), // startup > one second
         (motion, 8),
         (motion, 3), // seek with no deadline
         (pipe, 3),
@@ -402,6 +585,21 @@ fn checkpoint_rejects_bad_tags_cursors_and_padding() {
         assert!(decode::<Drive>(&bytes).is_err(), "accepted byte {offset}");
     }
     assert!(decode::<Drive>(&original[1..]).is_err());
+}
+
+#[test]
+fn checkpoint_rejects_media_access_without_ready_disc() {
+    for op in [6, 0x1a] {
+        let mut d = Drive::default();
+        issue(&mut d, op, &[]);
+        receive(&mut d, &mut Image::default(), 3);
+        // A scheduled sector or GetID completion must not survive eject.
+        d.tray_open = true;
+        assert!(decode::<Drive>(&checkpoint(&d)).is_err());
+        d.tray_open = false;
+        d.startup_in = CLOCK;
+        assert!(decode::<Drive>(&checkpoint(&d)).is_err());
+    }
 }
 
 #[test]

@@ -138,6 +138,9 @@ impl Drive {
                 self.location = lba(args);
                 self.dirty = true;
             }
+            3..=9 | 0x10 | 0x11 | 0x13..=0x16 | 0x1a | 0x1b if !self.disc_ready() => {
+                return self.error(0x80);
+            }
             6 | 0x1b if disc.disc_id().is_none() => return self.error(0x40),
             7 if self.motion != Motion::Stopped => return self.error(0x20),
             0x10 => {
@@ -219,6 +222,13 @@ impl Drive {
             }
             0x1e => {
                 self.header = None;
+                if !self.disc_ready() {
+                    // ReadTOC checks presence *after* writing its ACK. In the
+                    // release build INT5 replaces INT3 but appends its bytes.
+                    let error = self.status() | 1;
+                    self.respond(ERROR, &[status, error, 0x80]);
+                    return 26_000;
+                }
                 let delay = 30_000_000 + self.seek_time(0);
                 self.target = 0;
                 self.logical = false;
@@ -307,6 +317,10 @@ impl Drive {
         self.audio.muted = false;
         self.mode = 0x20;
         self.location = 0;
+        if !self.disc_ready() {
+            self.failed = false;
+            return 70_000;
+        }
         if self.motion.seeking() && self.after_seek == Motion::Paused && self.target == 0 {
             return 256;
         }

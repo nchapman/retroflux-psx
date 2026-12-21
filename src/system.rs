@@ -1,6 +1,7 @@
 //! Stock NTSC-U power-on, CPU bus and device deadlines.
 
 mod devices;
+mod discs;
 mod link;
 mod state;
 use crate::bus::{Interrupts, Memory, mask};
@@ -23,7 +24,8 @@ pub struct System {
 
 struct SystemBus {
     devices: Devices,
-    disc: Option<DiscImage>,
+    discs: Vec<DiscImage>,
+    selected: u8,
     interrupts: Interrupts,
     serial: FrontIo,
     link: link::Link,
@@ -58,7 +60,8 @@ impl System {
                 timers,
                 dma: Dma::default(),
                 dma_elapsed: 0,
-                disc: None,
+                discs: Vec::new(),
+                selected: 0,
             },
             audio: Vec::new(),
         }
@@ -69,21 +72,22 @@ impl System {
     /// # Errors
     /// Fails if firmware validation or initial media access fails.
     pub fn load(name: &str, bios: &[u8], disc: impl Into<DiscImage>) -> io::Result<Self> {
-        Self::load_configured(name, bios, disc.into(), Socket2::default())
+        let mut disc = disc.into();
+        disc.read_sector(0).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot read PlayStation sector 0: {e}"))
+        })?;
+        Self::load_configured(name, bios, vec![disc], Socket2::default())
     }
 
     pub(crate) fn load_configured(
         name: &str,
         bios: &[u8],
-        mut disc: DiscImage,
+        discs: Vec<DiscImage>,
         socket2: Socket2,
     ) -> io::Result<Self> {
         let mut system =
             Self::configured(Memory::new(name, bios).map_err(io::Error::other)?, socket2);
-        disc.read_sector(0).map_err(|e| {
-            io::Error::new(e.kind(), format!("cannot read PlayStation sector 0: {e}"))
-        })?;
-        system.bus.disc = Some(disc);
+        system.bus.discs = discs;
         Ok(system)
     }
 
@@ -97,8 +101,13 @@ impl System {
         bus.devices.gpu.reset();
         bus.devices.spu = Default::default();
         bus.devices.mdec = Default::default();
+        let open = bus.devices.cd.tray_open();
         bus.devices.cd = Default::default();
         bus.interrupts = Default::default();
+        if open {
+            bus.devices.cd.set_tray_open(true);
+            bus.interrupts.set(4, bus.devices.cd.irq());
+        }
         bus.serial.reset();
         bus.timers = Timers::default();
         bus.timers.set_vblank(true);
@@ -372,7 +381,7 @@ impl SystemBus {
                 self.interrupts.set(1, d.gpu.vblank());
             }
         }
-        if let Some(disc) = self.disc.as_mut() {
+        if let Some(disc) = self.discs.get_mut(usize::from(self.selected)) {
             d.cd.advance_step(step, disc)?;
         }
         d.spu.advance_with_cd(step, || d.cd.audio_sample());
@@ -858,7 +867,7 @@ mod tests {
     #[ignore = "requires PSX_DISC"]
     fn quiet_windows_stop_at_cd_and_preceding_sample_edges() {
         let mut machine = System::from_memory(Memory::with_program(&[]));
-        machine.bus.disc = Some(
+        machine.bus.discs.push(
             ChdDisc::open(std::env::var_os("PSX_DISC").unwrap())
                 .unwrap()
                 .into(),
@@ -877,7 +886,7 @@ mod tests {
                 // shifting the mixer or scan phase.
                 let cd = &mut bus.devices.cd;
                 cd.write(1, 1);
-                cd.advance(cd.next_event().unwrap() - edge, bus.disc.as_mut().unwrap())
+                cd.advance(cd.next_event().unwrap() - edge, &mut bus.discs[0])
                     .unwrap();
                 assert_eq!(cd.next_event(), Some(edge));
                 if batched {

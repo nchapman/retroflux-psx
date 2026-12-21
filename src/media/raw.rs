@@ -57,26 +57,50 @@ impl DiscImage {
         }
         if mode_two(&header) {
             let sectors = frame_count(content.size)?;
-            return Ok(Self(Backend::Raw(Raw {
-                files: vec![content.file],
-                file_indices: vec![0],
-                tracks: vec![Track {
-                    number: 1,
-                    kind: SectorType::Mode2Raw,
-                    start_lba: 0,
-                    sectors,
-                    pregap: 0,
-                    stored_pregap: false,
-                    file_start: 0,
-                }],
-                lead_out: sectors,
-                identity: content.content_id,
-            })));
+            return Ok(Self::single_bin(content.file, sectors, content.content_id));
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return cue::mount(content).map(|raw| Self(Backend::Raw(raw)));
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
+    }
+
+    fn single_bin(file: File, sectors: u32, identity: [u8; 32]) -> Self {
+        Self(Backend::Raw(Raw {
+            files: vec![file],
+            file_indices: vec![0],
+            tracks: vec![Track {
+                number: 1,
+                kind: SectorType::Mode2Raw,
+                start_lba: 0,
+                sectors,
+                pregap: 0,
+                stored_pregap: false,
+                file_start: 0,
+            }],
+            lead_out: sectors,
+            identity,
+        }))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn open_bin(mut file: File) -> io::Result<Self> {
+        let size = file.metadata()?.len();
+        let sectors = frame_count(size)?;
+        let mut header = [0; 16];
+        file.read_exact(&mut header)?;
+        if !mode_two(&header) {
+            return Err(invalid("expected a raw MODE2/2352 BIN with sector sync"));
+        }
+        file.rewind()?;
+        let id = super::content_id(&mut file, size)?;
+        Ok(Self::single_bin(file, sectors, id))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(super) fn open_cue(dir: &File, file: File) -> io::Result<Self> {
+        let (text, id) = super::siblings::text(file, "CUE")?;
+        cue::mount_in(dir, &text, &id).map(|raw| Self(Backend::Raw(raw)))
     }
 
     /// State binding, including the contents of every referenced BIN.
