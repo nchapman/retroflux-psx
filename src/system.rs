@@ -247,7 +247,18 @@ impl SystemBus {
     fn cpu_window(&self) -> u32 {
         let d = &self.devices;
         if d.gpu.fifo_empty() && self.dma.idle() && d.mdec.is_blocked() {
-            let window = self.device_deadline().min(d.gpu.scan_deadline());
+            // Preserve real timer edges, not the periodic service cap. With
+            // idle DMA and SPU IRQs off, audio can mix all due samples at once
+            // unless CD input can change. At a coincident edge CD runs first.
+            let mut window = self
+                .timers
+                .irq_deadline()
+                .min(self.serial_deadline())
+                .min(d.gpu.scan_deadline());
+            let cd = d.cd.next_event().unwrap_or(u32::MAX);
+            if d.spu.irq_enabled() || cd <= window {
+                window = window.min(d.spu.cycles_until_sample()).min(cd);
+            }
             if window < self.timers.quiet_limit() {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemQuietWindows, 1);
@@ -264,14 +275,19 @@ impl SystemBus {
             .min(self.device_deadline())
     }
 
+    fn serial_deadline(&self) -> u32 {
+        self.link
+            .next_event()
+            .min(self.serial.next_event().unwrap_or(u32::MAX))
+    }
+
     fn device_deadline(&self) -> u32 {
         let d = &self.devices;
         self.timers
             .next_event_in()
-            .min(self.link.next_event())
+            .min(self.serial_deadline())
             .min(d.spu.cycles_until_sample())
             .min(d.cd.next_event().unwrap_or(u32::MAX))
-            .min(self.serial.next_event().unwrap_or(u32::MAX))
     }
 
     fn advance(&mut self, mut elapsed: u32) -> io::Result<()> {
@@ -636,6 +652,78 @@ mod tests {
             expected == state,
             "mode={mode:x} program={program:x?} folds={folds}"
         );
+    }
+
+    #[test]
+    fn quiet_windows_cross_sample_edges_only_when_audio_cannot_interrupt() {
+        let new = || System::from_memory(Memory::with_program(&[]));
+        let mut batch = new();
+        let mut single = new();
+        let mut longest = 0;
+        for _ in 0..100 {
+            let span = batch.bus.cpu_window();
+            longest = longest.max(span);
+            batch.bus.advance_step(span).unwrap();
+            single.bus.advance(span).unwrap();
+        }
+        assert!(longest > 2 * crate::spu::CYCLES_PER_SAMPLE);
+        let mut actual = vec![0; System::STATE_BYTES];
+        let mut expected = actual.clone();
+        batch.serialize(&mut actual).unwrap();
+        single.serialize(&mut expected).unwrap();
+        assert!(actual == expected);
+
+        batch.bus.devices.spu.write(0x1f80_1daa, 0x40);
+        single.bus.devices.spu.write(0x1f80_1daa, 0x40);
+        for _ in 0..20 {
+            let span = batch.bus.cpu_window();
+            assert!(span <= batch.bus.devices.spu.cycles_until_sample());
+            batch.bus.advance_step(span).unwrap();
+            single.bus.advance(span).unwrap();
+        }
+        batch.serialize(&mut actual).unwrap();
+        single.serialize(&mut expected).unwrap();
+        assert!(actual == expected);
+    }
+
+    #[test]
+    #[ignore = "requires PSX_DISC"]
+    fn quiet_windows_stop_at_cd_and_preceding_sample_edges() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        machine.bus.disc = Some(ChdDisc::open(std::env::var_os("PSX_DISC").unwrap()).unwrap());
+        let mut start = vec![0; System::STATE_BYTES];
+        let mut actual = start.clone();
+        let mut expected = start.clone();
+        let sample = machine.bus.devices.spu.cycles_until_sample();
+        assert!(machine.bus.cpu_window() > sample + 1);
+        machine.serialize(&mut start).unwrap();
+        for edge in [sample - 1, sample, sample + 1] {
+            for batched in [true, false] {
+                machine.unserialize(&start).unwrap();
+                let bus = &mut machine.bus;
+                // Move the Getstat command to its first phase boundary without
+                // shifting the mixer or scan phase.
+                let cd = &mut bus.devices.cd;
+                cd.write(1, 1);
+                cd.advance(cd.next_event().unwrap() - edge, bus.disc.as_mut().unwrap())
+                    .unwrap();
+                assert_eq!(cd.next_event(), Some(edge));
+                if batched {
+                    let span = bus.cpu_window();
+                    assert_eq!(span, edge.min(sample));
+                    bus.advance_step(span).unwrap();
+                    if edge > span {
+                        assert_eq!(bus.cpu_window(), edge - span);
+                        bus.advance_step(edge - span).unwrap();
+                    }
+                    machine.serialize(&mut actual).unwrap();
+                } else {
+                    bus.advance(edge).unwrap();
+                    machine.serialize(&mut expected).unwrap();
+                }
+            }
+            assert!(actual == expected, "CD edge {edge}");
+        }
     }
 
     #[test]

@@ -176,11 +176,15 @@ impl Timers {
 
     /// CPU cycles to the next timer service, capped at Beetle's stock 8 * EventCycles.
     pub fn next_event_in(&self) -> u32 {
+        self.irq_deadline().min(8 * 128)
+    }
+
+    pub(crate) fn irq_deadline(&self) -> u32 {
         self.channels
             .iter()
             .enumerate()
             .filter_map(|(i, t)| t.deadline(i))
-            .fold(8 * 128, u32::min)
+            .fold(u32::MAX, u32::min)
     }
 
     // Even with IRQs disabled an overflow and target match must not

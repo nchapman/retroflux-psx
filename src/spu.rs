@@ -198,6 +198,10 @@ impl Spu {
         low | (u32::from(self.read_data()) << 16)
     }
 
+    pub(crate) fn irq_enabled(&self) -> bool {
+        self.ram.irq_enabled
+    }
+
     /// Cycles remaining until the next sample edge, in 1..=768.
     pub fn cycles_until_sample(&self) -> u32 {
         CYCLES_PER_SAMPLE - self.elapsed
