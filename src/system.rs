@@ -197,7 +197,7 @@ impl System {
                         .seek_poll(&mut port, deadline, scan, bank, |p| p.accessed);
                 }
                 while self.cpu.cycles() < deadline && !port.accessed {
-                    self.cpu.step(&mut port);
+                    self.cpu.run_chunk(&mut port, deadline);
                 }
                 #[cfg(feature = "profile")]
                 {
@@ -350,6 +350,12 @@ struct CpuPort<'a> {
     accessed: bool,
     scheduled: u32,
     result: io::Result<()>,
+}
+
+impl crate::cpu::BatchBus for CpuPort<'_> {
+    fn accessed(&self) -> bool {
+        self.accessed
+    }
 }
 
 impl Bus for CpuPort<'_> {

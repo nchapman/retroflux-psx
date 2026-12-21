@@ -27,6 +27,12 @@ impl Memory {
     }
 }
 
+impl BatchBus for Memory {
+    fn accessed(&self) -> bool {
+        self.synchronized.is_some()
+    }
+}
+
 impl Bus for Memory {
     fn synchronize(&mut self, cycle: u64) {
         self.synchronized = Some(cycle);
@@ -380,6 +386,81 @@ fn cached(target: u32, control: u32) -> (Cpu, Memory) {
     assert_eq!(cpu.cycles(), 15);
     assert!(bus.writes.is_empty());
     (cpu, bus)
+}
+
+#[test]
+fn dispatch_matches_single_issue_for_every_primary_and_special_selector() {
+    use retroflux_state::{State, encode};
+    let mut expected = vec![0; Cpu::SIZE];
+    let mut actual = expected.clone();
+    for op in 0..64 {
+        for word in [0x0085_31c0 | op, (op << 26) | 0x0085_31e1] {
+            let (mut cpu, mut bus) = cached(0, 0x800);
+            cpu.gpr[4] = 0x200;
+            cpu.gpr[5] = 7;
+            bus.put(0, &[word]);
+            let mut single = cpu.clone();
+            let mut control = bus.clone();
+            single.step(&mut control);
+            cpu.run_chunk(&mut bus, cpu.cycles() + 1);
+            encode(&single, &mut expected).unwrap();
+            encode(&cpu, &mut actual).unwrap();
+            assert!(actual == expected, "instruction {word:08x}");
+            assert_eq!(bus.reads, control.reads);
+            assert_eq!(bus.writes, control.writes);
+        }
+    }
+}
+
+#[test]
+fn dispatch_respects_cached_deadlines_including_zero_cycle_successors() {
+    use retroflux_state::{State, encode};
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    // Load, independent arithmetic, backward branch and its delay slot.
+    bus.put(0, &[0x8c06_0200, 0x2484_0001, 0x1000_fffd, 0x0086_2821]);
+    bus.put(0x200, &[123]);
+    for ticks in 1..=120 {
+        let mut single = cpu.clone();
+        let mut control = bus.clone();
+        let deadline = cpu.cycles() + ticks;
+        while single.cycles() < deadline {
+            single.step(&mut control);
+        }
+        while cpu.cycles() < deadline {
+            cpu.run_chunk(&mut bus, deadline);
+        }
+        let mut expected = vec![0; Cpu::SIZE];
+        let mut actual = expected.clone();
+        encode(&single, &mut expected).unwrap();
+        encode(&cpu, &mut actual).unwrap();
+        assert!(actual == expected, "deadline {deadline}");
+        assert_eq!(bus.reads, control.reads);
+    }
+}
+
+#[test]
+fn dispatch_stops_at_mmio_and_arbitrates_after_enabling_or_deferring_irq() {
+    for (word, status) in [
+        (0x8ca2_0000, 0),           // LW from interrupt controller
+        (0xaca2_0000, 0),           // SW to interrupt controller
+        (0x4084_6000, 0),           // MTC0 SR enables pending IRQ
+        (0x4802_0800, CU2 | 0x401), // MFC2 defers IRQ for one issue
+    ] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        cpu.gpr[4] = 0x401;
+        cpu.gpr[5] = 0x1f80_1070;
+        cpu.cop0[SR] |= status;
+        cpu.set_irq(true);
+        bus.put(0, &[word, 0x2406_0001]);
+        cpu.run_chunk(&mut bus, 1000);
+        assert_eq!(cpu.pc(), 4);
+        assert_eq!(bus.accessed(), word >> 26 >= 0x20);
+        if !bus.accessed() {
+            cpu.run_chunk(&mut bus, 1000);
+            assert_eq!(cpu.cop0(14), 4);
+            assert_eq!(cpu.reg(6), 0);
+        }
+    }
 }
 
 #[cfg(feature = "profile")]

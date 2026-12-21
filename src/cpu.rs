@@ -5,6 +5,8 @@
 //! Copyright (C) 2011-2016 Mednafen Team. GPL-2.0-or-later, without warranty.
 
 mod cop0;
+mod dispatch;
+pub(crate) use dispatch::BatchBus;
 mod cop2;
 mod memory;
 mod poll;
@@ -145,45 +147,68 @@ impl Cpu {
     #[inline(always)]
     fn timed_fetch(&mut self, bus: &mut impl Bus) -> u32 {
         let word = self.fetch(bus);
+        self.tick();
+        word
+    }
+
+    #[inline(always)]
+    fn tick(&mut self) {
         let overlap = self.active_overlap();
         if *overlap == 0 {
             self.cycles += 1;
         } else {
             *overlap -= 1;
         }
-        word
     }
 
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
     #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) {
+        if let Some(word) = self.begin_step(bus) {
+            let result = self.execute(bus, word);
+            self.retire(word, result);
+        }
+    }
+
+    fn irq_pending(&self) -> bool {
+        let status = self.cop0[SR];
+        status & 1 != 0 && status & self.cop0[CAUSE] & 0xff00 != 0
+    }
+
+    #[inline(always)]
+    fn begin_step(&mut self, bus: &mut impl Bus) -> Option<u32> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuSteps, 1);
         // A fetch fault precedes even IRQ arbitration. No instruction issues,
         // so a load from the branch slot survives into the exception handler.
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
-            return;
+            return None;
         }
         let word = self.timed_fetch(bus);
 
-        let status = self.cop0[SR];
-        let irq = status & 1 != 0 && status & self.cop0[CAUSE] & 0xff00 != 0;
+        let irq = self.irq_pending();
         // COP2 defers the interrupt, unlike LWC2/SWC2. The fetched word
         // supplies Cause.CE even when an interrupt preempts its execution.
-        let result = if irq && word >> 26 != 0x12 {
+        if irq && word >> 26 != 0x12 {
             #[cfg(feature = "profile")]
             crate::profile::add(crate::profile::Counter::CpuInterrupts, 1);
-            self.trap(Exception::Interrupt)
+            let result = self.trap(Exception::Interrupt);
+            self.retire(word, result);
+            None
         } else {
             #[cfg(feature = "profile")]
             {
                 crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
                 crate::profile::opcode(word);
             }
-            self.execute(bus, word)
-        };
+            Some(word)
+        }
+    }
+
+    #[inline(always)]
+    fn retire(&mut self, word: u32, result: Outcome) {
         self.gpr[0] = 0;
         match result {
             Err(e) => self.exception(e, word),
