@@ -112,6 +112,17 @@ impl Envelope {
         self.phase == Phase::Release && self.level == 0
     }
 
+    pub fn clock_released(&mut self, high: u16) -> bool {
+        if !self.released() {
+            return false;
+        }
+        // A decreasing envelope cannot leave zero. The divider still
+        // advances and remains observable after a level write or restore.
+        self.divider
+            .clock((high & 31) * 4, 124, high & 32 != 0, true, true, 0);
+        true
+    }
+
     pub fn stop(&mut self) {
         self.phase = Phase::Release;
         self.level = 0;

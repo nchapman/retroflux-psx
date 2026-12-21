@@ -291,22 +291,26 @@ impl Spu {
                     end |= bit;
                 }
                 let modulation = if fm & bit != 0 { previous } else { 0 };
-                previous = voice.sample(noisy.then_some(self.noise.bits as i16));
-                for ch in 0..2 {
-                    let out = voice.volume[ch].apply(previous, voice.read(ch));
-                    dry[ch] += out;
-                    if send & bit != 0 {
-                        wet[ch] += out;
+                if !key_on && voice.advance_released(modulation) {
+                    previous = 0;
+                } else {
+                    previous = voice.sample(noisy.then_some(self.noise.bits as i16));
+                    for ch in 0..2 {
+                        let out = voice.volume[ch].apply(previous, voice.read(ch));
+                        dry[ch] += out;
+                        if send & bit != 0 {
+                            wet[ch] += out;
+                        }
                     }
-                }
-                voice.advance(
-                    modulation,
-                    key_on,
-                    self.key_off & bit != 0,
-                    control & 0x8000 != 0,
-                );
-                if key_on {
-                    end &= !bit;
+                    voice.advance(
+                        modulation,
+                        key_on,
+                        self.key_off & bit != 0,
+                        control & 0x8000 != 0,
+                    );
+                    if key_on {
+                        end &= !bit;
+                    }
                 }
             }
             if i == 1 || i == 3 {

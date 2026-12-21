@@ -110,6 +110,21 @@ impl Voice {
         end
     }
 
+    // Called after decoder/IRQ processing, with no key-on. Key-off and
+    // disabling the SPU both leave a fully released envelope unchanged.
+    pub fn advance_released(&mut self, modulation: i32) -> bool {
+        if self.delay != 0
+            || (self.regs[0] | self.regs[1]) & 0x8000 != 0
+            || !self.envelope.clock_released(self.regs[5])
+        {
+            return false;
+        }
+        self.volume[0].current = self.regs[0] << 1;
+        self.volume[1].current = self.regs[1] << 1;
+        self.advance_pitch(modulation);
+        true
+    }
+
     pub fn sample(&self, noise: Option<i16>) -> i32 {
         let signal = if let Some(value) = noise {
             i32::from(value)
@@ -123,20 +138,24 @@ impl Voice {
         (signal * i32::from(self.envelope.level as i16)) >> 15
     }
 
+    fn advance_pitch(&mut self, modulation: i32) {
+        let pitch = self.regs[2];
+        // Only the modulation product treats the carrier pitch as signed.
+        let step = i32::from(pitch) + ((i32::from(pitch as i16) * modulation) >> 15);
+        self.phase += (step as usize).min(0x3fff);
+        let used = self.phase >> 12;
+        self.phase &= 0xfff;
+        self.read_pos = (self.read_pos + used) & 31;
+        self.available -= used;
+    }
+
     pub fn advance(&mut self, modulation: i32, on: bool, off: bool, enabled: bool) {
         if self.delay != 0 {
             self.delay -= 1;
         } else {
             self.envelope
                 .clock(self.regs[4], self.regs[5], self.sustain_threshold);
-            let pitch = self.regs[2];
-            // Only the modulation product treats the carrier pitch as signed.
-            let step = i32::from(pitch) + ((i32::from(pitch as i16) * modulation) >> 15);
-            self.phase += (step as usize).min(0x3fff);
-            let used = self.phase >> 12;
-            self.phase &= 0xfff;
-            self.read_pos = (self.read_pos + used) & 31;
-            self.available -= used;
+            self.advance_pitch(modulation);
         }
         if off && self.delay < 3 {
             self.envelope.key_off();

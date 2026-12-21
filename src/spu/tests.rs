@@ -124,6 +124,69 @@ fn key_delay_filter_history_interpolation_and_loop_end() {
 }
 
 #[test]
+fn released_loop_preserves_pitch_volume_and_divider_state() {
+    use retroflux_state::State;
+    let mut s = looping_voice();
+    s.advance(22 * TICK);
+    s.write(BASE + 0x18c, 1);
+    s.advance(2 * TICK);
+    let mut expected = vec![0; super::Voice::SIZE];
+    let mut actual = expected.clone();
+    for high in 0..64 {
+        let mut voice = s.voices[0].clone();
+        voice.write(0, 0x4321);
+        voice.write(1, 0x1234);
+        voice.write(5, high);
+        let mut scalar = voice.clone();
+        for modulation in [-17000, 19000, 0] {
+            voice.decode(&mut s.ram, false);
+            scalar.decode(&mut s.ram, false);
+            let sample = scalar.sample(None);
+            assert_eq!(sample, 0);
+            for ch in 0..2 {
+                scalar.volume[ch].apply(sample, scalar.read(ch));
+            }
+            scalar.advance(modulation, false, true, true);
+            assert!(voice.advance_released(modulation));
+            retroflux_state::encode(&scalar, &mut expected).unwrap();
+            retroflux_state::encode(&voice, &mut actual).unwrap();
+            assert_eq!(actual, expected, "release control {high}");
+        }
+    }
+}
+
+#[test]
+fn released_loop_still_sweeps_and_restarts_after_key_on() {
+    let mut s = looping_voice();
+    s.advance(22 * TICK);
+    s.write(BASE + 0x18c, 1);
+    s.advance(2 * TICK);
+    for offset in [0, 2] {
+        s.write(BASE + offset, 0x8000);
+        s.write(BASE + 0x200 + offset, 0);
+        s.advance(TICK);
+        assert_eq!(s.read(BASE + 0x200 + offset), 0x3800);
+        s.write(BASE + offset, 0x2000);
+    }
+    s.write(BASE + 0x188, 1);
+    s.advance(5 * TICK);
+    assert_eq!(s.read(BASE + 12), 0);
+    s.advance(TICK);
+    assert_eq!(s.read(BASE + 12), 0x3800);
+
+    // Disabling the SPU during another restart forces release while
+    // the decoder is still in its four-sample start delay.
+    s.write(CONTROL, 0x4040);
+    s.write(BASE + 0x188, 1);
+    s.advance(TICK);
+    for _ in 0..4 {
+        assert!(!s.voices[0].advance_released(0));
+        s.advance(TICK);
+    }
+    assert!(s.voices[0].advance_released(0));
+}
+
+#[test]
 fn decoder_irq_waits_until_after_key_on_and_key_writes_replace() {
     let mut s = looping_voice();
     s.write(BASE + 0x1a4, 0x400);
