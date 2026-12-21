@@ -21,6 +21,8 @@ pub(super) enum Exception {
 
 impl Cpu {
     pub(super) fn exception(&mut self, fault: Exception, word: u32) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuExceptions, 1);
         let code = match fault {
             Exception::Interrupt => 0,
             Exception::Load(address) => {

@@ -75,16 +75,28 @@ impl Memory {
             return 0;
         }
         let value = match address {
-            0..=0x007f_ffff => load(&self.ram, address),
+            0..=0x007f_ffff => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::BusRamReads, 1);
+                load(&self.ram, address)
+            }
             0x1f00_0000..=0x1f7f_ffff => u32::MAX,
-            0x1f80_0000..=0x1f80_03ff => load(&self.scratch, address),
+            0x1f80_0000..=0x1f80_03ff => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::BusScratchReads, 1);
+                load(&self.scratch, address)
+            }
             0x1f80_1000..=0x1f80_1023 => {
                 // Beetle decodes five offset bits: common delay aliases EXP1.
                 let index = (address as usize & 31) >> 2;
                 let fixed = if index < 2 { 0x1f00_0000 } else { 0 };
                 (self.control[index] | fixed) >> lane(address)
             }
-            0x1fc0_0000..=0x1fc7_ffff => load(&self.bios, address),
+            0x1fc0_0000..=0x1fc7_ffff => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::BusBiosReads, 1);
+                load(&self.bios, address)
+            }
             _ => 0,
         };
         value & mask(width)
@@ -97,8 +109,16 @@ impl Memory {
             return;
         }
         match address {
-            0..=0x007f_ffff => store(&mut self.ram, address, width, value),
-            0x1f80_0000..=0x1f80_03ff => store(&mut self.scratch, address, width, value),
+            0..=0x007f_ffff => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::BusRamWrites, 1);
+                store(&mut self.ram, address, width, value)
+            }
+            0x1f80_0000..=0x1f80_03ff => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::BusScratchWrites, 1);
+                store(&mut self.scratch, address, width, value)
+            }
             0x1f80_1000..=0x1f80_1023 => {
                 let index = (address as usize & 31) >> 2;
                 let writable = control_mask(index);
@@ -191,6 +211,31 @@ impl Interrupts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "profile")]
+    #[test]
+    fn profile_counts_physical_transactions_not_bytes_or_rejected_accesses() {
+        use crate::profile::{Counter, take};
+        let mut memory = Memory::with_program(&[1]);
+        let _ = take();
+        memory.write(0x20_0001, 3, 7);
+        memory.write(3, 2, 0);
+        assert_eq!(memory.read(1, 3), 7);
+        assert_eq!(memory.read(3, 2), 0);
+        memory.write(0x1f80_0000, 1, 8);
+        assert_eq!(memory.read(0x1f80_0000, 4), 8);
+        assert_eq!(memory.read(0x1fc0_0000, 4), 1);
+        let counts = take();
+        for counter in [
+            Counter::BusRamReads,
+            Counter::BusRamWrites,
+            Counter::BusScratchReads,
+            Counter::BusScratchWrites,
+            Counter::BusBiosReads,
+        ] {
+            assert_eq!(counts[counter as usize].1, 1);
+        }
+    }
 
     #[test]
     fn reject_wrong_name_size_and_contents() {

@@ -143,6 +143,8 @@ impl Mdec {
                     let Some(command) = self.input.pop_front() else {
                         return;
                     };
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::MdecCommands, 1);
                     self.command = command;
                     self.clocks -= 1;
                     self.phase = Phase::Start;
@@ -154,6 +156,8 @@ impl Mdec {
                     };
                     self.remaining = self.remaining.wrapping_sub(1);
                     if self.command >> 29 == 1 {
+                        #[cfg(feature = "profile")]
+                        crate::profile::add(crate::profile::Counter::MdecDecodeWords, 1);
                         self.clocks -= self.decoder.decode(self.command, word, &mut self.pixels);
                         self.phase = Phase::Transform;
                     } else {

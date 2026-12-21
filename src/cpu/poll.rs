@@ -14,6 +14,20 @@ struct Head {
     overlap: [u8; 32],
     active: usize,
     pending: Load,
+    #[cfg(feature = "profile")]
+    instructions: u64,
+}
+
+impl Head {
+    // Count the actual path, including delay slots and the optional counter
+    // prefix. Only a repeated turn contributes to the folded instruction total.
+    fn step(&mut self, cpu: &mut Cpu, bus: &mut impl Bus) {
+        #[cfg(feature = "profile")]
+        {
+            self.instructions += 1;
+        }
+        cpu.step(bus);
+    }
 }
 
 enum Probe {
@@ -92,6 +106,8 @@ impl Cpu {
         start: Head,
         counter: Option<Counter>,
     ) -> Option<Probe> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuPollTurns, 1);
         let next = self.load?;
         if self.pc != start.pc
             || self.gpr != start.gpr
@@ -115,12 +131,23 @@ impl Cpu {
                 self.load.as_mut()?.value = result;
             }
         }
+        #[cfg(feature = "profile")]
+        {
+            crate::profile::add(crate::profile::Counter::CpuFoldedTurns, turns);
+            crate::profile::add(
+                crate::profile::Counter::CpuFoldedInstructions,
+                turns * start.instructions,
+            );
+            crate::profile::add(crate::profile::Counter::CpuFoldedCycles, turns * period);
+        }
         self.cycles += turns * period;
         Some(Probe::Folded)
     }
 
     #[inline(never)]
     fn probe_turn(&mut self, bus: &mut impl Bus, deadline: u64) -> Option<Probe> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
         let pc = self.pc;
         let sr = self.cop0[SR];
         if self.delay_taken.is_some()
@@ -138,18 +165,20 @@ impl Cpu {
         if load >> 26 != 35 || pending.reg != (load >> 16 & 31) as usize {
             return None;
         }
-        let start = Head {
+        let mut start = Head {
             pc,
             cycles: self.cycles,
             gpr: self.gpr,
             overlap: self.overlap,
             active: self.active,
             pending,
+            #[cfg(feature = "profile")]
+            instructions: 0,
         };
         let mut counter = if let Some(delta) = self.counter_delta(load) {
             let address = self.ram_word(load)?;
             for _ in 0..3 {
-                self.step(bus);
+                start.step(self, bus);
             }
             Some(Counter {
                 address,
@@ -177,7 +206,7 @@ impl Cpu {
                 35 if live != Some(rs) => {
                     let address = self.ram_word(word)?;
                     let last = self.pc == head;
-                    self.step(bus);
+                    start.step(self, bus);
                     if last {
                         // An induction value must no longer be visible in
                         // registers at the head, only in RAM and the load.
@@ -209,7 +238,7 @@ impl Cpu {
                     if self.cached_word(self.next)? != 0 {
                         return None;
                     }
-                    self.step(bus);
+                    start.step(self, bus);
                 }
                 9..=15 if live != Some(rs) => {
                     if live == Some(rt) {
@@ -223,7 +252,7 @@ impl Cpu {
                 }
                 _ => return None,
             }
-            self.step(bus);
+            start.step(self, bus);
         }
         None
     }

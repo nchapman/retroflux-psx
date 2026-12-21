@@ -59,6 +59,8 @@ impl Decoder {
                 continue;
             }
             clocks += 512;
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::MdecIdctBlocks, 1);
             let block = idct(&self.coeff, &self.matrix);
             match self.block {
                 0 => self.cr = block,

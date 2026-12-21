@@ -67,6 +67,8 @@ impl Gpu {
 
     pub(super) fn upload(&mut self, mut cursor: Cursor, word: u32) {
         for pixel in [word as u16, (word >> 16) as u16] {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuUploadPixels, 1);
             self.store(cursor.next(), pixel);
             if cursor.rows == 0 {
                 self.pending = Pending::Command;
@@ -80,6 +82,8 @@ impl Gpu {
         let Pending::Download(mut cursor) = self.pending else {
             return self.data;
         };
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuDownloadPixels, 2);
         let lo = self.vram[cursor.next()];
         let hi = self.vram[cursor.next()];
         self.latch = u32::from(lo) | (u32::from(hi) << 16);
@@ -94,6 +98,11 @@ impl Gpu {
     pub(super) fn copy(&mut self, src: u32, dst: u32, size: u32) {
         self.drawing.invalidate_texture();
         let (width, height) = dimensions(size);
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::GpuCopyPixels,
+            u64::from(width * height),
+        );
         self.credit -= (2 * width * height) as i32;
         // Overlap sees writes from previous bursts, but not within a burst.
         let mut burst = [0; 128];
@@ -118,6 +127,8 @@ impl Gpu {
             if self.skip_row((origin >> 16) + y) {
                 continue;
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuFillPixels, u64::from(width));
             self.credit -= 9 + (width >> 3) as i32;
             for x in 0..width {
                 // Fill bypasses both mask bits, draw offset and clipping.

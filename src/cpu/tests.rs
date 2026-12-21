@@ -382,6 +382,62 @@ fn cached(target: u32, control: u32) -> (Cpu, Memory) {
     (cpu, bus)
 }
 
+#[cfg(feature = "profile")]
+#[test]
+fn profile_separates_fetch_dispatch_and_preemption() {
+    use crate::profile::{Counter, take};
+    let (mut cpu, mut bus) = cached(8, 0x800);
+    bus.put(8, &[0x8ca2_0000, 0xaca2_0000]); // lw; sw
+    cpu.gpr[5] = 0x1f80_1070;
+    let _ = take();
+    cpu.halt_fetch(&mut bus, 10);
+    run(&mut cpu, &mut bus, 2);
+    cpu.cop0[SR] |= 0x401;
+    cpu.set_irq(true);
+    cpu.step(&mut bus);
+    cpu.pc |= 1;
+    cpu.step(&mut bus);
+    let counts = take();
+    let count = |counter: Counter| counts[counter as usize].1;
+    assert_eq!(count(Counter::CpuHaltFetches), 1);
+    assert_eq!(count(Counter::CpuCacheMisses), 2);
+    assert_eq!(count(Counter::CpuCacheFillWords), 6);
+    assert_eq!(count(Counter::CpuCacheHits), 2);
+    assert_eq!(count(Counter::CpuSteps), 4);
+    assert_eq!(count(Counter::CpuInstructions), 2);
+    assert_eq!(count(Counter::CpuInterrupts), 1);
+    assert_eq!(count(Counter::CpuExceptions), 2);
+    assert_eq!(count(Counter::CpuMmioReads), 1);
+    assert_eq!(count(Counter::CpuMmioWrites), 1);
+}
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_the_probe_once_and_only_skipped_turns_as_folded() {
+    use crate::profile::{Counter, take};
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    bus.put(0, &[0x8c02_0200, 0, 0x1444_fffd, 0]);
+    bus.put(0x200, &[1]);
+    run(&mut cpu, &mut bus, 9);
+    let start = cpu.cycles();
+    let mut single = cpu.clone();
+    run(&mut single, &mut bus, 4);
+    let period = single.cycles() - start;
+    let _ = take();
+    cpu.fold_poll(&mut bus, start + 20 * period);
+    let counts = take();
+    let count = |counter: Counter| counts[counter as usize].1;
+    assert_eq!(count(Counter::CpuPollProbes), 1);
+    assert_eq!(count(Counter::CpuPollTurns), 1);
+    assert_eq!(count(Counter::CpuInstructions), 4);
+    assert_eq!(count(Counter::CpuCacheHits), 4);
+    assert_eq!(count(Counter::CpuDataReads), 1);
+    // The twentieth turn reaches the deadline and is left for single issue.
+    assert_eq!(count(Counter::CpuFoldedTurns), 18);
+    assert_eq!(count(Counter::CpuFoldedInstructions), 18 * 4);
+    assert_eq!(count(Counter::CpuFoldedCycles), 18 * period);
+}
+
 // Compare against single issue at every possible position around the loop,
 // including a zero-cost successor and the turn on which a branch changes.
 fn check_poll(program: &[u32], initial: u32, stop: u32, folds: bool) {

@@ -233,6 +233,10 @@ impl Gpu {
         if timed && matches!(self.pending, Pending::Command) {
             self.credit -= 2;
         }
+        #[cfg(feature = "profile")]
+        if matches!(self.pending, Pending::Command) {
+            crate::profile::add(crate::profile::Counter::GpuGp0Commands, 1);
+        }
         let mut packet = [0; 9];
         for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
             *dst = word;

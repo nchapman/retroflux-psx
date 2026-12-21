@@ -422,3 +422,23 @@ fn checkpoint_audio_queue_limits_and_double_speed_alignment() {
     bytes[audio + 11] = 3; // final two-sample step would overrun the buffer
     assert!(decode::<Drive>(&bytes).is_err());
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_excludes_empty_audio_and_rejected_sectors() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut drive = Drive::default();
+    drive.audio_sample();
+    drive.audio.cdda(&[0; 2352], false);
+    drive.audio.xa(&[0; 2352]); // Existing audio still queued.
+    drive.audio_sample();
+    drive.audio.clear();
+    drive.audio.xa(&[0; 2352]);
+    drive.audio_sample();
+    let counts = take();
+    assert_eq!(counts[Counter::CdCddaSectors as usize].1, 1);
+    assert_eq!(counts[Counter::CdXaSectors as usize].1, 1);
+    assert_eq!(counts[Counter::CdAudioSamples as usize].1, 2);
+}

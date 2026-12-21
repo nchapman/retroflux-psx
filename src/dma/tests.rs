@@ -308,3 +308,23 @@ fn snapshot_rejects_bad_phase_registers_debt_kick_and_drain_padding() {
         assert!(decode::<Dma>(&bad).is_err(), "offset {offset}");
     }
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_separates_stalled_updates_headers_and_payloads() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram
+        .extend([(0, 4), (4, 0x02ff_ffff), (8, 11), (12, 22)]);
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+    bus.gpu_capacity = 2;
+    dma.advance(128, &mut bus);
+    let counts = take();
+    assert_eq!(counts[Counter::DmaUpdates as usize].1, 2);
+    assert_eq!(counts[Counter::DmaListHeaders as usize].1, 2);
+    assert_eq!(counts[Counter::DmaGpuWords as usize].1, 2);
+}

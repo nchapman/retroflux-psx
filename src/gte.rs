@@ -88,6 +88,8 @@ impl Gte {
     /// Unassigned functions clear FLAG but introduce no additional latency.
     #[must_use]
     pub fn execute(&mut self, word: u32) -> u64 {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GteCommands, 1);
         let mode = Mode {
             shift: if word & (1 << 19) != 0 { 12 } else { 0 },
             ir_min: if word & (1 << 10) != 0 { 0 } else { -32768 },

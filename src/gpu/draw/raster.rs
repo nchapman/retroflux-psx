@@ -72,8 +72,12 @@ impl Paint {
             return;
         }
         if blendable && let Some(mode) = self.blend {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuBlendedPixels, 1);
             pixel = blend(*dst, pixel, mode);
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuDrawWrites, 1);
         *dst = pixel | self.force;
     }
 
@@ -124,6 +128,11 @@ impl Gpu {
     pub(super) fn span(&mut self, op: u8, paint: Paint, y: i32, xs: Range<i32>, mut span: Span) {
         let base = y as usize * 1024;
         let indices = base + xs.start as usize..base + xs.end as usize;
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::GpuRasterPixels,
+            indices.len() as u64,
+        );
         let dither = paint.row(y);
         if op & 4 != 0 {
             if op & 1 != 0 {
@@ -142,6 +151,8 @@ impl Gpu {
         } else {
             let flat = color(span.rgb(), 0);
             if paint.blend.is_none() && paint.check == 0 {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::GpuDrawWrites, dst.len() as u64);
                 dst.fill(flat | paint.force);
             } else {
                 for pixel in dst {
@@ -173,6 +184,11 @@ impl Gpu {
         indices: Range<usize>,
         mut span: Span,
     ) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::GpuTextureSamples,
+            indices.len() as u64,
+        );
         let window = self.drawing.window;
         let mode = self.drawing.mode;
         for index in indices {
@@ -181,6 +197,8 @@ impl Gpu {
                 let pixel = if RAW {
                     tex
                 } else {
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::GpuModulatedPixels, 1);
                     modulate(tex, span.rgb(), dither[index & 3])
                 };
                 paint.write(&mut self.vram[index], pixel, tex & 0x8000 != 0);
@@ -203,6 +221,8 @@ impl Gpu {
         let tag = y * 1024 + (x & !3);
         let slot = Drawing::texture_slot(DEPTH, tag);
         if d.tags[slot] != tag {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuTextureMisses, 1);
             self.credit -= 4;
             d.tags[slot] = tag;
             d.texture[slot].copy_from_slice(&self.vram[tag as usize..][..4]);

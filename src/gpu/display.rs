@@ -386,6 +386,11 @@ impl Gpu {
             for row in s.pixels.as_chunks::<STRIDE>().0.iter().take(height) {
                 s.published.extend_from_slice(&row[x..x + s.width]);
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(
+                crate::profile::Counter::GpuPublishedPixels,
+                s.published.len() as u64,
+            );
             s.published_width = s.width;
             s.count = s.count.wrapping_add(1);
             s.started = false;
@@ -407,6 +412,8 @@ impl Gpu {
         // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
         let dest = &mut s.pixels[y * STRIDE..][..(2800 / div) as usize];
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuScanoutPixels, dest.len() as u64);
         if d.off || s.vblank {
             dest.fill(0);
             return;
@@ -426,12 +433,22 @@ impl Gpu {
         let dest = &mut dest[skip..count];
         let row = &vram[s.read_y as usize * 1024..][..1024];
         if d.mode & 16 != 0 {
+            #[cfg(feature = "profile")]
+            crate::profile::add(
+                crate::profile::Counter::GpuScanout24Pixels,
+                dest.len() as u64,
+            );
             let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
             for (x, pixel) in dest.iter_mut().enumerate() {
                 let i = 2 * d.x as usize + 3 * x;
                 *pixel = (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2);
             }
         } else {
+            #[cfg(feature = "profile")]
+            crate::profile::add(
+                crate::profile::Counter::GpuScanout15Pixels,
+                dest.len() as u64,
+            );
             // A visible row is shorter than VRAM's stride. Split at its
             // only possible wrap so both RGB555 spans can vectorize.
             let tail = &row[d.x as usize & 1023..];

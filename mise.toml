@@ -56,6 +56,14 @@ depends = ["lock"]
 description = "Report native library and integration coverage (requires cargo-llvm-cov)"
 run = "cargo llvm-cov --locked -p retroflux-psx --lib --tests"
 
+[tasks.profile]
+description = "Capture private native PSX frame timings, work counters and optional samples"
+run = "python3 -B tools/profile_run.py"
+
+[tasks."profile:compare"]
+description = "Compare native PSX frame timings against a trusted revision"
+run = "python3 -B tools/profile_run.py --trials 8 --compare"
+
 [tasks."bench:native"]
 depends = ["lock"]
 description = "Time 120 native boot frames and digest a second run (PSX_CHD, PSX_BIOS)"
@@ -94,4 +102,7 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
+    "cargo test --locked --example profile",
+    "cargo test --locked --features profile --example profile",
+    "python3 -B -m unittest discover -s tools -p 'test_profile_*.py'",
 ]

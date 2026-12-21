@@ -89,6 +89,8 @@ impl Drive {
                 }
             }
             Phase::Execute => {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::CdCommands, 1);
                 self.result = Response::default();
                 cmd.phase = Phase::Second;
                 let op = cmd.op;

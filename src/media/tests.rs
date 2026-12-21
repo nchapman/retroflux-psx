@@ -226,3 +226,19 @@ fn path_and_reader_identify_all_bytes_even_past_the_last_hunk() -> io::Result<()
     assert_eq!(reopened.read_sector(4)?, sector);
     Ok(())
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_successful_reads_and_cache_fills() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[DATA, AUDIO], 3))).unwrap();
+    for lba in [0, 1, 4, 0] {
+        disc.read_sector(lba).unwrap();
+    }
+    assert!(disc.read_sector(disc.lead_out_lba()).is_err());
+    let counts = take();
+    assert_eq!(counts[Counter::MediaSectorsRead as usize].1, 4);
+    assert_eq!(counts[Counter::MediaHunksDecoded as usize].1, 3);
+}

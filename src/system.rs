@@ -169,6 +169,11 @@ impl System {
             let until_event = port.bus.next_event();
             port.scheduled = until_event;
             self.cpu.halt_fetch(&mut port, until_event);
+            #[cfg(feature = "profile")]
+            crate::profile::add(
+                crate::profile::Counter::SystemDmaHaltCycles,
+                self.cpu.cycles() - before,
+            );
         } else {
             self.cpu
                 .set_dma_cycle_steal(port.bus.dma.cycle_steal(&port.bus.devices));
@@ -176,7 +181,14 @@ impl System {
             // A CPU access can change the next deadline or IRQ level. Never
             // batch past it, even when a delayed load hides all its cycles.
             if batch && !port.bus.timers.dot_clock_active() {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::SystemBatches, 1);
                 port.scheduled = port.bus.cpu_window();
+                #[cfg(feature = "profile")]
+                crate::profile::add(
+                    crate::profile::Counter::SystemBatchWindowCycles,
+                    u64::from(port.scheduled),
+                );
                 let deadline = before + u64::from(port.scheduled);
                 while self.cpu.cycles() < deadline && !port.accessed {
                     self.cpu.fold_poll(&mut port, deadline);
@@ -185,7 +197,19 @@ impl System {
                     }
                     self.cpu.step(&mut port);
                 }
+                #[cfg(feature = "profile")]
+                {
+                    crate::profile::add(
+                        crate::profile::Counter::SystemBatchCycles,
+                        self.cpu.cycles() - before,
+                    );
+                    if port.accessed {
+                        crate::profile::add(crate::profile::Counter::SystemBatchAccessExits, 1);
+                    }
+                }
             } else {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::SystemSingleSteps, 1);
                 self.cpu.step(&mut port);
             }
         }
@@ -223,6 +247,8 @@ impl SystemBus {
         if d.gpu.fifo_empty() && self.dma.idle() && d.mdec.is_blocked() {
             let window = self.device_deadline().min(d.gpu.scan_deadline());
             if window < self.timers.quiet_limit() {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::SystemQuietWindows, 1);
                 return window;
             }
         }
@@ -262,12 +288,16 @@ impl SystemBus {
     }
 
     fn advance_peripherals(&mut self, step: u32) -> io::Result<()> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::SystemPeripheralSteps, 1);
         let dots = self.devices.gpu.dot_clocks();
         let blank = self.devices.gpu.hblank();
         let mut gpu_step = step;
         if self.dma_elapsed + step > self.dma.next_event_in() {
             // Idle DMA still services GPU credits. Only the last service
             // matters while the FIFO is empty; retain its exact phase.
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::SystemIdleDmaSpans, 1);
             let service = self.dma.idle_service(self.dma_elapsed + step);
             let before = service - self.dma_elapsed;
             self.devices.gpu.advance(u64::from(before));
@@ -331,6 +361,8 @@ impl Bus for CpuPort<'_> {
     }
 
     fn synchronize(&mut self, cycle: u64) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
         self.accessed = true;
         self.scheduled = 0;
         if self.result.is_ok() {
@@ -476,6 +508,29 @@ mod tests {
             (1, None, 0xab, 0x55)
         );
         assert_eq!(machine.ram()[1], 0x55);
+    }
+
+    #[cfg(feature = "profile")]
+    #[test]
+    fn profile_separates_single_issue_from_a_batch_ending_on_mmio() {
+        use crate::profile::{Counter, take};
+        let program = [0x3c08_1f80, 0x9509_1100]; // lui; lhu from timer zero
+        let mut machine = System::from_memory(Memory::with_program(&program));
+        let _ = take();
+        machine.step().unwrap();
+        let start = machine.cpu.cycles();
+        machine.execute(true).unwrap();
+        let counts = take();
+        let count = |counter: Counter| counts[counter as usize].1;
+        assert_eq!(count(Counter::SystemSingleSteps), 1);
+        assert_eq!(count(Counter::SystemBatches), 1);
+        assert_eq!(
+            count(Counter::SystemBatchCycles),
+            machine.cpu.cycles() - start
+        );
+        assert_eq!(count(Counter::SystemBatchAccessExits), 1);
+        assert_eq!(count(Counter::SystemSynchronizations), 1);
+        assert!(count(Counter::SystemPeripheralSteps) > 0);
     }
 
     #[test]

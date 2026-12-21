@@ -72,6 +72,8 @@ impl Audio {
         }
         self.pos = 0;
         self.samples.clear();
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CdCddaSectors, 1);
         self.rate = if double { 14 } else { 7 };
         self.samples.extend(raw.as_chunks::<4>().0.iter().map(|p| {
             [
@@ -85,6 +87,8 @@ impl Audio {
         if self.pos < self.samples.len() {
             return;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CdXaSectors, 1);
         let coding = raw[19];
         let packed = coding & 16 == 0;
         let units = if packed { 8 } else { 4 };
@@ -142,6 +146,8 @@ impl Audio {
         if self.pos == self.samples.len() {
             return [0; 2];
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CdAudioSamples, 1);
         let [left, right] = if self.rate >= 7 {
             self.pos += self.rate / 7;
             self.samples[self.pos - 1]

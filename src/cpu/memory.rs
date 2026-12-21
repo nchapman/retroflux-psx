@@ -166,6 +166,8 @@ impl Cpu {
     // DMA holds the PC, not the fetch stage. Repeated uncached fetches
     // can straddle an event; only cache hits can skip to the exact deadline.
     pub(crate) fn halt_fetch(&mut self, bus: &mut impl Bus, until_event: u32) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuHaltFetches, 1);
         let deadline = self.cycles + u64::from(until_event);
         self.timed_fetch(bus);
         if self.pc < 0xa000_0000 && self.cache.control & ENABLE != 0 && self.cycles < deadline {
@@ -191,6 +193,8 @@ impl Cpu {
         let slot = self.cache.lines[index].0[offset];
         let enabled = self.cache.control & ENABLE != 0;
         if enabled && slot.address == pc & !3 {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::CpuCacheHits, 1);
             return slot.data;
         }
         self.fetch_miss(bus, enabled)
@@ -203,8 +207,18 @@ impl Cpu {
         let offset = (pc >> 2 & 3) as usize;
         self.stop_overlap();
         if pc >= 0xa000_0000 || !enabled {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::CpuUncachedFetches, 1);
             self.cycles += 4;
             return bus.read(physical(pc), 4);
+        }
+        #[cfg(feature = "profile")]
+        {
+            crate::profile::add(crate::profile::Counter::CpuCacheMisses, 1);
+            crate::profile::add(
+                crate::profile::Counter::CpuCacheFillWords,
+                (4 - offset) as u64,
+            );
         }
         // Only the requested word through the end of the line become valid.
         let line = &mut self.cache.lines[index];
@@ -226,6 +240,8 @@ impl Cpu {
         consecutive: bool,
         target: LoadTarget,
     ) -> (u32, u8) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuDataReads, 1);
         let tail = match target {
             LoadTarget::Gpr => 2,
             LoadTarget::Coprocessor => 1,
@@ -256,6 +272,8 @@ impl Cpu {
                     }
                     _ => arrival,
                 };
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::CpuMmioReads, 1);
                 bus.synchronize(dispatch);
             }
             latency
@@ -311,6 +329,8 @@ impl Cpu {
 
     #[inline(always)]
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuDataWrites, 1);
         let value = value & mask(width);
         if self.cop0[SR] & 0x10000 != 0 {
             self.cache.isolate(start, value);
@@ -326,6 +346,8 @@ impl Cpu {
                 return bus.write_ram(address, start, self.pc, width, value);
             }
             if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::CpuMmioWrites, 1);
                 bus.synchronize(self.cycles);
             }
             bus.write(address, width, value);

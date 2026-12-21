@@ -82,6 +82,8 @@ impl Voice {
             }
             self.address += 1;
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::SpuAdpcmWords, 1);
         let mut data = ram.words[self.address];
         self.address = (self.address + 1) & RAM_MASK;
         let mut shift = self.header & 15;

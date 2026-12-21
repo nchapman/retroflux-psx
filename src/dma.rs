@@ -152,6 +152,8 @@ impl Dma {
     /// Run one update with elapsed stock CPU clocks. Stop at each event or
     /// register write; do not call once per instruction or batch across events.
     pub fn advance(&mut self, clocks: u32, bus: &mut impl DmaBus) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaUpdates, 1);
         self.phase = (self.phase + clocks % EVENT_CLOCKS) % EVENT_CLOCKS;
         // Beetle grants independent budgets in channel order, not DPCR priority order.
         for (index, channel) in self.channels.iter_mut().enumerate() {
@@ -315,6 +317,8 @@ impl Transfer {
             if header {
                 let word = bus.ram_read(self.cursor & RAM_MASK & !3);
                 self.cursor = (self.cursor + 4) & ADDRESS;
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::DmaListHeaders, 1);
                 self.remaining = (word >> 24) as u16;
                 self.base = word & ADDRESS;
                 self.clocks -= if self.remaining == 0 { 10 } else { 15 };
@@ -371,6 +375,16 @@ impl Transfer {
                 _ => (0, 0),
             };
             bus.ram_write(self.cursor.wrapping_add(offset << 2) & RAM_MASK & !3, word);
+        }
+        #[cfg(feature = "profile")]
+        match index {
+            MDEC_IN => crate::profile::add(crate::profile::Counter::DmaMdecInWords, 1),
+            MDEC_OUT => crate::profile::add(crate::profile::Counter::DmaMdecOutWords, 1),
+            GPU => crate::profile::add(crate::profile::Counter::DmaGpuWords, 1),
+            CD => crate::profile::add(crate::profile::Counter::DmaCdWords, 1),
+            SPU => crate::profile::add(crate::profile::Counter::DmaSpuWords, 1),
+            OTC => crate::profile::add(crate::profile::Counter::DmaOtcWords, 1),
+            _ => (),
         }
         let overhead = match index {
             SPU => 47,

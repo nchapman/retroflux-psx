@@ -149,6 +149,8 @@ impl Cpu {
     /// instructions can overlap a load and add no cycles to the timestamp.
     #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuSteps, 1);
         // A fetch fault precedes even IRQ arbitration. No instruction issues,
         // so a load from the branch slot survives into the exception handler.
         if self.pc & 3 != 0 {
@@ -162,8 +164,15 @@ impl Cpu {
         // COP2 defers the interrupt, unlike LWC2/SWC2. The fetched word
         // supplies Cause.CE even when an interrupt preempts its execution.
         let result = if irq && word >> 26 != 0x12 {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::CpuInterrupts, 1);
             self.trap(Exception::Interrupt)
         } else {
+            #[cfg(feature = "profile")]
+            {
+                crate::profile::add(crate::profile::Counter::CpuInstructions, 1);
+                crate::profile::opcode(word);
+            }
             self.execute(bus, word)
         };
         self.gpr[0] = 0;

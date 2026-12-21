@@ -607,3 +607,117 @@ fn polygon_clipping_stops_each_half_before_wrapping_back_into_range() {
         assert_eq!(gpu.credit, 256 - 2 - 82 - 2 * rows, "{points:?}");
     }
 }
+
+#[cfg(feature = "profile")]
+mod work {
+    use super::*;
+    use crate::profile::{self, Counter, Counter::*};
+
+    // Compare complete drains without depending on report labels or ordering.
+    fn assert_counts(expected: impl IntoIterator<Item = (Counter, u64)>) {
+        let actual = profile::take();
+        for (counter, amount) in expected {
+            profile::add(counter, amount);
+        }
+        assert_eq!(actual, profile::take());
+    }
+
+    #[test]
+    fn continuations_count_as_primitives_but_not_new_commands() {
+        let mut gpu = ready();
+        profile::take();
+        send(&mut gpu, &[0xe407_ffff, 0x2800_00ff, 0, 4]);
+        assert_counts([(GpuGp0Commands, 1)]);
+        send(
+            &mut gpu,
+            &[0x40000, 0x40004, 0x4800_ff00, 0, 2, 0x20002, 0x5555_5555],
+        );
+        gpu.advance(512);
+        assert_counts([
+            (GpuGp0Commands, 2),
+            (GpuTriangles, 2),
+            (GpuLineSegments, 2),
+            (GpuRasterPixels, 16 + 3 + 3),
+            (GpuDrawWrites, 16 + 3 + 3),
+        ]);
+    }
+
+    #[test]
+    fn clipped_sprite_counts_transparent_and_masked_samples_but_only_actual_blends() {
+        let mut gpu = ready();
+        gpu.vram[64..68].copy_from_slice(&[0, 31, 0x801f, 0x801f]);
+        gpu.vram[3] = 0x8000;
+        send(&mut gpu, &[0xe400_0003, 0xe100_0101, 0xe600_0002]);
+        profile::take();
+        send(&mut gpu, &[0x6680_8080, 0, 0, 0x10005]);
+        assert_counts([
+            (GpuGp0Commands, 1),
+            (GpuRectangles, 1),
+            (GpuRasterPixels, 4),
+            (GpuTextureSamples, 4),
+            (GpuTextureMisses, 1),
+            (GpuModulatedPixels, 3),
+            (GpuBlendedPixels, 1),
+            (GpuDrawWrites, 2),
+        ]);
+    }
+
+    #[test]
+    fn repeated_raw_sprites_reuse_palette_and_texture_line() {
+        let mut gpu = ready();
+        gpu.vram[16] = 31;
+        profile::take();
+        for _ in 0..2 {
+            send(&mut gpu, &[0x6d00_0000, 0, 0x10000]);
+        }
+        assert_counts([
+            (GpuGp0Commands, 2),
+            (GpuRectangles, 2),
+            (GpuRasterPixels, 2),
+            (GpuTextureSamples, 2),
+            (GpuTextureMisses, 1),
+            (GpuPaletteEntries, 16),
+            (GpuDrawWrites, 2),
+        ]);
+    }
+
+    #[test]
+    fn transfers_count_consumed_halfwords_and_aligned_fills() {
+        let mut gpu = ready();
+        profile::take();
+        send(
+            &mut gpu,
+            &[0xa000_0000, 0, 0x10001, 1, 0xc000_0000, 0, 0x10001],
+        );
+        gpu.read(GP0);
+        send(
+            &mut gpu,
+            &[0x8000_0000, 0, 4, 0x10003, 0x0200_0000, 0, 0x20001],
+        );
+        assert_counts([
+            (GpuGp0Commands, 4),
+            (GpuUploadPixels, 1),
+            (GpuDownloadPixels, 2),
+            (GpuCopyPixels, 3),
+            (GpuFillPixels, 32),
+        ]);
+    }
+
+    #[test]
+    fn scanout_distinguishes_blanking_conversion_and_publication() {
+        let mut gpu = ready();
+        gpu.advance(at_line(278) - 128);
+        profile::take();
+        gpu.advance(at_line(279) - at_line(278));
+        gpu.write(GP1, 0x0300_0000);
+        gpu.advance(at_line(280) - at_line(279));
+        gpu.write(GP1, 0x0800_0010);
+        gpu.advance(at_line(519) - at_line(280));
+        assert_counts([
+            (GpuScanoutPixels, 280 * 240),
+            (GpuScanout15Pixels, 256),
+            (GpuScanout24Pixels, 256 * 238),
+            (GpuPublishedPixels, 256 * 240),
+        ]);
+    }
+}

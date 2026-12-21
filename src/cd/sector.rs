@@ -65,6 +65,8 @@ impl Drive {
     }
 
     pub(super) fn sector_tick(&mut self, disc: &mut impl Disc) -> io::Result<()> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CdSectorTicks, 1);
         match self.motion {
             Motion::Stopped => return Ok(()),
             Motion::Physical => {
@@ -175,6 +177,8 @@ impl Drive {
             0x20 => &raw[12..],
             _ => &raw[24..],
         };
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CdDataSectors, 1);
         self.data.size = bytes.len();
         self.data.sector[..bytes.len()].copy_from_slice(bytes);
         let status = self.status();

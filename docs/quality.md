@@ -151,18 +151,59 @@ repeat close results with multiple trials so the order alternates. Keep the
 reports private. Neither the native boot probe nor a selected fast interval
 establishes a gameplay win.
 
-## Profiling boot work
+## Profiling frozen gameplay
 
-With the same environment, collect [per-frame counters](../src/profile.rs)
-separately from timing. Keep the output private:
+Use Python 3.11+ and the same trusted local configuration as `doctor`.
+Build the export first. Choose a fresh private directory for every capture.
+Start with one case, then omit `--case` for a suite map. Both acceptance
+suites are supported. A full map replays every route multiple times.
 
 ```sh
-umask 077
-mkdir -p target
-cargo run --release --locked --example profile --features profile > target/boot.jsonl
+mise run profile -- --suite ntsc --case "$CASE" --trials 1 --output target/profiles/map
+mise run profile -- --case "$CASE" --first 1501 --frames 120 --sample --repeat 2 --output target/profiles/zoom
+mise run profile:compare -- --base HEAD --case "$CASE" --first 1501 --frames 120 --trials 2
+mise run lab -- profile opportunities --input target/profiles/map/capture.json
 ```
 
-The [profile example](../examples/profile.rs) emits 120 JSON lines, each
-with a one-based `frame` and `counts` for `video.frames`, `cpu.cycles` and
-`audio.samples` (stereo pairs). These are work counts, not wall-clock times
-or a Lab `profile report` capture. Leave `profile` off for normal exports.
+Open `index.html` locally. Select a slow interval and compare counters
+against typical frames. Use repeated `--input` arguments for distinct cases
+from one build. Shared signals require multiple cases; time-weighted exposure
+is time in affected routes, **not** a prediction of savings. Sample counts
+estimate host cost, including inlined work attributed to its caller. The
+paired libretro benchmark above, not the native profiler, measures the gap
+to Beetle.
+
+- Lab workload v1 cannot carry a BIOS. The [driver](../tools/profile_run.py)
+  runs Lab doctor, reads the verified frozen lock and passes private paths
+  over stdin. The [native harness](../examples/profile.rs) checks controller
+  layout, frame count, recording checksum and disc identity. The core checks
+  the stock BIOS. Do not share captures, reports or sample files.
+- Timing measures release SDK steps with counting sinks. Input preparation,
+  pre-roll and verification are outside the timer. Every timing and counter
+  pass also replays the **whole** recording, hashing video, audio, AV events,
+  final machine state, RAM and card. Paired trials alternate order and require
+  matching digests. Only compare trusted revisions with compatible state,
+  SDK, dependencies and lockfile. Use the checkpoint probe for rapid iteration.
+- Instrumentation uses a separate `profile` build. [Counters](../src/profile.rs)
+  are thread-local and drained per frame. `cpu.instructions` counts real
+  dispatches including probe steps; `cpu.folded_instructions` counts skipped
+  work separately. Individual cases include hexadecimal primary opcode,
+  SPECIAL function and REGIMM rt buckets, with literal NOP separate.
+  RAM transactions include cache fills and DMA. DMA payload words exclude
+  list headers. Scheduled batch budgets differ from cycles actually consumed.
+- GPU submissions include rejected primitives; raster candidates precede
+  transparency and mask checks. Compare them with writes, blends, texture
+  fetches and scanout conversions. SPU voice steps exclude frozen voices;
+  media sector reads include hits, hunk decodes only successful fills.
+- Sampling requires macOS `sample` or Linux `perf` and permission to attach.
+  A third optimized build retains symbols. Only stacks under `profile_window`
+  count. Each repeat includes fresh pre-roll; zooming an existing report does
+  not rescope samples. Recapture the shorter interval instead.
+
+For boot-only JSON lines with `PSX_CHD` and `PSX_BIOS`, run
+`cargo run --release --locked --example boot_profile --features profile`.
+Leave `profile` off for normal exports.
+
+The standalone Python driver and its tests adapt retroflux-snes 4a19639
+(GPL-2.0-only, see [LICENSE-profile-tools](../LICENSE-profile-tools)).
+The sampler and its tests retain the [MIT notice](../NOTICE-Retroflux).

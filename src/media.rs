@@ -185,6 +185,8 @@ impl<R: Read + Seek> ChdDisc<R> {
             if size != self.decoded.len() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::MediaHunksDecoded, 1);
             self.cached = Some(hunk);
         }
         let offset = ((frame % per_hunk) * FRAME_BYTES) as usize;
@@ -195,6 +197,8 @@ impl<R: Read + Seek> ChdDisc<R> {
                 sample.swap(0, 1);
             }
         }
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::MediaSectorsRead, 1);
         Ok(Sector {
             absolute_frame: lba + LEAD_IN,
             track: track.number,

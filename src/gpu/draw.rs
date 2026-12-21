@@ -104,6 +104,8 @@ impl Gpu {
         }
         d.palette_key = key;
         let count = if d.depth() == 0 { 16 } else { 256 };
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuPaletteEntries, count as u64);
         self.credit -= count as i32;
         let base = (clut as usize * 16) & 0x7ffff;
         for (i, value) in d.palette[..count].iter_mut().enumerate() {
@@ -112,6 +114,8 @@ impl Gpu {
     }
 
     pub(super) fn rectangle(&mut self, op: u8, words: &[u32]) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuRectangles, 1);
         self.credit -= 16;
         let textured = op & 4 != 0;
         if textured {
@@ -161,6 +165,8 @@ impl Gpu {
     }
 
     pub(super) fn line(&mut self, op: u8, words: &[u32]) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuLineSegments, 1);
         self.credit -= 16;
         let (mut a, pos) = match self.pending {
             Pending::Polyline(_, last) => (last, 0),
@@ -201,12 +207,16 @@ impl Gpu {
             if x < left || x >= right || y < top || y >= bottom || self.skip_row(y as u32) {
                 continue;
             }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuRasterPixels, 1);
             let rgb = std::array::from_fn(|c| a.attr[c] + ((2048 + slopes[c] * i) >> 12));
             paint.line_pixel(&mut self.vram[y as usize * 1024 + x as usize], x, y, rgb);
         }
     }
 
     pub(super) fn polygon(&mut self, op: u8, words: &[u32]) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GpuTriangles, 1);
         let textured = op & 4 != 0;
         let shaded = op & 16 != 0;
         let mut vertices = [Vertex::default(); 3];

@@ -229,6 +229,8 @@ impl Spu {
     }
 
     fn mix(&mut self, cd: [i16; 2]) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::SpuMixes, 1);
         let control = self.global[0x15];
         let half = self.global[0x16] == 4 && self.capture & 0x100 != 0;
         self.global[0x17] =
@@ -283,6 +285,8 @@ impl Spu {
             if !self.ram.irq_enabled && !key_on && !noisy && voice.silent() {
                 previous = 0;
             } else {
+                #[cfg(feature = "profile")]
+                crate::profile::add(crate::profile::Counter::SpuVoiceSteps, 1);
                 if voice.decode(&mut self.ram, noisy) {
                     end |= bit;
                 }

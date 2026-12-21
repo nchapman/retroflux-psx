@@ -245,3 +245,21 @@ fn state_rejects_invalid_phase_queues_clocks_and_table_progress() {
         );
     }
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_padding_as_input_but_not_as_a_transform() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut m = Mdec::default();
+    m.write(DATA, 0x2000_0002);
+    m.advance(1);
+    m.dma_write(0xfe00_fe00);
+    m.dma_write(0xfe00_0000);
+    m.advance(512);
+    let counts = take();
+    assert_eq!(counts[Counter::MdecCommands as usize].1, 1);
+    assert_eq!(counts[Counter::MdecDecodeWords as usize].1, 2);
+    assert_eq!(counts[Counter::MdecIdctBlocks as usize].1, 1);
+}

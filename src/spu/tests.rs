@@ -296,3 +296,20 @@ fn state_rejects_invalid_voice_strobes_ram_clock_length_and_padding() {
         );
     }
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_distinguishes_frozen_voices_and_full_decoders() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut s = Spu::default();
+    s.advance(TICK); // Disabled voices enter release.
+    s.advance(TICK); // All frozen.
+    s.write(CONTROL, 0x40); // IRQ checks force even silent voices to run.
+    s.advance(3 * TICK); // Zero pitch: the last step has 12 samples buffered.
+    let counts = take();
+    assert_eq!(counts[Counter::SpuMixes as usize].1, 5);
+    assert_eq!(counts[Counter::SpuVoiceSteps as usize].1, 4 * 24);
+    assert_eq!(counts[Counter::SpuAdpcmWords as usize].1, 3 * 24);
+}

@@ -204,3 +204,18 @@ fn issue_delays_include_aliases_and_unassigned_functions() {
         );
     }
 }
+
+#[cfg(feature = "profile")]
+#[test]
+fn profile_counts_projected_vertices_not_just_commands() {
+    use crate::profile::{Counter, take};
+
+    let _ = take();
+    let mut g = Gte::default();
+    let _ = g.execute(0x01);
+    let _ = g.execute(0x30);
+    let _ = g.execute(0x06);
+    let counts = take();
+    assert_eq!(counts[Counter::GteCommands as usize].1, 3);
+    assert_eq!(counts[Counter::GteProjectedVertices as usize].1, 4);
+}

@@ -113,6 +113,8 @@ impl Gte {
     }
 
     pub(super) fn project(&mut self, mode: Mode, count: usize) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::GteProjectedVertices, count as u64);
         let mut scale = 0;
         for vector in 0..count {
             self.multiply(mode, 0, vector, 0, true);
