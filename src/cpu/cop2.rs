@@ -1,4 +1,5 @@
-use super::{Cpu, Instruction, Load};
+use super::{Cpu, Exception, Flow, Load, Outcome};
+use retroflux_cpu::decoder;
 
 impl Cpu {
     // Only MFC2/CFC2 can overlap the interlock with later instructions.
@@ -8,34 +9,53 @@ impl Cpu {
         stall as u8
     }
 
-    pub(super) fn cop2(&mut self, i: Instruction) {
-        match i.rs {
-            0 | 2 => {
+    #[decoder(32)]
+    pub(super) fn cop2(&mut self, word: u32) -> Outcome {
+        if !self.cop_enabled(2) {
+            self.commit_load(None);
+            return Err(Exception::Unusable);
+        }
+        match word {
+            FromGte("...... 000 control:bool 0 rt:r5 rd:r5 ...........") => {
+                self.commit_load(Some(rt));
                 let latency = self.wait_gte();
-                let value = if i.rs == 0 {
-                    self.gte.read_data(i.rd)
+                let value = if control {
+                    self.gte.read_control(rd)
                 } else {
-                    self.gte.read_control(i.rd)
+                    self.gte.read_data(rd)
                 };
                 self.load = Some(Load {
-                    reg: i.rt,
+                    reg: rt,
                     value,
                     latency,
                 });
+                Ok(Flow::Next)
             }
-            4 => {
+            ToGte("...... 001 control:bool 0 rt:r5 rd:r5 ...........") => {
+                let value = self.gpr[rt];
+                self.commit_load(None);
                 self.wait_gte();
-                self.gte.write_data(i.rd, i.b);
+                if control {
+                    self.gte.write_control(rd, value);
+                } else {
+                    self.gte.write_data(rd, value);
+                }
+                Ok(Flow::Next)
             }
-            6 => {
+            Bc2("...... 01.00 .... sense:bool imm:s16") => {
+                self.commit_load(None);
+                Ok(self.branch(imm, !sense))
+            }
+            Command("...... 1.... ..... ................") => {
+                self.commit_load(None);
                 self.wait_gte();
-                self.gte.write_control(i.rd, i.b);
+                self.gte_done = self.cycles + self.gte.execute(word);
+                Ok(Flow::Next)
             }
-            16..=31 => {
-                self.wait_gte();
-                self.gte_done = self.cycles + self.gte.execute(i.word);
+            _ => {
+                self.commit_load(None);
+                Ok(Flow::Next)
             }
-            _ => (),
         }
     }
 }

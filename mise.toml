@@ -43,8 +43,8 @@ depends = ["lock"]
 run = "cargo test --locked --workspace --all-features"
 
 [tasks."test:cpu"]
-description = "Compare the opt-in CPU rows to stock, including ordered bus events"
-run = "cargo test --locked --release --lib --features cpu-toolkit toolkit"
+description = "Run release CPU tests including instruction and bus behavior"
+run = "cargo test --locked --release --lib cpu::"
 
 [tasks.audit]
 depends = ["lock"]

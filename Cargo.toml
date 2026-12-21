@@ -3,14 +3,14 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "98c776329447f6895f4ae6efdddd5ee7f8f2b8c0" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "e68ef87a23d675746b1d59c338a0769eaedf89bd" }
 
 [workspace.package]
 version = "0.1.0"
@@ -29,12 +29,11 @@ license.workspace = true
 name = "native_retroflux_psx"
 
 [features]
-cpu-toolkit = ["dep:retroflux-cpu"]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
 
 [dependencies]
-retroflux-cpu = { workspace = true, optional = true }
+retroflux-cpu.workspace = true
 blake3 = "1"
 chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true

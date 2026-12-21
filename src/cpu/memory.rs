@@ -1,4 +1,27 @@
-use super::{Bus, Cpu, Exception, Flow, Instruction, Load, Outcome, SR};
+use super::{Bus, Cpu, Exception, Flow, Load, Outcome, SR};
+
+#[derive(Clone, Copy)]
+pub(super) enum Access {
+    Byte,
+    Half,
+    Full,
+    Left,
+    Right,
+}
+
+impl Access {
+    fn span(self, address: u32) -> Option<(u32, u32)> {
+        let lane = address & 3;
+        match self {
+            Self::Byte => Some((address, 1)),
+            Self::Half if lane & 1 == 0 => Some((address, 2)),
+            Self::Full if lane == 0 => Some((address, 4)),
+            Self::Left => Some((address & !3, lane + 1)),
+            Self::Right => Some((address, 4 - lane)),
+            _ => None,
+        }
+    }
+}
 
 const BIU: u32 = 0xfffe_0130;
 const ENABLE: u32 = 0x800;
@@ -158,36 +181,38 @@ impl Cpu {
         (value & mask(width), latency)
     }
 
-    #[cfg_attr(feature = "cpu-toolkit", inline(always))]
-    pub(super) fn load_memory(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
-        let address = i.a.wrapping_add(i.imm);
-        let lane = address & 3;
-        let (start, width) = match i.op {
-            32 | 36 => (address, 1),
-            33 | 37 if lane & 1 == 0 => (address, 2),
-            35 if lane == 0 => (address, 4),
-            34 => (address & !3, lane + 1),
-            38 => (address, 4 - lane),
-            _ => {
-                self.commit_load(None);
-                return Err(Exception::Load(address));
-            }
+    #[inline(always)]
+    pub(super) fn load_memory(
+        &mut self,
+        bus: &mut impl Bus,
+        rs: usize,
+        rt: usize,
+        imm: u32,
+        access: Access,
+        signed: bool,
+    ) -> Outcome {
+        let address = self.gpr[rs].wrapping_add(imm);
+        let old = self.gpr[rt];
+        self.end_overlap(rs);
+        let Some((start, width)) = access.span(address) else {
+            self.commit_load(None);
+            return Err(Exception::Load(address));
         };
         let consecutive = self.load.is_some();
-        let previous = self.commit_load(Some(i.rt)).unwrap_or(i.b);
+        let previous = self.commit_load(Some(rt)).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, false);
-        let value = match i.op {
-            32 => data as i8 as u32,
-            33 => data as i16 as u32,
-            34 => {
-                let shift = 8 * (3 - lane);
+        let value = match access {
+            Access::Byte if signed => data as i8 as u32,
+            Access::Half if signed => data as i16 as u32,
+            Access::Left => {
+                let shift = 8 * (4 - width);
                 (previous & !(mask(width) << shift)) | (data << shift)
             }
-            38 => (previous & !mask(width)) | data,
+            Access::Right => (previous & !mask(width)) | data,
             _ => data,
         };
         self.load = Some(Load {
-            reg: i.rt,
+            reg: rt,
             value,
             latency,
         });
@@ -197,20 +222,22 @@ impl Cpu {
     pub(super) fn store_memory(
         &mut self,
         bus: &mut impl Bus,
-        i: Instruction,
-    ) -> Result<(), Exception> {
-        let address = i.a.wrapping_add(i.imm);
-        let lane = address & 3;
-        let (start, width, value) = match i.op {
-            40 => (address, 1, i.b),
-            41 if lane & 1 == 0 => (address, 2, i.b),
-            43 if lane == 0 => (address, 4, i.b),
-            42 => (address & !3, lane + 1, i.b >> (8 * (3 - lane))),
-            46 => (address, 4 - lane, i.b),
-            _ => return Err(Exception::Store(address)),
-        };
+        rs: usize,
+        rt: usize,
+        imm: u32,
+        access: Access,
+    ) -> Outcome {
+        let address = self.gpr[rs].wrapping_add(imm);
+        let mut value = self.gpr[rt];
+        self.end_overlap(rs);
+        self.end_overlap(rt);
+        self.commit_load(None);
+        let (start, width) = access.span(address).ok_or(Exception::Store(address))?;
+        if matches!(access, Access::Left) {
+            value >>= 8 * (4 - width);
+        }
         self.write_data(bus, start, width, value);
-        Ok(())
+        Ok(Flow::Next)
     }
 
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {

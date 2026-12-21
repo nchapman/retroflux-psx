@@ -10,7 +10,6 @@ mod memory;
 mod state;
 #[cfg(test)]
 mod tests;
-#[cfg(feature = "cpu-toolkit")]
 mod toolkit;
 
 use crate::gte::Gte;
@@ -87,58 +86,6 @@ impl Default for Cpu {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Instruction {
-    word: u32,
-    op: u32,
-    rs: usize,
-    rt: usize,
-    rd: usize,
-    a: u32,
-    b: u32,
-    imm: u32,
-}
-
-impl Instruction {
-    fn decode(word: u32, regs: &[u32; 32]) -> Self {
-        let rs = (word >> 21 & 31) as usize;
-        let rt = (word >> 16 & 31) as usize;
-        Self {
-            word,
-            op: word >> 26,
-            rs,
-            rt,
-            rd: (word >> 11 & 31) as usize,
-            a: regs[rs],
-            b: regs[rt],
-            imm: word as i16 as u32,
-        }
-    }
-
-    // Consuming or replacing a register ends the overlap of its memory read.
-    #[inline(always)]
-    fn dependencies(self) -> [usize; 3] {
-        let Self { rs, rt, rd, .. } = self;
-        match self.op {
-            0 => match self.word & 63 {
-                0 | 2 | 3 => [rt, rd, 0],
-                4 | 6 | 7 | 32..=39 | 42 | 43 => [rs, rt, rd],
-                8 | 9 => [rs, rd, 0],
-                16 | 18 => [rd, 0, 0],
-                17 | 19 => [rs, 0, 0],
-                24..=27 => [rs, rt, 0],
-                _ => [0; 3],
-            },
-            1 if rt & 30 == 16 => [rs, 31, 0],
-            1 | 6 | 7 | 32..=38 => [rs, 0, 0],
-            3 => [31, 0, 0],
-            4 | 5 | 8..=14 | 40..=43 | 46 => [rs, rt, 0],
-            15 => [rt, 0, 0],
-            _ => [0; 3],
-        }
-    }
-}
-
 enum Flow {
     Next,
     Branch(bool, u32),
@@ -194,19 +141,6 @@ impl Cpu {
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
     pub fn step(&mut self, bus: &mut impl Bus) {
-        #[cfg(feature = "cpu-toolkit")]
-        self.step_with(bus, |cpu, bus, word| {
-            toolkit::Direct { cpu, bus }.toolkit(word)
-        });
-        #[cfg(not(feature = "cpu-toolkit"))]
-        self.step_with(bus, |_, _, _| None);
-    }
-
-    fn step_with<B: Bus>(
-        &mut self,
-        bus: &mut B,
-        try_execute: impl FnOnce(&mut Self, &mut B, u32) -> Option<Outcome>,
-    ) {
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
             return;
@@ -219,11 +153,8 @@ impl Cpu {
         let result = if irq && word >> 26 != 18 {
             self.commit_load(None);
             Err(Exception::Interrupt)
-        } else if let Some(result) = try_execute(self, bus, word) {
-            result
         } else {
-            let i = self.latch(word);
-            self.execute(bus, i)
+            self.execute(bus, word)
         };
         self.gpr[0] = 0;
         match result {
@@ -244,25 +175,14 @@ impl Cpu {
         }
     }
 
-    // Keep the operand snapshot in the issuing row, not a by-value
-    // Instruction returned across a call on every stock instruction.
-    #[inline(always)]
-    fn latch(&mut self, word: u32) -> Instruction {
-        let i = Instruction::decode(word, &self.gpr);
-        for reg in i.dependencies() {
-            self.end_overlap(reg);
-        }
-        i
-    }
-
     fn end_overlap(&mut self, reg: usize) {
         if reg != 0 {
             self.overlap[reg] = 0;
         }
     }
 
-    // Operands were latched at decode. A second load to the same destination
-    // cancels writeback; LWL/LWR can still forward the uncommitted value.
+    // A second load to the same destination cancels writeback; LWL/LWR
+    // can still forward the uncommitted value.
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
         let Some(load) = self.load.take() else {
             // DO_LDS ORs even the dummy destination (0x22 & 31) into the
@@ -279,125 +199,8 @@ impl Cpu {
         canceled.then_some(load.value)
     }
 
-    fn branch(&self, i: Instruction, taken: bool) -> Flow {
-        Flow::Branch(taken, self.next.wrapping_add(i.imm << 2))
-    }
-
-    fn execute(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
-        if (32..=38).contains(&i.op) {
-            return self.load_memory(bus, i);
-        }
-        if i.op == 16 {
-            return self.system(i);
-        }
-        if matches!(i.op, 17..=19 | 48..=51 | 56..=59) {
-            return self.coprocessor(bus, i);
-        }
-        self.commit_load(None);
-        let Instruction {
-            op,
-            a,
-            b,
-            rt,
-            imm,
-            word,
-            ..
-        } = i;
-        match op {
-            0 => return self.special(i),
-            1 => {
-                if rt & 30 == 16 {
-                    self.gpr[31] = self.next.wrapping_add(4);
-                }
-                return Ok(self.branch(i, ((a as i32) < 0) != (rt & 1 != 0)));
-            }
-            2 | 3 => {
-                if op == 3 {
-                    self.gpr[31] = self.next.wrapping_add(4);
-                }
-                return Ok(Flow::Branch(
-                    true,
-                    (self.next & 0xf000_0000) | ((word & 0x03ff_ffff) << 2),
-                ));
-            }
-            4 => return Ok(self.branch(i, a == b)),
-            5 => return Ok(self.branch(i, a != b)),
-            6 => return Ok(self.branch(i, a as i32 <= 0)),
-            7 => return Ok(self.branch(i, a as i32 > 0)),
-            8 => {
-                self.gpr[rt] = (a as i32)
-                    .checked_add(imm as i32)
-                    .ok_or(Exception::Overflow)? as u32
-            }
-            9 => self.gpr[rt] = a.wrapping_add(imm),
-            10 => self.gpr[rt] = u32::from((a as i32) < imm as i32),
-            11 => self.gpr[rt] = u32::from(a < imm),
-            12 => self.gpr[rt] = a & word & 0xffff,
-            13 => self.gpr[rt] = a | (word & 0xffff),
-            14 => self.gpr[rt] = a ^ (word & 0xffff),
-            15 => self.gpr[rt] = word << 16,
-            40..=43 | 46 => self.store_memory(bus, i)?,
-            _ => return Err(Exception::Reserved),
-        }
-        Ok(Flow::Next)
-    }
-
-    fn special(&mut self, i: Instruction) -> Outcome {
-        let Instruction { word, rd, a, b, .. } = i;
-        let shift = word >> 6 & 31;
-        let func = word & 63;
-        match func {
-            0 => self.gpr[rd] = b << shift,
-            2 => self.gpr[rd] = b >> shift,
-            3 => self.gpr[rd] = (b as i32 >> shift) as u32,
-            4 => self.gpr[rd] = b.wrapping_shl(a),
-            6 => self.gpr[rd] = b.wrapping_shr(a),
-            7 => self.gpr[rd] = (b as i32).wrapping_shr(a) as u32,
-            8 | 9 => {
-                if func == 9 {
-                    self.gpr[rd] = self.next.wrapping_add(4);
-                }
-                return Ok(Flow::Branch(true, a));
-            }
-            12 => return Err(Exception::Syscall),
-            13 => return Err(Exception::Break),
-            16 | 18 => {
-                let stall = self.muldiv_done.saturating_sub(self.cycles);
-                // Beetle forwards HI/LO one cycle early only at this boundary.
-                if stall == 1 {
-                    self.muldiv_done = self.cycles;
-                } else {
-                    self.overlap[self.active] =
-                        self.overlap[self.active].saturating_sub(stall as u8);
-                    self.cycles += stall;
-                }
-                self.gpr[rd] = if func == 16 { self.hi } else { self.lo };
-            }
-            17 => self.hi = a,
-            19 => self.lo = a,
-            24 | 25 => self.multiply(a, b, func == 24),
-            26 | 27 => self.divide(a, b, func == 26),
-            32 => {
-                self.gpr[rd] = (a as i32)
-                    .checked_add(b as i32)
-                    .ok_or(Exception::Overflow)? as u32
-            }
-            33 => self.gpr[rd] = a.wrapping_add(b),
-            34 => {
-                self.gpr[rd] = (a as i32)
-                    .checked_sub(b as i32)
-                    .ok_or(Exception::Overflow)? as u32
-            }
-            35 => self.gpr[rd] = a.wrapping_sub(b),
-            36 => self.gpr[rd] = a & b,
-            37 => self.gpr[rd] = a | b,
-            38 => self.gpr[rd] = a ^ b,
-            39 => self.gpr[rd] = !(a | b),
-            42 => self.gpr[rd] = u32::from((a as i32) < b as i32),
-            43 => self.gpr[rd] = u32::from(a < b),
-            _ => return Err(Exception::Reserved),
-        }
-        Ok(Flow::Next)
+    fn branch(&self, imm: u32, taken: bool) -> Flow {
+        Flow::Branch(taken, self.next.wrapping_add(imm << 2))
     }
 
     fn multiply(&mut self, a: u32, b: u32, signed: bool) {

@@ -1,4 +1,5 @@
-use super::{Bus, Cpu, Flow, Instruction, Load, Outcome};
+use super::{Bus, Cpu, Flow, Load, Outcome};
+use retroflux_cpu::decoder;
 
 pub(super) const SR: usize = 12;
 pub(super) const CAUSE: usize = 13;
@@ -53,83 +54,140 @@ impl Cpu {
         self.next = self.pc + 4;
     }
 
-    pub(super) fn system(&mut self, i: Instruction) -> Outcome {
-        let Instruction { rs, rt, rd, b, .. } = i;
-        let reserved = matches!(rd, 0..=2 | 4 | 10);
-        let transfer = rs == 0 && !reserved && rd < 16;
-        self.commit_load(transfer.then_some(rt));
-        match rs {
-            0 | 4 if reserved => return Err(Exception::Reserved),
-            0 if transfer => {
-                self.load = Some(Load {
-                    reg: rt,
-                    value: self.cop0[rd],
-                    latency: 0,
-                })
-            }
-            2 | 6 => return Err(Exception::Reserved),
-            4 => match rd {
-                3 | 5 | 9 | 11 => self.cop0[rd] = b,
-                7 => self.cop0[rd] = b & 0xff80_003f,
-                SR => self.cop0[SR] = b & !0x0d80_00c0,
-                CAUSE => self.cop0[CAUSE] = (self.cop0[CAUSE] & !0x300) | (b & 0x300),
-                _ => (),
-            },
-            8 | 12 => return Ok(self.branch(i, rt & 1 == 0)),
-            16..=31 => match i.word & 31 {
-                1 | 2 | 6 | 8 => return Err(Exception::Reserved),
-                16 => {
-                    let status = self.cop0[SR];
-                    self.cop0[SR] = (status & !15) | ((status >> 2) & 15);
+    #[decoder(32)]
+    pub(super) fn system(&mut self, word: u32) -> Outcome {
+        match word {
+            Mfc0("...... 00000 rt:r5 rd:r5 ...........") => {
+                let reserved = matches!(rd, 0..=2 | 4 | 10);
+                let transfer = !reserved && rd < 16;
+                self.commit_load(transfer.then_some(rt));
+                if reserved {
+                    return Err(Exception::Reserved);
                 }
-                _ => (),
-            },
-            _ => (),
+                if transfer {
+                    self.load = Some(Load {
+                        reg: rt,
+                        value: self.cop0[rd],
+                        latency: 0,
+                    });
+                }
+                Ok(Flow::Next)
+            }
+            Mtc0("...... 00100 rt:r5 rd:r5 ...........") => {
+                let value = self.gpr[rt];
+                self.commit_load(None);
+                match rd {
+                    0..=2 | 4 | 10 => return Err(Exception::Reserved),
+                    3 | 5 | 9 | 11 => self.cop0[rd] = value,
+                    7 => self.cop0[rd] = value & 0xff80_003f,
+                    SR => self.cop0[SR] = value & !0x0d80_00c0,
+                    CAUSE => self.cop0[CAUSE] = (self.cop0[CAUSE] & !0x300) | (value & 0x300),
+                    _ => (),
+                }
+                Ok(Flow::Next)
+            }
+            ControlTransfer("...... 00.10 ..... ................") => {
+                self.commit_load(None);
+                Err(Exception::Reserved)
+            }
+            Bc0("...... 01.00 .... sense:bool imm:s16") => {
+                self.commit_load(None);
+                Ok(self.branch(imm, !sense))
+            }
+            // CPU_RunReal selects the operation with five bits, not six.
+            Command("...... 1.... ..... ........... command:b5") => {
+                self.commit_load(None);
+                self.system_command(command)
+            }
+            _ => {
+                self.commit_load(None);
+                Ok(Flow::Next)
+            }
+        }
+    }
+
+    #[decoder(8)]
+    fn system_command(&mut self, command: u8) -> Outcome {
+        match command {
+            Tlbr(0x01) => Err(Exception::Reserved),
+            Tlbwi(0x02) => Err(Exception::Reserved),
+            Tlbwr(0x06) => Err(Exception::Reserved),
+            Tlbp(0x08) => Err(Exception::Reserved),
+            Rfe(0x10) => {
+                let status = self.cop0[SR];
+                self.cop0[SR] = (status & !15) | ((status >> 2) & 15);
+                Ok(Flow::Next)
+            }
+            _ => Ok(Flow::Next),
+        }
+    }
+
+    pub(super) fn cop_enabled(&self, number: u32) -> bool {
+        self.cop0[SR] & (1 << (28 + number)) != 0
+    }
+
+    #[decoder(32)]
+    pub(super) fn cop13(&mut self, number: u32, word: u32) -> Outcome {
+        self.commit_load(None);
+        if !self.cop_enabled(number) {
+            return Err(Exception::Unusable);
+        }
+        match word {
+            Branch("...... 01.00 .... sense:bool imm:s16") => Ok(self.branch(imm, !sense)),
+            _ => Ok(Flow::Next),
+        }
+    }
+
+    pub(super) fn load_cop(
+        &mut self,
+        bus: &mut impl Bus,
+        number: u32,
+        rt: usize,
+        address: u32,
+    ) -> Outcome {
+        let consecutive = self.load.is_some();
+        self.commit_load(None);
+        if !self.cop_enabled(number) {
+            return Err(Exception::Unusable);
+        }
+        if address & 3 != 0 {
+            return Err(Exception::Load(address));
+        }
+        if number == 2 {
+            self.wait_gte();
+        }
+        let (value, _) = self.read_data(bus, address, 4, consecutive, true);
+        if number == 2 {
+            self.gte.write_data(rt, value);
         }
         Ok(Flow::Next)
     }
 
-    pub(super) fn coprocessor(&mut self, bus: &mut impl Bus, i: Instruction) -> Outcome {
-        let number = i.op & 3;
-        let enabled = self.cop0[SR] & (1 << (28 + number)) != 0;
-        let consecutive = self.load.is_some();
-        let address = i.a.wrapping_add(i.imm);
-
+    pub(super) fn store_cop(
+        &mut self,
+        bus: &mut impl Bus,
+        number: u32,
+        rt: usize,
+        address: u32,
+    ) -> Outcome {
         // Only SWC2 retires the previous load after the store or fault.
-        if i.op == 58 {
-            let result = if !enabled {
-                Err(Exception::Unusable)
-            } else if address & 3 != 0 {
-                Err(Exception::Store(address))
-            } else {
-                self.wait_gte();
-                self.write_data(bus, address, 4, self.gte.read_data(i.rt));
-                Ok(Flow::Next)
-            };
+        if number != 2 {
             self.commit_load(None);
-            return result;
         }
-
-        let transfer = enabled && i.op == 18 && matches!(i.rs, 0 | 2);
-        self.commit_load(transfer.then_some(i.rt));
-        if !enabled {
-            return Err(Exception::Unusable);
-        }
-        match i.op {
-            17..=19 if matches!(i.rs, 8 | 12) => return Ok(self.branch(i, i.rt & 1 == 0)),
-            18 => self.cop2(i),
-            48..=51 if address & 3 != 0 => return Err(Exception::Load(address)),
-            56..=59 if address & 3 != 0 => return Err(Exception::Store(address)),
-            50 => {
+        let result = if !self.cop_enabled(number) {
+            Err(Exception::Unusable)
+        } else if address & 3 != 0 {
+            Err(Exception::Store(address))
+        } else {
+            if number == 2 {
                 self.wait_gte();
-                let (value, _) = self.read_data(bus, address, 4, consecutive, true);
-                self.gte.write_data(i.rt, value);
+                self.write_data(bus, address, 4, self.gte.read_data(rt));
             }
-            48..=51 => {
-                self.read_data(bus, address, 4, consecutive, true);
-            }
-            _ => (),
+            Ok(Flow::Next)
+        };
+        if number == 2 {
+            self.commit_load(None);
         }
-        Ok(Flow::Next)
+        result
     }
 }
