@@ -128,6 +128,16 @@ four measured replay windows. This is evidence for keeping the shared
 decoder and arithmetic API, not a guarantee for other compilers or targets.
 Keep PSX-specific load overlap and polling proofs in the port.
 
+In a later ARM64 build, even non-trapping writes called `checked_result`
+with a constant false overflow flag. Keeping their writeback inline while
+sharing dependency handling removed those calls. Trapping operations can
+still call the checked helper. The overlap selector now compiles to a
+five-bit mask and byte load instead of a bounds branch. Together with
+leaving an empty load slot untouched, this improved six alternating
+120-frame windows by about 3–6% against `ed96bcc` (four runs per build,
+matching end-state digests). These are iteration results, not full-route
+comparisons against Beetle.
+
 ## Iterating on a gameplay window
 
 For a quick local comparison, set `PSX_BIOS` and `PSX_CHD` as for boot,

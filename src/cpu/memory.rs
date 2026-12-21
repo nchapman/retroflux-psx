@@ -181,7 +181,7 @@ impl Cpu {
     }
 
     fn stop_overlap(&mut self) {
-        self.overlap[self.active] = 0;
+        *self.active_overlap() = 0;
         self.active = 0;
     }
 

@@ -19,13 +19,22 @@ impl Cpu {
         self.commit_load(None);
     }
 
+    #[inline(always)]
+    fn issue_writer<const N: usize>(&mut self, sources: [usize; N], dst: usize) {
+        self.end_overlap(dst);
+        self.issue(sources);
+    }
+
+    #[inline(always)]
     fn write_result<const N: usize>(
         &mut self,
         sources: [usize; N],
         dst: usize,
         value: u32,
     ) -> Outcome {
-        self.checked_result(sources, dst, (value, false))
+        self.issue_writer(sources, dst);
+        self.gpr[dst] = value;
+        Ok(Flow::Next)
     }
 
     fn checked_result<const N: usize>(
@@ -34,8 +43,7 @@ impl Cpu {
         dst: usize,
         (value, overflow): (u32, bool),
     ) -> Outcome {
-        self.end_overlap(dst);
-        self.issue(sources);
+        self.issue_writer(sources, dst);
         if overflow {
             return Err(Exception::Overflow);
         }
@@ -46,8 +54,7 @@ impl Cpu {
     // Link wins over a pending load to the same register. The branch condition
     // or register target must already be latched when the link aliases a source.
     fn issue_link<const N: usize>(&mut self, sources: [usize; N], dst: usize) {
-        self.end_overlap(dst);
-        self.issue(sources);
+        self.issue_writer(sources, dst);
         self.gpr[dst] = self.next.wrapping_add(4);
     }
 
@@ -209,7 +216,8 @@ impl Cpu {
         if stall == 1 {
             self.muldiv_done = self.cycles;
         } else {
-            self.overlap[self.active] = self.overlap[self.active].saturating_sub(stall as u8);
+            let overlap = self.active_overlap();
+            *overlap = overlap.saturating_sub(stall as u8);
             self.cycles += stall;
         }
         self.gpr[rd] = value;

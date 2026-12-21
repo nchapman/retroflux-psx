@@ -127,20 +127,29 @@ impl Cpu {
         self.dma_steal = cycles.min(200) as u8;
     }
 
+    // The selector is the OR of five-bit destinations. State decoding
+    // validates it; expose the same bound at each dynamic array access.
+    #[inline(always)]
+    fn active_overlap(&mut self) -> &mut u8 {
+        debug_assert!(self.active < 32);
+        &mut self.overlap[self.active & 31]
+    }
+
     /// Advance to a scheduler event while DMA holds the CPU off the bus.
     pub fn stall(&mut self, cycles: u32) {
         self.cycles += u64::from(cycles);
-        self.overlap[self.active] = 0;
+        *self.active_overlap() = 0;
     }
 
     // DMA holds still fetch and consume a tick, but do not retire a load or PC.
     #[inline(always)]
     fn timed_fetch(&mut self, bus: &mut impl Bus) -> u32 {
         let word = self.fetch(bus);
-        if self.overlap[self.active] == 0 {
+        let overlap = self.active_overlap();
+        if *overlap == 0 {
             self.cycles += 1;
         } else {
-            self.overlap[self.active] -= 1;
+            *overlap -= 1;
         }
         word
     }
@@ -211,14 +220,16 @@ impl Cpu {
     // can still forward the uncommitted value.
     #[inline(always)]
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
-        let Some(load) = self.load.take() else {
+        let Some(load) = self.load else {
             // DO_LDS ORs even the dummy destination (0x22 & 31) into the
             // overlap selector, so an empty slot can redirect the next tick.
             self.active |= 2;
             return None;
         };
+        self.load = None;
+        debug_assert!(load.reg < 32);
         let canceled = replacing == Some(load.reg);
-        let reg = if canceled { 0 } else { load.reg };
+        let reg = if canceled { 0 } else { load.reg & 31 };
         self.gpr[reg] = load.value;
         self.overlap[reg] = load.latency;
         // Beetle's DO_LDS uses OR, even for consecutive distinct destinations.
