@@ -108,6 +108,18 @@ pub struct Core {
     av: AvInfo,
 }
 
+impl Core {
+    /// Returns the mounted disc identity used by snapshots and suitable for
+    /// keying per-disc host saves. Keep different card layouts separate.
+    ///
+    /// For CUE media this covers the sheet and every referenced sibling BIN.
+    /// The SDK recording ID covers only the selected file; use it for recordings
+    /// rather than substituting this disc identity.
+    pub fn disc_id(&self) -> [u8; 32] {
+        self.system.disc_id()
+    }
+}
+
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 

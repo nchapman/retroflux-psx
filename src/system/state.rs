@@ -30,7 +30,7 @@ impl System {
         + Drive::SIZE
         + DIGEST;
 
-    fn disc_id(&self) -> [u8; 32] {
+    pub(crate) fn disc_id(&self) -> [u8; 32] {
         self.bus.disc.as_ref().map_or([0; 32], |d| d.identity())
     }
 
@@ -138,6 +138,53 @@ impl System {
 mod tests {
     use super::*;
     use crate::bus::Memory;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn core_disc_id_follows_cue_siblings_across_mounts() -> std::io::Result<()> {
+        use crate::{
+            Core,
+            media::{DiscImage, SECTOR_BYTES},
+            mode,
+        };
+        use retroflux_sdk::{Emulator, PathContent};
+        use std::fs;
+
+        let sheet = b"FILE data.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\n\
+                      FILE audio.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";
+        let mut hash = blake3::Hasher::new();
+        let content_id = *hash.update(&[1]).update(sheet).finalize().as_bytes();
+        let mount_id = |audio: u8| -> std::io::Result<[u8; 32]> {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("disc.cue");
+            let mut data = [0; SECTOR_BYTES];
+            data[1..11].fill(0xff);
+            data[15] = 2;
+            fs::write(&path, sheet)?;
+            fs::write(dir.path().join("data.bin"), data)?;
+            fs::write(dir.path().join("audio.bin"), [audio; SECTOR_BYTES])?;
+            let disc = DiscImage::from_content(PathContent {
+                file: fs::File::open(path)?,
+                size: sheet.len() as u64,
+                content_id,
+            })?;
+            let mut system = System::from_memory(Memory::with_program(&[]));
+            system.bus.disc = Some(disc);
+            let mut core = Core {
+                system,
+                av: mode(320, 240, 2560, true),
+            };
+            let id = core.disc_id();
+            core.reset();
+            assert_eq!(core.disc_id(), id);
+            Ok(id)
+        };
+        let id = mount_id(7)?;
+        assert_ne!(id, content_id);
+        assert_eq!(id, mount_id(7)?);
+        assert_ne!(id, mount_id(8)?);
+        Ok(())
+    }
 
     #[test]
     fn rejected_socket_profiles_preserve_core_av_audio_cards_and_continuation() {
