@@ -1,5 +1,6 @@
-//! Cached polling loops. As in Beetle PSX 0e58788's CPU_PollStep, require a
-//! repeatable turn before advancing time. No disc-specific lists or patches.
+//! Polling loops in cache and immutable firmware. Like Beetle PSX 0e58788's
+//! CPU_PollStep, require a repeatable turn before advancing time. No
+//! disc-specific lists or patches.
 //! This is an effect check, not a second interpreter: even a rejected probe
 //! makes progress exclusively through the ordinary instruction path.
 
@@ -70,6 +71,10 @@ fn same_load(first: u32, second: u32) -> bool {
     first >> 26 == 35 && (first ^ second) & !0x001f_0000 == 0
 }
 
+fn uncached_bios(pc: u32) -> bool {
+    (0xbfc0_0000..0xbfc8_0000).contains(&pc)
+}
+
 impl Cpu {
     // Search only at the start of a scheduler window. The short prefix
     // covers a load, comparison and back edge without charging every
@@ -83,6 +88,26 @@ impl Cpu {
         bank: u8,
         accessed: impl Fn(&B) -> bool,
     ) {
+        // Long firmware waits may call into cached RAM and return to ROM.
+        // The link register is only a search hint; prove every instruction.
+        let budget = deadline.saturating_sub(self.cycles);
+        if budget >= 512
+            && [self.pc, self.next, self.gpr[31]]
+                .into_iter()
+                .any(uncached_bios)
+        {
+            for _ in 0..16 {
+                if self.load.is_some() {
+                    self.fixed_turn(bus, deadline, scan, bank);
+                    return;
+                }
+                self.step(bus);
+                if accessed(bus) || self.cycles >= deadline {
+                    return;
+                }
+            }
+            return;
+        }
         for _ in 0..8 {
             let Some(word) = self.cached_word(self.pc) else {
                 return;
@@ -90,7 +115,13 @@ impl Cpu {
             if self.load.is_some() {
                 // A load followed by JR can be a polling subroutine. Only
                 // attempt it when the whole call path can be checked.
-                if word & 0xfc00_003f == 8 || self.previous_device_read(scan) {
+                let returns = word & 0xfc00_003f == 8
+                    || (budget >= 256
+                        && word >> 26 == 9
+                        && self
+                            .cached_word(self.next)
+                            .is_some_and(|w| w & 0xfc00_003f == 8));
+                if returns || self.previous_device_read(scan) {
                     self.fixed_turn(bus, deadline, scan, bank);
                     return;
                 }
@@ -180,16 +211,30 @@ impl Cpu {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
         let mut start = self.poll_head()?;
-        for _ in 0..64 {
+        for _ in 0..128 {
             if self.cycles >= deadline || self.pc & 3 != 0 {
                 return None;
             }
-            let word = self.cached_word(self.pc)?;
+            // A cache miss normally mutates the instruction cache. In
+            // uncached firmware it reads immutable ROM instead. Prefer
+            // a matching cache slot just as fetch() does.
+            let word = if let Some(word) = self.cached_word(self.pc) {
+                word
+            } else if uncached_bios(self.pc) {
+                bus.read(physical(self.pc), 4)
+            } else {
+                return None;
+            };
             let rs = (word >> 21 & 31) as usize;
             let addr = physical(self.gpr[rs].wrapping_add(word as i16 as u32));
             match word >> 26 {
                 0 if matches!(word & 63, 0 | 2..=4 | 6..=9 | 33 | 35..=39 | 42 | 43) => (),
                 2..=7 | 9..=15 => (),
+                // ADD is pure only when it cannot enter the trap handler.
+                0 if word & 63 == 32
+                    && (self.gpr[rs] as i32)
+                        .checked_add(self.gpr[(word >> 16 & 31) as usize] as i32)
+                        .is_some() => {}
                 // PS_CDC_Write at offset zero only selects a bank. Re-selecting
                 // the current bank still synchronizes, but changes no deadline.
                 40 if addr == 0x1f80_1800
@@ -220,6 +265,8 @@ impl Cpu {
             if self.pc == start.pc
                 && self.delay_taken.is_none()
                 && self.next == self.pc.wrapping_add(4)
+                // The same subroutine can be visited several times in a turn.
+                && self.gpr == start.gpr
             {
                 return self.finish_turn(bus, deadline, start, None);
             }

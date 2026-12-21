@@ -606,6 +606,52 @@ mod tests {
     }
 
     #[test]
+    fn firmware_poll_proves_the_whole_turn_across_cached_calls() {
+        // Enable the cache; repeatedly load RAM and call a RAM subroutine.
+        let boot = [
+            0x3c01_fffe,
+            0x3402_0800,
+            0xac22_0130,
+            0x8c03_0100,
+            0x0000_f809,
+            0,
+            0x1000_fffc,
+            0,
+        ];
+        // ADD t0,v1,v1; JR ra; toggle t1 (two calls per repeated turn).
+        for (slot, folds) in [(0x3929_0001, true), (0x2529_0001, false)] {
+            let new = || {
+                let mut machine = System::from_memory(Memory::with_program(&boot));
+                for (addr, word) in [(0, 0x0063_4020), (4, 0x03e0_0008), (8, slot), (0x100, 7)] {
+                    machine.bus.devices.memory.write(addr, 4, word);
+                }
+                machine
+            };
+            let mut batch = new();
+            let mut single = new();
+            #[cfg(feature = "profile")]
+            let _ = crate::profile::take();
+            for _ in 0..32 {
+                batch.execute(true).unwrap();
+            }
+            #[cfg(feature = "profile")]
+            assert_eq!(
+                crate::profile::take()[crate::profile::Counter::CpuFoldedTurns as usize].1 > 0,
+                folds
+            );
+            while single.cpu.cycles() < batch.cpu.cycles() {
+                single.step().unwrap();
+            }
+            assert_eq!(batch.cpu.reg(8), 14);
+            let mut actual = vec![0; System::STATE_BYTES];
+            let mut expected = actual.clone();
+            batch.serialize(&mut actual).unwrap();
+            single.serialize(&mut expected).unwrap();
+            assert!(actual == expected, "folds={folds}");
+        }
+    }
+
+    #[test]
     fn cached_scanline_poll_matches_single_issue_across_retrace_edges() {
         // lhu t1,1110(t0); nop; b loop; delay slot
         for (mode, slot, folds) in [
