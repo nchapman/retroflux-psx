@@ -157,7 +157,7 @@ fn shade_batch(span: &Span, tex: [u16; 8], dither: [i16; 8]) -> [u16; 8] {
 }
 
 impl Paint {
-    #[inline]
+    #[inline(always)]
     fn write_batch(self, dst: &mut [u16; 8], tex: [u16; 8], mut pixels: [u16; 8]) {
         if let Some(mode) = self.blend {
             for i in 0..8 {
@@ -262,13 +262,24 @@ impl Gpu {
         if indices.len() >= 8 && disjoint_page::<DEPTH>(mode, &indices) {
             let offsets = std::array::from_fn(|i| dither[(indices.start + i) & 3] as i16);
             while indices.len() >= 8 {
-                let mut tex = [0; 8];
-                for sample in &mut tex {
-                    *sample =
-                        self.texel::<DEPTH>(span.attr[3] >> 12, span.attr[4] >> 12, mode, window);
-                    span.attr[3] = span.attr[3].wrapping_add(span.dx[3]);
-                    span.attr[4] = span.attr[4].wrapping_add(span.dx[4]);
-                }
+                let tex = if span.dx[3] == 4096 && span.dx[4] == 0 && span.attr[3] & (7 << 12) == 0
+                {
+                    let u = span.attr[3] >> 12;
+                    span.attr[3] = span.attr[3].wrapping_add(8 << 12);
+                    self.horizontal_texels::<DEPTH>(u, span.attr[4] >> 12, mode, window)
+                } else {
+                    std::array::from_fn(|_| {
+                        let sample = self.texel::<DEPTH>(
+                            span.attr[3] >> 12,
+                            span.attr[4] >> 12,
+                            mode,
+                            window,
+                        );
+                        span.attr[3] = span.attr[3].wrapping_add(span.dx[3]);
+                        span.attr[4] = span.attr[4].wrapping_add(span.dx[4]);
+                        sample
+                    })
+                };
                 let pixels = if RAW {
                     tex
                 } else {
@@ -306,6 +317,69 @@ impl Gpu {
 
     #[inline]
     fn texel<const DEPTH: u32>(&mut self, u: u32, v: u32, mode: u32, window: u32) -> u16 {
+        let (u, x, slot) = self.texture_location::<DEPTH>(u, v, mode, window);
+        let word = self.drawing.texture[slot][(x & 3) as usize];
+        match DEPTH {
+            0 => self.drawing.palette[((word >> ((u & 3) * 4)) & 15) as usize],
+            1 => self.drawing.palette[((word >> ((u & 1) * 8)) & 255) as usize],
+            _ => word,
+        }
+    }
+
+    // Window masks leave the low three U bits intact. Eight aligned texels
+    // therefore touch just one cache line for indexed color, or two in
+    // increasing fetch order for direct color. Only used on disjoint spans.
+    #[inline]
+    fn horizontal_texels<const DEPTH: u32>(
+        &mut self,
+        u: u32,
+        v: u32,
+        mode: u32,
+        window: u32,
+    ) -> [u16; 8] {
+        let (first, line) = self.texture_line::<DEPTH>(u, v, mode, window);
+        match DEPTH {
+            0 => {
+                let base = (first as usize >> 2) & 2;
+                std::array::from_fn(|i| {
+                    let word = line[base + (i >> 2)];
+                    self.drawing.palette[((word >> ((i & 3) * 4)) & 15) as usize]
+                })
+            }
+            1 => std::array::from_fn(|i| {
+                let word = line[i >> 1];
+                self.drawing.palette[((word >> ((i & 1) * 8)) & 255) as usize]
+            }),
+            _ => {
+                let (_, second) = self.texture_line::<DEPTH>(u + 4, v, mode, window);
+                let mut out = [0; 8];
+                out[..4].copy_from_slice(&line);
+                out[4..].copy_from_slice(&second);
+                out
+            }
+        }
+    }
+
+    #[inline]
+    fn texture_line<const DEPTH: u32>(
+        &mut self,
+        u: u32,
+        v: u32,
+        mode: u32,
+        window: u32,
+    ) -> (u32, [u16; 4]) {
+        let (u, _, slot) = self.texture_location::<DEPTH>(u, v, mode, window);
+        (u, self.drawing.texture[slot])
+    }
+
+    #[inline]
+    fn texture_location<const DEPTH: u32>(
+        &mut self,
+        u: u32,
+        v: u32,
+        mode: u32,
+        window: u32,
+    ) -> (u32, u32, usize) {
         let d = &mut self.drawing;
         let apply = |value: u32, bits: u32| {
             let mask = (bits & 31) << 3;
@@ -324,12 +398,7 @@ impl Gpu {
             d.tags[slot] = tag;
             d.texture[slot].copy_from_slice(&self.vram[tag as usize..][..4]);
         }
-        let word = d.texture[slot][(x & 3) as usize];
-        match DEPTH {
-            0 => d.palette[((word >> ((u & 3) * 4)) & 15) as usize],
-            1 => d.palette[((word >> ((u & 1) * 8)) & 255) as usize],
-            _ => word,
-        }
+        (u, x, slot)
     }
 }
 
@@ -367,9 +436,15 @@ mod tests {
                 for blend in 0..4 {
                     for mask in 0..4 {
                         // Disjoint row, disjoint columns and wrapped feedback.
-                        for (x, y, width, window) in
-                            [(1, 259, 8, 0x85421), (602, 2, 23, 0), (3, 0, 17, 0)]
-                        {
+                        for (x, y, width, window) in [
+                            (1, 259, 8, 0x85421),
+                            (602, 2, 23, 0),
+                            (3, 0, 17, 0),
+                            // Aligned horizontal batches cross U=255, with
+                            // and without window bits replacing U and V.
+                            (3, 260, 27, 0),
+                            (7, 260, 27, 0x01421),
+                        ] {
                             let mode = 15 | (depth << 7) | (blend << 5) | (((x & 1) as u32) << 9);
                             for g in [&mut gpu, &mut scalar] {
                                 g.drawing.set_mode(mode);
@@ -388,13 +463,14 @@ mod tests {
     fn compare_span(gpu: &mut Gpu, scalar: &mut Gpu, op: u8, x: i32, y: i32, width: i32) {
         // Jump between competing cache lines except on the feedback row.
         let paint = Paint::new(&gpu.drawing, op);
-        let mut span = Span::new([250, 7, 128, 63, 0]);
+        let horizontal = y == 260;
+        let mut span = Span::new([250, 7, 128, if horizontal { 248 } else { 63 }, 0]);
         span.dx = [
             0x3210,
             0xffff_a123,
             0x8123_4567,
             4096,
-            if y == 0 { 0 } else { 64 << 12 },
+            if horizontal || y == 0 { 0 } else { 64 << 12 },
         ];
         #[cfg(feature = "profile")]
         let _ = crate::profile::take();
