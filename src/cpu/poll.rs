@@ -48,6 +48,17 @@ struct Counter {
 }
 
 impl Counter {
+    fn observe_load(&mut self, address: u32, reg: usize) -> Option<()> {
+        let alias = address == self.address;
+        if alias && reg != self.reg {
+            return None;
+        }
+        if reg == self.reg {
+            self.live = alias;
+        }
+        Some(())
+    }
+
     fn observe_branch(&mut self, other: u32) {
         let distance = other.wrapping_sub(self.value).wrapping_mul(self.delta);
         self.limit = self.limit.min(distance.saturating_sub(1));
@@ -74,16 +85,25 @@ impl Cpu {
         }
     }
 
-    fn ram_word(&self, word: u32) -> Option<u32> {
+    // Return the containing physical word for alias checks. Only full
+    // words participate in the induction proof; narrow reads can truncate
+    // or sign-extend a counter and change the first equality turn.
+    fn ram_word(&self, word: u32, read_only: bool) -> Option<u32> {
         let base = self.gpr[(word >> 21 & 31) as usize];
         let addr = physical(base.wrapping_add(word as i16 as u32));
-        (addr < 0x80_0000 && addr & 3 == 0).then_some(addr & 0x1f_fffc)
+        let align = match word >> 26 {
+            32 | 36 if read_only => 0,
+            33 | 37 if read_only => 1,
+            35 => 3,
+            _ => return None,
+        };
+        (addr < 0x80_0000 && addr & align == 0).then_some(addr & 0x1f_fffc)
     }
 
     // LW r,off(base); NOP; ADDIU r,r,+/-1; SW r,off(base).
     // Do not coalesce stores when a diagnostic watch can observe them.
     fn counter_delta(&self, word: u32) -> Option<u32> {
-        if cfg!(feature = "diagnostics") {
+        if cfg!(feature = "diagnostics") || word >> 26 != 35 {
             return None;
         }
         let r = word >> 16 & 31;
@@ -162,7 +182,7 @@ impl Cpu {
         let head = pc.wrapping_sub(4);
         let load = self.cached_word(head)?;
         let pending = self.load?;
-        if load >> 26 != 35 || pending.reg != (load >> 16 & 31) as usize {
+        if !matches!(load >> 26, 32 | 33 | 35..=37) || pending.reg != (load >> 16 & 31) as usize {
             return None;
         }
         let mut start = Head {
@@ -176,7 +196,7 @@ impl Cpu {
             instructions: 0,
         };
         let mut counter = if let Some(delta) = self.counter_delta(load) {
-            let address = self.ram_word(load)?;
+            let address = self.ram_word(load, false)?;
             for _ in 0..3 {
                 start.step(self, bus);
             }
@@ -203,8 +223,8 @@ impl Cpu {
             let live = counter.as_ref().filter(|c| c.live).map(|c| c.reg);
             let uses = live == Some(rs) || live == Some(rt);
             match word >> 26 {
-                35 if live != Some(rs) => {
-                    let address = self.ram_word(word)?;
+                32 | 33 | 35..=37 if live != Some(rs) => {
+                    let address = self.ram_word(word, counter.is_none())?;
                     let last = self.pc == head;
                     start.step(self, bus);
                     if last {
@@ -219,13 +239,7 @@ impl Cpu {
                         return None;
                     }
                     if let Some(c) = &mut counter {
-                        let alias = address == c.address;
-                        if alias && rt != c.reg {
-                            return None;
-                        }
-                        if rt == c.reg {
-                            c.live = alias;
-                        }
+                        c.observe_load(address, rt)?;
                     } else if self.counter_delta(word).is_some() {
                         return Some(Probe::RetryAtCounter);
                     }

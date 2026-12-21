@@ -1,5 +1,6 @@
-//! Native spans. Texture lookups must stay interleaved with writes: a later
-//! cache miss in the span can fetch a word just written by that same span.
+//! Native spans. See Beetle PSX 0e58788, gpu_polygon.c (DrawSpanVec_T).
+//! Cache fills stay in pixel order, interleaved with writes
+//! whenever the texture page can overlap the destination.
 use super::{Drawing, Gpu};
 use std::ops::Range;
 
@@ -124,6 +125,73 @@ fn blend(back: u16, fore: u16, mode: u32) -> u16 {
     high | (result | result >> 16) as u16
 }
 
+// Windowing only replaces bits within the 8-bit UV coordinates. The full
+// page therefore bounds every read, including four-word aligned cache fills
+// (both page edges are multiples of 64 words). The palette is already latched.
+#[inline]
+fn disjoint_page<const DEPTH: u32>(mode: u32, indices: &Range<usize>) -> bool {
+    let page_y = (mode as usize & 16) << 4;
+    if (indices.start / 1024) & 256 != page_y {
+        return true;
+    }
+    // Rotate the clipped row so the possibly wrapped page starts at zero.
+    let page_x = (mode as usize & 15) * 64;
+    let x = indices.start.wrapping_sub(page_x) & 1023;
+    x >= (64 << DEPTH) && x + indices.len() <= 1024
+}
+
+// Keep the color math independent of the serial texture cache walk. All
+// intermediates fit in signed 16-bit lanes (the largest product is 31*255).
+#[inline]
+fn shade_batch(span: &Span, tex: [u16; 8], dither: [i16; 8]) -> [u16; 8] {
+    std::array::from_fn(|lane| {
+        let channel = |i: usize| {
+            let attr = span.attr[i].wrapping_add(span.dx[i].wrapping_mul(lane as u32));
+            let light = ((attr >> 12) & 255) as i16;
+            let value = ((tex[lane] >> (5 * i)) & 31) as i16;
+            let scaled = (value * light) >> 4;
+            ((scaled + dither[lane]) >> 3).clamp(0, 31) as u16
+        };
+        (tex[lane] & 0x8000) | channel(0) | channel(1) << 5 | channel(2) << 10
+    })
+}
+
+impl Paint {
+    #[inline]
+    fn write_batch(self, dst: &mut [u16; 8], tex: [u16; 8], mut pixels: [u16; 8]) {
+        if let Some(mode) = self.blend {
+            for i in 0..8 {
+                let mixed = blend(dst[i], pixels[i], mode);
+                if tex[i] & 0x8000 != 0 {
+                    pixels[i] = mixed;
+                }
+            }
+        }
+        #[cfg(feature = "profile")]
+        {
+            use crate::profile::{Counter, add};
+            let mut writes = 0;
+            let mut blended = 0;
+            for i in 0..8 {
+                if tex[i] != 0 && dst[i] & self.check == 0 {
+                    writes += 1;
+                    blended += u64::from(self.blend.is_some() && tex[i] & 0x8000 != 0);
+                }
+            }
+            add(Counter::GpuDrawWrites, writes);
+            add(Counter::GpuBlendedPixels, blended);
+        }
+        for i in 0..8 {
+            let write = (tex[i] != 0) & (dst[i] & self.check == 0);
+            dst[i] = if write {
+                pixels[i] | self.force
+            } else {
+                dst[i]
+            };
+        }
+    }
+}
+
 impl Gpu {
     pub(super) fn span(&mut self, op: u8, paint: Paint, y: i32, xs: Range<i32>, mut span: Span) {
         let base = y as usize * 1024;
@@ -181,7 +249,7 @@ impl Gpu {
         &mut self,
         paint: Paint,
         dither: [i32; 4],
-        indices: Range<usize>,
+        mut indices: Range<usize>,
         mut span: Span,
     ) {
         #[cfg(feature = "profile")]
@@ -191,6 +259,35 @@ impl Gpu {
         );
         let window = self.drawing.window;
         let mode = self.drawing.mode;
+        if indices.len() >= 8 && disjoint_page::<DEPTH>(mode, &indices) {
+            let offsets = std::array::from_fn(|i| dither[(indices.start + i) & 3] as i16);
+            while indices.len() >= 8 {
+                let mut tex = [0; 8];
+                for sample in &mut tex {
+                    *sample =
+                        self.texel::<DEPTH>(span.attr[3] >> 12, span.attr[4] >> 12, mode, window);
+                    span.attr[3] = span.attr[3].wrapping_add(span.dx[3]);
+                    span.attr[4] = span.attr[4].wrapping_add(span.dx[4]);
+                }
+                let pixels = if RAW {
+                    tex
+                } else {
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(
+                        crate::profile::Counter::GpuModulatedPixels,
+                        tex.iter().filter(|&&t| t != 0).count() as u64,
+                    );
+                    let shaded = shade_batch(&span, tex, offsets);
+                    for i in 0..3 {
+                        span.attr[i] = span.attr[i].wrapping_add(span.dx[i].wrapping_mul(8));
+                    }
+                    shaded
+                };
+                let dst = self.vram[indices.start..].first_chunk_mut::<8>().unwrap();
+                paint.write_batch(dst, tex, pixels);
+                indices.start += 8;
+            }
+        }
         for index in indices {
             let tex = self.texel::<DEPTH>(span.attr[3] >> 12, span.attr[4] >> 12, mode, window);
             if tex != 0 {
@@ -238,7 +335,85 @@ impl Gpu {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gpu, blend};
+    use super::{Gpu, Paint, Span, blend, disjoint_page};
+
+    #[test]
+    fn texture_page_guard_covers_wrapped_columns_and_both_row_banks() {
+        assert!(!disjoint_page::<2>(15, &(191..199)));
+        assert!(disjoint_page::<2>(15, &(192..960)));
+        assert!(!disjoint_page::<2>(15, &(952..961)));
+        assert!(disjoint_page::<0>(15, &(0..8)));
+        assert!(!disjoint_page::<1>(15, &(63..71)));
+        assert!(disjoint_page::<1>(15, &(64..72)));
+        let row = 256 * 1024;
+        assert!(disjoint_page::<2>(15, &(row..row + 8)));
+        assert!(!disjoint_page::<2>(31, &(row..row + 8)));
+    }
+
+    #[test]
+    fn textured_batches_and_feedback_match_single_pixel_spans() {
+        let mut gpu = Gpu::default();
+        for (i, word) in gpu.vram.iter_mut().enumerate() {
+            *word = if i % 5 == 0 {
+                0
+            } else {
+                (i as u16).wrapping_mul(0x9e37)
+            };
+        }
+        gpu.drawing.palette = std::array::from_fn(|i| (i as u16).wrapping_mul(0xb573));
+        let mut scalar = gpu.clone();
+        for depth in 0..3 {
+            for op in 0x34..=0x37 {
+                for blend in 0..4 {
+                    for mask in 0..4 {
+                        // Disjoint row, disjoint columns and wrapped feedback.
+                        for (x, y, width, window) in
+                            [(1, 259, 8, 0x85421), (602, 2, 23, 0), (3, 0, 17, 0)]
+                        {
+                            let mode = 15 | (depth << 7) | (blend << 5) | (((x & 1) as u32) << 9);
+                            for g in [&mut gpu, &mut scalar] {
+                                g.drawing.set_mode(mode);
+                                g.drawing.mask = mask;
+                                g.drawing.window = window;
+                                g.drawing.invalidate_texture();
+                            }
+                            compare_span(&mut gpu, &mut scalar, op, x, y, width);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn compare_span(gpu: &mut Gpu, scalar: &mut Gpu, op: u8, x: i32, y: i32, width: i32) {
+        // Jump between competing cache lines except on the feedback row.
+        let paint = Paint::new(&gpu.drawing, op);
+        let mut span = Span::new([250, 7, 128, 63, 0]);
+        span.dx = [
+            0x3210,
+            0xffff_a123,
+            0x8123_4567,
+            4096,
+            if y == 0 { 0 } else { 64 << 12 },
+        ];
+        #[cfg(feature = "profile")]
+        let _ = crate::profile::take();
+        gpu.span(op, paint, y, x..x + width, Span { ..span });
+        #[cfg(feature = "profile")]
+        let counts = crate::profile::take();
+        for i in x..x + width {
+            scalar.span(op, paint, y, i..i + 1, Span { ..span });
+            span.advance();
+        }
+        #[cfg(feature = "profile")]
+        assert_eq!(crate::profile::take(), counts);
+        let start = (y * 1024 + x) as usize;
+        let dst = start..start + width as usize;
+        assert_eq!(gpu.vram[dst.clone()], scalar.vram[dst]);
+        assert_eq!(gpu.credit, scalar.credit);
+        assert_eq!(gpu.drawing.tags, scalar.drawing.tags);
+        assert_eq!(gpu.drawing.texture, scalar.drawing.texture);
+    }
 
     #[test]
     fn packed_blending_matches_independent_channels_and_preserves_foreground_mask() {

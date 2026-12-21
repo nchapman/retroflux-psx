@@ -209,6 +209,7 @@ impl Cpu {
 
     // A second load to the same destination cancels writeback; LWL/LWR
     // can still forward the uncommitted value.
+    #[inline(always)]
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
         let Some(load) = self.load.take() else {
             // DO_LDS ORs even the dummy destination (0x22 & 31) into the

@@ -495,6 +495,34 @@ fn cached_ram_poll_stops_before_deadlines_and_rejects_device_reads() {
 }
 
 #[test]
+fn read_only_polls_preserve_signed_and_unsigned_ram_lanes() {
+    // LB/LBU at the last byte; LH/LHU at the high half of the same word.
+    for load in [0x8002_0203, 0x9002_0203, 0x8402_0202, 0x9402_0202] {
+        check_poll(&[load, 0, 0x1444_fffd, 0], 0x8001_0000, 0, true);
+    }
+}
+
+#[test]
+fn counter_poll_cannot_fold_a_narrow_alias_of_the_changing_word() {
+    // Increment, then read the low byte through the same register before
+    // comparing. After wrap, the branch observes zero, not the full count.
+    let program = [
+        0x8c02_0200,
+        0,
+        0x2442_0001,
+        0xac02_0200,
+        0x9002_0200,
+        0,
+        0x1044_0004,
+        0,
+        0x3c02_0000,
+        0x1000_fff6,
+        0,
+    ];
+    check_poll(&program, 248, 0, false);
+}
+
+#[test]
 fn cached_counter_stops_at_equality_across_signed_and_unsigned_wrap() {
     // Increment a RAM counter; exit on equality, otherwise clear r2 and loop.
     let mut program = [

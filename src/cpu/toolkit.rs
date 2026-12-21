@@ -11,6 +11,7 @@ mod alu;
 impl Cpu {
     // Latch operands before issue. Consuming or replacing a register ends
     // overlap *before* the previous load can install its own latency.
+    #[inline(always)]
     fn issue<const N: usize>(&mut self, dependencies: [usize; N]) {
         for reg in dependencies {
             self.end_overlap(reg);
