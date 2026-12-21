@@ -388,7 +388,7 @@ source = "git+https://github.com/nchapman/retroflux.git?rev=5f0edbb64e400f819bf0
 
 [[package]]
 name = "retroflux-psx"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "blake3",
  "chd",
@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-psx-libretro"
-version = "0.1.0"
+version = "0.2.0-rc.1"
 dependencies = [
  "retroflux-libretro-export",
  "retroflux-psx",
