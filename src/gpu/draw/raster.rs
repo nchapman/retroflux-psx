@@ -253,10 +253,23 @@ impl Gpu {
         mut span: Span,
     ) {
         #[cfg(feature = "profile")]
-        crate::profile::add(
-            crate::profile::Counter::GpuTextureSamples,
-            indices.len() as u64,
-        );
+        {
+            use crate::profile::{Counter::*, add};
+            let n = indices.len() as u64;
+            add(GpuTextureSamples, n);
+            add(GpuTextureSpans, 1);
+            if RAW {
+                add(GpuRawSamples, n);
+            }
+            if n < 8 {
+                add(GpuShortTextureSpans, 1);
+                add(GpuShortSamples, n);
+            } else if disjoint_page::<DEPTH>(self.drawing.mode, &indices) {
+                add(GpuTailSamples, n % 8);
+            } else {
+                add(GpuFeedbackSamples, n);
+            }
+        }
         let window = self.drawing.window;
         let mode = self.drawing.mode;
         if indices.len() >= 8 && disjoint_page::<DEPTH>(mode, &indices) {
@@ -264,10 +277,14 @@ impl Gpu {
             while indices.len() >= 8 {
                 let tex = if span.dx[3] == 4096 && span.dx[4] == 0 && span.attr[3] & (7 << 12) == 0
                 {
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::GpuHorizontalSamples, 8);
                     let u = span.attr[3] >> 12;
                     span.attr[3] = span.attr[3].wrapping_add(8 << 12);
                     self.horizontal_texels::<DEPTH>(u, span.attr[4] >> 12, mode, window)
                 } else {
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::GpuGatherSamples, 8);
                     std::array::from_fn(|_| {
                         let sample = self.texel::<DEPTH>(
                             span.attr[3] >> 12,
@@ -482,7 +499,45 @@ mod tests {
             span.advance();
         }
         #[cfg(feature = "profile")]
-        assert_eq!(crate::profile::take(), counts);
+        {
+            use crate::profile::Counter::*;
+            let mut scalar_counts = crate::profile::take();
+            // Batching changes the path, but not the sample count or any
+            // emulated work (including cache misses and actual writes).
+            let paths = [
+                GpuShortSamples,
+                GpuFeedbackSamples,
+                GpuTailSamples,
+                GpuHorizontalSamples,
+                GpuGatherSamples,
+            ];
+            for work in [&counts, &scalar_counts] {
+                let samples = paths.iter().map(|&c| work[c as usize].1).sum::<u64>();
+                assert_eq!(samples, work[GpuTextureSamples as usize].1);
+            }
+            // The page begins at column 960. Only the wider texture
+            // formats wrap back to the fixture at column 3 of row zero.
+            let expected = match y {
+                0 if gpu.drawing.mode & 0x180 != 0 => [0, 17, 0, 0, 0],
+                0 => [0, 0, 1, 0, 16],
+                2 => [0, 0, 7, 0, 16],
+                259 => [0, 0, 0, 0, 8],
+                260 => [0, 0, 3, 24, 0],
+                _ => unreachable!(),
+            };
+            assert_eq!(paths.map(|c| counts[c as usize].1), expected);
+            assert_eq!(counts[GpuTextureSpans as usize].1, 1);
+            assert_eq!(counts[GpuShortTextureSpans as usize].1, 0);
+            assert_eq!(scalar_counts[GpuShortSamples as usize].1, width as u64);
+            assert_eq!(scalar_counts[GpuShortTextureSpans as usize].1, width as u64);
+            for counter in paths
+                .into_iter()
+                .chain([GpuTextureSpans, GpuShortTextureSpans])
+            {
+                scalar_counts[counter as usize] = counts[counter as usize];
+            }
+            assert_eq!(scalar_counts, counts);
+        }
         let start = (y * 1024 + x) as usize;
         let dst = start..start + width as usize;
         assert_eq!(gpu.vram[dst.clone()], scalar.vram[dst]);

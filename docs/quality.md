@@ -152,6 +152,25 @@ runs deliberately skip the full disc hash. Never commit these files. Check
 full replay separately: a restored window cannot detect prefix divergence
 or transient differences in audio and video.
 
+For a work breakdown, repeat with
+`cargo run --locked --release --features profile --example window`. The
+example prints counters to stderr for the same 120 frames, excluding the
+prefix and checkpoint restore. Check that the digest still matches. Use
+only **uninstrumented** builds for timing: alternate baseline and candidate
+order, take medians, and keep the checkpoint and inputs fixed.
+
+- Divide `gpu.short_texture_spans` by `gpu.texture_spans` to measure how
+  often clipped textured rows have fewer than eight pixels. The five
+  `dist.gpu.texture.*` counts partition samples, not spans: short rows,
+  long rows kept scalar by the feedback guard, scalar tails, aligned
+  horizontal batches and other (gather) batches. `gpu.raw_samples` overlaps
+  these categories and includes transparent texels.
+- Compare `spu.released_steps` and `spu.interpolations` with
+  `spu.voice_steps`. Released steps still run decoder checks and advance
+  pitch; frozen voices are excluded from all three counts. Noise samples
+  bypass interpolation. Use both released-heavy and interpolation-heavy
+  windows when evaluating mixer changes.
+
 The scheduler considers only cached RAM polls with repeatable pipeline
 state. Unlike Beetle PSX `0e58788ab10521f18a96c5b0a956589044a7c6c1`
 (`cpu.c`, `CPU_PollStep`), discovery needs no patch list. A turn must finish

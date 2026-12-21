@@ -296,6 +296,8 @@ impl Spu {
                 }
                 let modulation = if fm & bit != 0 { previous } else { 0 };
                 if !key_on && voice.advance_released(modulation) {
+                    #[cfg(feature = "profile")]
+                    crate::profile::add(crate::profile::Counter::SpuReleasedSteps, 1);
                     previous = 0;
                 } else {
                     previous = voice.sample(noisy.then_some(self.noise.bits as i16));

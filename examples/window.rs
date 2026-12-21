@@ -72,7 +72,13 @@ fn main() -> Result<(), CoreError> {
         .ok_or("truncated window")?;
     host.restore_save_ram(card)?;
     host.restore_state(state)?;
+    #[cfg(feature = "profile")]
+    native_retroflux_psx::profile::take(); // Exclude checkpoint creation and restore.
     let elapsed = play(&mut host, &mut inputs, frames)?;
+    #[cfg(feature = "profile")]
+    for (name, count) in native_retroflux_psx::profile::take() {
+        eprintln!("{name} {count}");
+    }
     let mut digest = blake3::Hasher::new();
     digest
         .update(&host.capture_state()?)

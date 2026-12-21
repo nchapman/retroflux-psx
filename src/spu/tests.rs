@@ -374,5 +374,7 @@ fn profile_distinguishes_frozen_voices_and_full_decoders() {
     let counts = take();
     assert_eq!(counts[Counter::SpuMixes as usize].1, 5);
     assert_eq!(counts[Counter::SpuVoiceSteps as usize].1, 4 * 24);
+    assert_eq!(counts[Counter::SpuReleasedSteps as usize].1, 3 * 24);
+    assert_eq!(counts[Counter::SpuInterpolations as usize].1, 24);
     assert_eq!(counts[Counter::SpuAdpcmWords as usize].1, 3 * 24);
 }

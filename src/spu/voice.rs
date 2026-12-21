@@ -150,6 +150,8 @@ impl Voice {
         let signal = if let Some(value) = noise {
             i32::from(value)
         } else {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::SpuInterpolations, 1);
             let mut sum = 0;
             for (i, tap) in gaussian::taps(self.phase >> 4).into_iter().enumerate() {
                 sum += i32::from(self.decoded[(self.read_pos + i) & 31]) * tap;
