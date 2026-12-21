@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! SIO0, digital P1 and memory card 1. Ported from Mednafen / Beetle PSX
+//! SIO0, digital pads and memory cards. Ported from Mednafen / Beetle PSX
 //! `mednafen/psx/frontio.c` at 0e58788ab10521f18a96c5b0a956589044a7c6c1.
 //! Both devices see the same clocks; their selection bytes are disjoint.
-//! Port 2 always returns the pulled-up line and never acknowledges.
+//! Only one socket has DTR asserted. Switching sockets discards the old
+//! transaction and DSR pulse (frontio.c:896–915, 1056–1064, 5366–5404).
 
 mod devices;
 mod state;
@@ -20,20 +21,26 @@ const MODE: u32 = DATA + 8;
 const CONTROL: u32 = DATA + 10;
 const BAUD: u32 = DATA + 14;
 
-/// Size of the sole connected card, in bytes.
+/// Size of one card, in bytes.
 pub const CARD_SIZE: usize = 128 * 1024;
 
-/// SIO0 controller, two front ports and slot 1 save RAM. Clone for a full branch.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Socket2 {
+    pub pad: bool,
+    pub card: bool,
+}
+
+/// SIO0 controller, two front ports and host save RAM. Clone for a full branch.
 #[derive(Clone)]
 pub struct FrontIo {
     serial: SerialState,
-    card: Card,
+    cards: Box<[u8]>,
+    changes: u64,
 }
 
-#[derive(Clone)]
-struct Card {
-    bytes: Box<[u8]>,
-    changes: u64,
+struct Card<'a> {
+    bytes: &'a mut [u8],
+    changes: &'a mut u64,
 }
 
 /// Continuation without host-owned save RAM, including any staged sector.
@@ -41,8 +48,9 @@ struct Card {
 pub struct SerialState {
     controller: Controller,
     port: Port,
-    buttons: u16,
-    written: bool,
+    socket2: Socket2,
+    buttons: [u16; 2],
+    written: [bool; 2],
 }
 
 #[derive(Clone, Default)]
@@ -68,30 +76,47 @@ struct Shift {
 
 impl Default for FrontIo {
     fn default() -> Self {
-        Self {
-            serial: SerialState::default(),
-            card: Card {
-                bytes: devices::formatted_card(),
-                changes: 0,
-            },
-        }
+        Self::new(Socket2::default())
     }
 }
 
 impl FrontIo {
-    /// Slot 1 save RAM in raw sector order.
+    pub(crate) fn new(socket2: Socket2) -> Self {
+        let card = devices::formatted_card();
+        Self {
+            serial: SerialState {
+                socket2,
+                ..Default::default()
+            },
+            cards: if socket2.card {
+                card.repeat(2).into_boxed_slice()
+            } else {
+                card
+            },
+            changes: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.serial = SerialState {
+            socket2: self.serial.socket2,
+            ..Default::default()
+        };
+    }
+
+    /// Contiguous raw save RAM in slot order.
     pub fn card(&self) -> &[u8] {
-        &self.card.bytes
+        &self.cards
     }
 
     /// Mutable host mapping of the same bytes used by serial reads and writes.
     pub fn card_mut(&mut self) -> &mut [u8] {
-        &mut self.card.bytes
+        &mut self.cards
     }
 
     /// Count of successful serial writes that changed save RAM, excluding host edits.
     pub fn card_changes(&self) -> u64 {
-        self.card.changes
+        self.changes
     }
 
     /// Snapshot the in-flight transfer, controller and pad, excluding save RAM.
@@ -100,14 +125,31 @@ impl FrontIo {
     }
 
     /// Resume a snapshot without replacing or relocating host-owned save RAM.
-    pub fn restore_serial(&mut self, state: SerialState) {
+    ///
+    /// # Errors
+    /// Rejects a different startup configuration before changing any state.
+    pub fn restore_serial(&mut self, state: SerialState) -> Result<(), &'static str> {
+        if self.serial.socket2 != state.socket2 {
+            return Err("wrong controller or card configuration");
+        }
         self.serial = state;
+        Ok(())
     }
 
     /// Active-high PSX order, low bit first: Select, L3, R3, Start, Up, Right,
     /// Down, Left, L2, R2, L1, R1, Triangle, Circle, Cross, Square.
     pub fn set_buttons(&mut self, buttons: u16) {
-        self.serial.buttons = buttons;
+        self.serial.buttons[0] = buttons;
+    }
+
+    pub(crate) fn second_pad_connected(&self) -> bool {
+        self.serial.socket2.pad
+    }
+
+    pub(crate) fn set_second_buttons(&mut self, buttons: u16) {
+        if self.serial.socket2.pad {
+            self.serial.buttons[1] = buttons;
+        }
     }
 
     /// IRQ_SIO (I_STAT bit 7). Sample after advancing and after control writes.
@@ -167,7 +209,17 @@ impl FrontIo {
         }
         let reply = if c.selected() {
             // Each new clock also cancels a not-yet-started DSR pulse.
-            let (reply, delay) = s.port.clock(bit, s.buttons, &mut s.written, &mut self.card);
+            let slot = c.slot();
+            let buttons = (slot == 0 || s.socket2.pad).then_some(s.buttons[slot]);
+            let mut card = Card {
+                bytes: self
+                    .cards
+                    .chunks_mut(CARD_SIZE)
+                    .nth(slot)
+                    .unwrap_or_default(),
+                changes: &mut self.changes,
+            };
+            let (reply, delay) = s.port.clock(bit, buttons, &mut s.written[slot], &mut card);
             c.ack_delay = delay;
             reply
         } else {
@@ -232,6 +284,7 @@ impl FrontIo {
             }
             MODE => c.mode = value & MODE_MASK,
             CONTROL => {
+                let old_slot = c.slot();
                 c.control = value & CONTROL_MASK;
                 if value & 0x10 != 0 {
                     c.irq = false;
@@ -239,7 +292,7 @@ impl FrontIo {
                 if value & 0x40 != 0 {
                     *c = Controller::default();
                 }
-                if !c.selected() {
+                if !c.selected() || old_slot != c.slot() {
                     self.serial.port = Port::default();
                     c.ack_delay = 0;
                     c.ack_left = 0;
@@ -254,7 +307,11 @@ impl FrontIo {
 
 impl Controller {
     fn selected(&self) -> bool {
-        self.control & 0x2002 == 2
+        self.control & 2 != 0
+    }
+
+    fn slot(&self) -> usize {
+        usize::from(self.control & 0x2000 != 0)
     }
 
     fn period(&self) -> u32 {

@@ -40,7 +40,8 @@ fn transfer(io: &mut FrontIo, input: u8, delay: u32) -> u8 {
         io.advance(1);
         assert!(io.irq());
         assert_eq!(io.read(STATUS, 2), 0x281);
-        io.write(CONTROL, 2, SELECT | 0x10);
+        let control = io.read(CONTROL, 2);
+        io.write(CONTROL, 2, control | 0x10);
         io.advance(31);
         assert_eq!(io.read(STATUS, 2), 0x81);
         io.advance(1);
@@ -131,13 +132,22 @@ fn formatted_card_matches_reference_load_sha256() {
 
 fn card(io: &mut FrontIo, command: u8, sector: u16, flag: u8) {
     select(io, SELECT);
+    card_header(io, command, sector, flag);
+}
+
+fn card_header(io: &mut FrontIo, command: u8, sector: u16, flag: u8) {
     let [hi, lo] = sector.to_be_bytes();
     let header = [0x81, command, 0, 0, hi, lo].map(|input| transfer(io, input, 256));
     assert_eq!(header, [0xff, flag, 0x5a, 0x5d, 0, hi]);
 }
 
 fn stage(io: &mut FrontIo, sector: u16, xor: u8) {
-    card(io, b'W', sector, 8);
+    select(io, SELECT);
+    stage_selected(io, sector, xor);
+}
+
+fn stage_selected(io: &mut FrontIo, sector: u16, xor: u8) {
+    card_header(io, b'W', sector, 8);
     let mut echo = sector as u8;
     for byte in (0..127).chain([0xfe]) {
         assert_eq!(transfer(io, byte, 256), echo);
@@ -167,19 +177,24 @@ fn serial_write_commits_at_final_ack_then_reads_back_with_checksum() {
     branch.write(CONTROL, 2, 0);
     branch.advance(1);
     assert_eq!(branch.card()[CARD_SIZE - 1], 0);
-    branch.restore_serial(checkpoint.clone());
+    branch.restore_serial(checkpoint.clone()).unwrap();
     branch.advance(1);
     assert_eq!(branch.card()[0], 42);
     assert_eq!(&branch.card()[1..], &io.card()[1..]);
     // Replaying against already-committed host RAM must not dirty it twice.
-    branch.restore_serial(checkpoint);
+    branch.restore_serial(checkpoint).unwrap();
     branch.advance(1);
     assert_eq!(branch.card_changes(), 1);
     read_last_sector(&mut io, 0);
 }
 
 fn read_last_sector(io: &mut FrontIo, flag: u8) {
-    card(io, b'R', 1023, flag);
+    select(io, SELECT);
+    read_selected(io, flag);
+}
+
+fn read_selected(io: &mut FrontIo, flag: u8) {
+    card_header(io, b'R', 1023, flag);
     for expected in [0x5c, 0x5d, 3, 0xff]
         .into_iter()
         .chain(0..127)
@@ -266,7 +281,9 @@ fn snapshot_preserves_latched_pad_and_pending_ack() {
     io.advance(BYTE + 63);
     io.set_buttons(0);
     let mut branch = FrontIo::default();
-    branch.restore_serial(decode(&snapshot(&io)).unwrap());
+    branch
+        .restore_serial(decode(&snapshot(&io)).unwrap())
+        .unwrap();
     for port in [&mut io, &mut branch] {
         assert_eq!(port.next_event(), Some(1));
         port.advance(1);
@@ -291,11 +308,11 @@ fn snapshot_rejects_invalid_shift_phase_and_card_indices() {
     let bytes = snapshot(&io);
     io.card_mut().fill(0xaa);
     assert_eq!(bytes, snapshot(&io));
-    io.restore_serial(decode(&bytes).unwrap());
+    io.restore_serial(decode(&bytes).unwrap()).unwrap();
     assert_eq!(transfer(&mut io, 0, 256), 0);
     assert_eq!(transfer(&mut io, 0, 256), 0xaa);
     // TX remaining, port bit, phase tag, byte cursor, sector high byte.
-    for (offset, value) in [(8, 9), (29, 8), (32, 255), (33, 128), (41, 4)] {
+    for (offset, value) in [(8, 9), (32, 8), (35, 255), (36, 128), (44, 4)] {
         let mut bad = bytes;
         bad[offset] = value;
         assert!(decode::<SerialState>(&bad).is_err(), "offset {offset}");
@@ -308,7 +325,9 @@ fn snapshot_resumes_partial_sector_with_running_checksum() {
     card(&mut io, b'W', 100, 8);
     transfer(&mut io, 0x35, 256);
     let mut branch = FrontIo::default();
-    branch.restore_serial(decode(&snapshot(&io)).unwrap());
+    branch
+        .restore_serial(decode(&snapshot(&io)).unwrap())
+        .unwrap();
     for port in [&mut io, &mut branch] {
         for _ in 1..128 {
             transfer(port, 0xaa, 256);
@@ -322,4 +341,85 @@ fn snapshot_resumes_partial_sector_with_running_checksum() {
     }
     assert_eq!(io.card(), branch.card());
     assert_eq!(snapshot(&io), snapshot(&branch));
+}
+
+const SECOND: u32 = SELECT | 0x2000;
+
+#[test]
+fn sockets_poll_independent_pads_and_switching_cancels_dsr() {
+    let mut io = FrontIo::new(Socket2 {
+        pad: true,
+        card: false,
+    });
+    io.set_buttons(0x1234);
+    io.set_second_buttons(0x5678);
+    select(&mut io, SECOND);
+    assert_eq!(transfer(&mut io, 0x81, 0), 0xff);
+    for (control, low, high) in [(SELECT, 0x34, 0x12), (SECOND, 0x78, 0x56)] {
+        select(&mut io, control);
+        assert_eq!(transfer(&mut io, 1, 64), 0xff);
+        assert_eq!(transfer(&mut io, 0x42, 64), 0x41);
+        assert_eq!(transfer(&mut io, 0, 64), 0x5a);
+        assert_eq!(transfer(&mut io, 0, 64), !low);
+        assert_eq!(transfer(&mut io, 0, 0), !high);
+    }
+    for elapsed in [63, 64] {
+        select(&mut io, SECOND);
+        io.write(DATA, 1, 1);
+        io.advance(BYTE + elapsed);
+        assert_eq!(io.read(DATA, 1), 0xff);
+        io.write(CONTROL, 2, SELECT | 0x10);
+        assert_eq!(io.next_event(), None);
+        assert_eq!(io.read(STATUS, 2), 1);
+        assert_eq!(transfer(&mut io, 0x81, 256), 0xff);
+    }
+}
+
+#[test]
+fn switching_before_commit_discards_staged_card_without_crossing_slots() {
+    let config = Socket2 {
+        pad: false,
+        card: true,
+    };
+    let mut io = FrontIo::new(config);
+    let initial = io.card().to_vec();
+    assert_eq!(initial.len(), 2 * CARD_SIZE);
+    assert_eq!(initial[..CARD_SIZE], initial[CARD_SIZE..]);
+    select(&mut io, SECOND);
+    assert_eq!(transfer(&mut io, 1, 0), 0xff);
+    for (from, to) in [(SELECT, SECOND), (SECOND, SELECT)] {
+        select(&mut io, from);
+        stage_selected(&mut io, 1023, 0x7d);
+        io.write(DATA, 1, 0);
+        io.advance(BYTE - 1);
+        io.write(CONTROL, 2, to);
+        io.advance(1);
+        assert_eq!(io.next_event(), None);
+        assert_eq!(io.card(), initial);
+        assert_eq!(io.card_changes(), 0);
+    }
+    select(&mut io, SECOND);
+    stage_selected(&mut io, 1023, 0x7d);
+    let staged = decode(&snapshot(&io)).unwrap();
+    // A forged configuration must not resume a write into an absent card.
+    let mut forged = snapshot(&io);
+    forged[SerialState::SIZE - 1] = 0;
+    assert!(decode::<SerialState>(&forged).is_err());
+    io.reset();
+    assert_eq!(io.card(), initial);
+    io.restore_serial(staged).unwrap();
+    assert_eq!(transfer(&mut io, 0, 256), 0x5d);
+    assert_eq!(transfer(&mut io, 0, 0), b'G');
+    assert_eq!(io.card_changes(), 1);
+    assert_eq!(io.card()[..CARD_SIZE], initial[..CARD_SIZE]);
+    card(&mut io, b'R', 1023, 8);
+    select(&mut io, SECOND);
+    read_selected(&mut io, 0);
+    let mut fresh = FrontIo::new(config);
+    fresh.card_mut().copy_from_slice(io.card());
+    for machine in [&mut fresh, &mut io] {
+        machine.reset();
+        select(machine, SECOND);
+        read_selected(machine, 8);
+    }
 }

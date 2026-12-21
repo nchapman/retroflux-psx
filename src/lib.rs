@@ -29,13 +29,13 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 use bus::BIOS_NAME;
 use media::DiscImage;
 use retroflux_sdk::{
-    AvInfo, Button, Content, CoreError, CoreInfo, Emulator, Firmware, FirmwareRequirement,
-    FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
+    AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
+    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
 };
 use system::System;
 
 // Beetle PSX input.c (see NOTICE-Beetle): descriptor order is the active-high
-// serial pad bitmap. Only port one is connected in the NTSC-U profile.
+// serial pad bitmap. Port two is optional for playtesting.
 const fn button(button: Button, description: &'static str) -> InputDescriptor {
     InputDescriptor {
         port: 0,
@@ -108,7 +108,33 @@ pub struct Core {
     av: AvInfo,
 }
 
+const PAD2: &str = "retroflux_psx_pad2";
+const CARD2: &str = "retroflux_psx_card2";
+
+fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
+    frontio::Socket2 {
+        pad: options.contains(&(PAD2, "enabled")),
+        card: options.contains(&(CARD2, "enabled")),
+    }
+}
+
 impl Emulator for Core {
+    const OPTIONS: &'static [CoreOption] = &[
+        CoreOption {
+            key: PAD2,
+            description: "Digital controller 2 (reload required)",
+            default: "disabled",
+            values: &["disabled", "enabled"],
+        },
+        CoreOption {
+            key: CARD2,
+            description: "Memory card 2 (use separate 256 KiB save, reload required)",
+            default: "disabled",
+            values: &["disabled", "enabled"],
+        },
+    ];
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[PAD2, CARD2];
+    const ATOMIC_RESTORE: bool = true;
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
@@ -152,7 +178,7 @@ impl Emulator for Core {
 
     fn load_path(
         content: PathContent,
-        _: &[(&str, &str)],
+        options: &[(&str, &str)],
         firmware: Firmware<'_>,
     ) -> Result<Self, CoreError> {
         let bios = firmware
@@ -161,7 +187,7 @@ impl Emulator for Core {
         let disc = DiscImage::from_content(content)
             .map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
         Ok(Self {
-            system: System::load(BIOS_NAME, bios, disc)?,
+            system: System::load_configured(BIOS_NAME, bios, disc, socket2(options))?,
             av: mode(320, 240, 2560, true),
         })
     }
@@ -172,6 +198,10 @@ impl Emulator for Core {
 
     fn system_ram(&self) -> &[u8] {
         self.system.ram()
+    }
+
+    fn save_ram_bytes(&self) -> usize {
+        self.system.card().len()
     }
 
     fn init_save_ram(&self, bytes: &mut [u8]) {
@@ -186,7 +216,13 @@ impl Emulator for Core {
         // Beetle applies the previous frame's timing at retro_run entry,
         // but the crop window follows this frame's display writes.
         let (_, interlaced) = self.system.display_timing();
-        self.system.run_frame(buttons(frame.joypad(0)))?;
+        let first = buttons(frame.joypad(0));
+        let second = if self.system.second_pad_connected() {
+            buttons(frame.joypad(1))
+        } else {
+            0
+        };
+        self.system.run_pads([first, second])?;
         frame.copy_save_ram_from(self.system.card())?;
         let (pixels, width, height) = self.system.frame();
         let (clocks, _) = self.system.display_timing();

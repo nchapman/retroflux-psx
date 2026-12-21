@@ -7,9 +7,9 @@ routes](suites/gameplay/README.md#frozen-coverage): 114,720 frames of video,
 audio, AV metadata, system RAM and save RAM. This covers the recorded inputs
 and settings, not every game or hardware configuration.
 
-The target is single-disc NTSC-U with full BIOS boot, an interpreter, stock
-clocks and disc speed, 1× software rendering, a digital pad on port 1, port 2
-disconnected and one memory card in slot 1. Other regions, analog controllers,
+The default acceptance target is single-disc NTSC-U with full BIOS boot,
+an interpreter, stock clocks and disc speed, 1× software rendering, a digital
+pad on port 1, port 2 disconnected and one memory card in slot 1. Other regions, analog controllers,
 disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
 [acceptance requirements](ROADMAP.md).
 
@@ -21,9 +21,49 @@ Loading requires both:
 - The pinned US `scph5501.bin` (512 KiB, checked by name, size and BLAKE3).
   Supply it separately to the SDK or in the libretro system directory.
 
-The core exposes 2 MiB of system RAM and 128 KiB of card save RAM. Machine
-states are separate from host-managed card data. Restore both to replay a
-checkpoint with its original card.
+By default the core exposes 2 MiB of system RAM and 128 KiB of card save RAM.
+Machine states are separate from host-managed card data. Restore both to
+replay a checkpoint with its original card.
+
+## Optional second controller and card (playtesting only)
+
+Set either startup option to `enabled` in the frontend or pass the key/value
+pair to the SDK at load. Both default to `disabled`. **Close and reload the
+content** after a change; reset does not reconfigure the sockets.
+
+- `retroflux_psx_pad2`: connect a second digital pad. Map frontend player 2
+  to a joypad. This alone leaves the save format unchanged.
+- `retroflux_psx_card2`: connect slot 2, independently of the pad. Save RAM
+  becomes exactly 262144 bytes: two raw 131072-byte cards in slot order.
+  New sessions initialize both formatted; reset preserves their contents.
+
+**Never point both layouts at the same save file.** The frontend owns the
+file and may truncate, pad or overwrite it. Before changing the card option:
+
+1. Close the frontend, back up the original raw save, and select a separate
+   save directory/profile for two cards. If you cannot isolate saves, keep
+   slot 2 disabled. Disable automatic state loading for the new profile.
+2. Start fresh there, or migrate a copy **before** launching with slot 2:
+
+   ```sh
+   cargo run --locked --example expand_card -- "$BACKUP_128K" "$NEW_PATH_256K"
+   ```
+
+   Use the exact new filename your frontend expects. The tool requires an
+   uncompressed 131072-byte input, copies it unchanged into slot 1, appends
+   an empty formatted slot 2 and refuses to replace any existing destination.
+   It checks size, not filesystem integrity. The core never converts files.
+3. To switch back, close the frontend, disable slot 2 and reselect the
+   original save directory. Changes made in the new profile stay there.
+
+Snapshots now use version 6 and require the same pad and card settings;
+version 5 states are not compatible. Snapshot restore never restores the
+card contents. Save and restore the matching host buffer separately.
+
+The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/mednafen/psx/frontio.c#L896-L915):
+with DTR asserted, control bit `0x2000` selects the second socket. Switching
+sockets cancels the old ACK and any uncommitted sector write. Neither new
+option is part of the frozen single-card gameplay claim.
 
 ## Playtesting and diagnosing load failures
 
@@ -60,7 +100,7 @@ export does not forward detailed core validation errors.
 
 ## Building locally
 
-**The SDK and Lab pin `e069954` is unpublished.** It is a local commit in the sibling
+**The SDK and Lab pin `5f0edbb` is unpublished.** It is a local commit in the sibling
 `../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
 it must already have the revision cached or be configured to fetch it from
 that checkout. A fresh fetch from the public URL alone is insufficient.

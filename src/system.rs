@@ -6,7 +6,7 @@ mod state;
 use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Cpu};
 use crate::dma::Dma;
-use crate::frontio::FrontIo;
+use crate::frontio::{FrontIo, Socket2};
 #[cfg(test)]
 use crate::media::ChdDisc;
 use crate::media::DiscImage;
@@ -42,6 +42,10 @@ impl System {
     }
 
     fn from_memory(memory: Memory) -> Self {
+        Self::configured(memory, Socket2::default())
+    }
+
+    fn configured(memory: Memory, socket2: Socket2) -> Self {
         let mut timers = Timers::default();
         timers.set_vblank(true);
         Self {
@@ -49,7 +53,7 @@ impl System {
             bus: SystemBus {
                 devices: Devices::new(memory),
                 interrupts: Interrupts::default(),
-                serial: FrontIo::default(),
+                serial: FrontIo::new(socket2),
                 link: link::Link::default(),
                 timers,
                 dma: Dma::default(),
@@ -65,8 +69,17 @@ impl System {
     /// # Errors
     /// Fails if firmware validation or initial media access fails.
     pub fn load(name: &str, bios: &[u8], disc: impl Into<DiscImage>) -> io::Result<Self> {
-        let mut system = Self::power(name, bios).map_err(io::Error::other)?;
-        let mut disc = disc.into();
+        Self::load_configured(name, bios, disc.into(), Socket2::default())
+    }
+
+    pub(crate) fn load_configured(
+        name: &str,
+        bios: &[u8],
+        mut disc: DiscImage,
+        socket2: Socket2,
+    ) -> io::Result<Self> {
+        let mut system =
+            Self::configured(Memory::new(name, bios).map_err(io::Error::other)?, socket2);
         disc.read_sector(0).map_err(|e| {
             io::Error::new(e.kind(), format!("cannot read PlayStation sector 0: {e}"))
         })?;
@@ -86,7 +99,7 @@ impl System {
         bus.devices.mdec = Default::default();
         bus.devices.cd = Default::default();
         bus.interrupts = Default::default();
-        bus.serial.restore_serial(FrontIo::default().serial_state());
+        bus.serial.reset();
         bus.timers = Timers::default();
         bus.timers.set_vblank(true);
         bus.dma = Default::default();
@@ -106,7 +119,7 @@ impl System {
     pub fn ram(&self) -> &[u8] {
         self.bus.devices.memory.ram()
     }
-    /// Slot one nonvolatile bytes.
+    /// Nonvolatile card bytes in slot order.
     pub fn card(&self) -> &[u8] {
         self.bus.serial.card()
     }
@@ -134,7 +147,16 @@ impl System {
     /// # Errors
     /// Propagates host media failures and a stalled raster.
     pub fn run_frame(&mut self, buttons: u16) -> io::Result<()> {
-        self.bus.serial.set_buttons(buttons);
+        self.run_pads([buttons, 0])
+    }
+
+    pub(crate) fn second_pad_connected(&self) -> bool {
+        self.bus.serial.second_pad_connected()
+    }
+
+    pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
+        self.bus.serial.set_buttons(buttons[0]);
+        self.bus.serial.set_second_buttons(buttons[1]);
         let start = self.bus.devices.gpu.frame_count();
         let limit = self.cpu.cycles() + 3_000_000;
         while self.bus.devices.gpu.frame_count() == start {

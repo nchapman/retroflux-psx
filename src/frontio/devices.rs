@@ -83,9 +83,9 @@ impl Port {
     pub(super) fn clock(
         &mut self,
         bit: u8,
-        buttons: u16,
+        buttons: Option<u16>,
         written: &mut bool,
-        card: &mut Card,
+        card: &mut Card<'_>,
     ) -> (u8, u32) {
         let reply = (self.output >> self.bits) & 1;
         self.input |= bit << self.bits;
@@ -105,20 +105,22 @@ impl Port {
     fn exchange(
         &mut self,
         input: u8,
-        buttons: u16,
+        buttons: Option<u16>,
         written: &mut bool,
-        card: &mut Card,
+        card: &mut Card<'_>,
     ) -> (Phase, Option<u8>) {
         use Phase::*;
         let (next, byte) = match self.phase {
-            Select if input == 1 => {
+            Select if input == 1 && buttons.is_some() => {
                 self.ack = 64;
                 (PadCommand, 0x41)
             }
-            PadCommand if input == 0x42 => (PadLow((!buttons).to_le_bytes()), 0x5a),
+            PadCommand if input == 0x42 => {
+                (PadLow((!buttons.unwrap_or_default()).to_le_bytes()), 0x5a)
+            }
             PadLow([lo, hi]) => (PadHigh(hi), lo),
             PadHigh(hi) => (Done, hi),
-            Select if input == 0x81 => {
+            Select if input == 0x81 && !card.bytes.is_empty() => {
                 self.ack = 256;
                 (CardCommand, if *written { 0 } else { 8 })
             }
@@ -189,7 +191,7 @@ impl Port {
                 let target = &mut card.bytes[offset..offset + SECTOR];
                 if target != self.staged {
                     target.copy_from_slice(&self.staged);
-                    card.changes = card.changes.wrapping_add(1);
+                    *card.changes = card.changes.wrapping_add(1);
                 }
                 *written = true;
                 (Done, b'G')

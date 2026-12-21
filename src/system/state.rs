@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 5;
+const VERSION: u16 = 6;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
 
@@ -115,6 +115,9 @@ impl System {
             return Err(invalid("device and IRQ line disagree"));
         }
         let bus = &mut self.bus;
+        // Last fallible step: restore_serial checks the startup profile before
+        // assigning. Nothing below it can reject the staged machine.
+        bus.serial.restore_serial(serial).map_err(invalid)?;
         memory.apply(&mut bus.devices.memory);
         self.audio.clear();
         self.cpu = cpu;
@@ -122,7 +125,6 @@ impl System {
         bus.timers = timers;
         bus.dma = dma;
         bus.dma_elapsed = dma_elapsed;
-        bus.serial.restore_serial(serial);
         bus.link = link;
         bus.devices.gpu = gpu;
         bus.devices.spu = spu;
@@ -136,6 +138,67 @@ impl System {
 mod tests {
     use super::*;
     use crate::bus::Memory;
+
+    #[test]
+    fn rejected_socket_profiles_preserve_core_av_audio_cards_and_continuation() {
+        use crate::{CARD2, Core, PAD2, frontio::CARD_SIZE, mode, socket2};
+        use retroflux_sdk::Emulator;
+
+        const { assert!(Core::ATOMIC_RESTORE) };
+        let make = |options: &[(&str, &str)]| Core {
+            system: System::configured(Memory::with_program(&[0]), socket2(options)),
+            av: mode(320, 240, 2560, true),
+        };
+        let pad = (PAD2, "enabled");
+        let card = (CARD2, "enabled");
+        let mut live = make(&[pad, card]);
+        assert_eq!(live.save_ram_bytes(), 2 * CARD_SIZE);
+        let mut cards = vec![0; live.save_ram_bytes()];
+        live.init_save_ram(&mut cards);
+        assert_eq!(cards[..CARD_SIZE], cards[CARD_SIZE..]);
+        cards[8192] = 1;
+        cards[CARD_SIZE + 8192] = 2;
+        live.system.card_mut().copy_from_slice(&cards);
+        let ptr = live.system.card().as_ptr();
+        live.reset();
+        live.system.step().unwrap();
+        live.system.audio.push([123, -456]);
+        let av = live.av_info();
+        let mut before = vec![0; Core::STATE_BYTES];
+        live.serialize(&mut before).unwrap();
+        let mut bytes = before.clone();
+        for options in [&[][..], &[pad], &[card]] {
+            let other = make(options);
+            assert_eq!(
+                other.save_ram_bytes(),
+                if options.contains(&card) {
+                    2 * CARD_SIZE
+                } else {
+                    CARD_SIZE
+                }
+            );
+            other.serialize(&mut bytes).unwrap();
+            let err = live.unserialize(&bytes).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("wrong controller or card configuration"),
+                "{err}"
+            );
+            live.serialize(&mut bytes).unwrap();
+            assert!(bytes == before);
+            assert_eq!(live.av_info(), av);
+            assert_eq!(live.system.audio(), [[123, -456]]);
+            assert_eq!(live.system.card().as_ptr(), ptr);
+            assert_eq!(live.system.card(), cards);
+        }
+        live.system.step().unwrap();
+        live.system.card_mut()[CARD_SIZE] = 42;
+        live.unserialize(&before).unwrap();
+        assert_eq!(live.system.card()[CARD_SIZE], 42);
+        assert!(live.system.audio().is_empty());
+        live.serialize(&mut bytes).unwrap();
+        assert!(bytes == before);
+    }
 
     #[test]
     fn incompatible_and_inconsistent_states_leave_the_live_machine_intact() {

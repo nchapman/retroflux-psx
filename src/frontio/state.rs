@@ -3,7 +3,7 @@ use super::*;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 impl State for SerialState {
-    const SIZE: usize = 4 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 3 + Port::SIZE;
+    const SIZE: usize = 5 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 6 + Port::SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         let c = &self.controller;
@@ -19,7 +19,9 @@ impl State for SerialState {
         w.write(&c.irq)?;
         w.write(&self.buttons)?;
         w.write(&self.written)?;
-        w.write(&self.port)
+        w.write(&self.port)?;
+        w.write(&self.socket2.pad)?;
+        w.write(&self.socket2.card)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -36,10 +38,18 @@ impl State for SerialState {
             ack_left: r.read()?,
             irq: r.read()?,
         };
-        let buttons = r.read()?;
-        let written = r.read()?;
+        let buttons: [u16; 2] = r.read()?;
+        let written: [bool; 2] = r.read()?;
         let port: Port = r.read()?;
-        if !controller.valid() || !port.valid_controller(&controller) {
+        let socket2 = Socket2 {
+            pad: r.read()?,
+            card: r.read()?,
+        };
+        if !controller.valid()
+            || !port.valid_controller(&controller, socket2)
+            || (!socket2.pad && buttons[1] != 0)
+            || (!socket2.card && written[1])
+        {
             return Err(Error::new(
                 offset,
                 Kind::Invariant("invalid serial controller"),
@@ -47,6 +57,7 @@ impl State for SerialState {
         }
         Ok(Self {
             controller,
+            socket2,
             buttons,
             written,
             port,

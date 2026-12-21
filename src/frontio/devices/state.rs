@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::super::Controller;
+use super::super::{Controller, Socket2};
 use super::*;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
@@ -40,7 +40,12 @@ impl State for Port {
 }
 
 impl Port {
-    pub(in crate::frontio) fn valid_controller(&self, c: &Controller) -> bool {
+    pub(in crate::frontio) fn valid_controller(&self, c: &Controller, socket2: Socket2) -> bool {
+        // ACK length identifies the selected device throughout its transaction.
+        if c.slot() == 1 && ((self.ack == 64 && !socket2.pad) || (self.ack == 256 && !socket2.card))
+        {
+            return false;
+        }
         (c.selected() || (self.bits == 0 && matches!(self.phase, Phase::Select)))
             && c.ack_delay <= self.ack
             && (c.ack_delay == 0 || (self.bits == 0 && c.ack_left == 0))
