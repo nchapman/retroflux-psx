@@ -55,6 +55,7 @@ impl State for Dma {
                 kick,
                 drain: draining.then_some(old),
             };
+            dma.scheduled |= channel.schedule_bit(index);
         }
         Ok(dma)
     }

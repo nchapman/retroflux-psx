@@ -69,6 +69,9 @@ pub trait DmaBus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dma {
     channels: [Channel; 7],
+    // Derived from channel state, never serialized. A completed transfer
+    // stays scheduled until the last word's clock debt has been paid.
+    scheduled: u8,
     control: u32,
     irq_control: u32,
     irq_flags: u8,
@@ -131,7 +134,11 @@ impl Dma {
                 match offset & 12 {
                     0 => channel.transfer.base = value & ADDRESS,
                     4 => channel.transfer.block = value,
-                    _ => channel.set_control(index, value),
+                    _ => {
+                        channel.set_control(index, value);
+                        self.scheduled =
+                            (self.scheduled & !(1 << index)) | channel.schedule_bit(index);
+                    }
                 }
             }
             _ => (),
@@ -156,7 +163,11 @@ impl Dma {
         crate::profile::add(crate::profile::Counter::DmaUpdates, 1);
         self.phase = (self.phase + clocks % EVENT_CLOCKS) % EVENT_CLOCKS;
         // Beetle grants independent budgets in channel order, not DPCR priority order.
-        for (index, channel) in self.channels.iter_mut().enumerate() {
+        let mut pending = self.scheduled;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let channel = &mut self.channels[index];
             let enabled = self.control & (8 << (4 * index)) != 0;
             if let Some(mut old) = channel.drain.take() {
                 if old.run(index, enabled, DRAIN_CLOCKS, bus) == Outcome::Fault {
@@ -181,6 +192,10 @@ impl Dma {
                     outcome = later;
                 }
             }
+            // The kick and drain have both been consumed.
+            if !t.busy() && t.clocks == 0 {
+                self.scheduled &= !(1 << index);
+            }
             match outcome {
                 Outcome::Fault => self.irq_control |= FORCE_IRQ,
                 Outcome::Complete if self.irq_control & (1 << (16 + index)) != 0 => {
@@ -197,9 +212,11 @@ impl Dma {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.channels
-            .iter()
-            .all(|c| !c.transfer.busy() && !c.kick && c.drain.is_none())
+        self.scheduled == 0
+            || self
+                .channels
+                .iter()
+                .all(|c| !c.transfer.busy() && !c.kick && c.drain.is_none())
     }
 
     /// Whether GPU DMA is started or still inside a packet.
@@ -216,6 +233,9 @@ impl Dma {
 
     /// CPU halt request after servicing the current tick.
     pub fn cpu_halted(&self, bus: &impl DmaBus) -> bool {
+        if self.scheduled == 0 {
+            return false;
+        }
         let gpu = &self.channels[GPU].transfer;
         self.channels
             .iter()
@@ -240,6 +260,12 @@ impl Dma {
 }
 
 impl Channel {
+    fn schedule_bit(&self, index: usize) -> u8 {
+        u8::from(
+            self.transfer.busy() || self.transfer.clocks != 0 || self.kick || self.drain.is_some(),
+        ) << index
+    }
+
     fn set_control(&mut self, index: usize, value: u32) {
         let t = &mut self.transfer;
         if t.control & START != 0 {

@@ -264,6 +264,32 @@ fn unsupported_expansion_channel_stays_pending() {
 }
 
 #[test]
+fn completed_channel_pays_final_word_debt_even_after_restore() {
+    use retroflux_state::{State, decode, encode};
+    let mut dma = Dma::default();
+    let mut bus = Bus::default();
+    bus.ram.extend([(0, 11), (4, 22)]);
+    dma.write(DPCR, 0x80000);
+    // Two 48-cycle words complete on the initial 64-cycle kick.
+    start(&mut dma, &mut bus, SPU, 0, 2, FROM_RAM);
+    assert!(dma.idle());
+    assert_eq!(bus.spu, [11, 22]);
+    let mut bytes = [0; Dma::SIZE];
+    encode(&dma, &mut bytes).unwrap();
+    let mut restored = decode::<Dma>(&bytes).unwrap();
+    for d in [&mut dma, &mut restored] {
+        d.advance(31, &mut bus);
+        assert_eq!(d.channels[SPU].transfer.clocks, -1);
+        d.advance(1, &mut bus);
+        assert_eq!(d.channels[SPU].transfer.clocks, 0);
+        d.advance(96, &mut bus);
+        assert_eq!(d.next_event_in(), EVENT_CLOCKS);
+    }
+    assert_eq!(dma, restored);
+    assert_eq!(bus.spu, [11, 22]);
+}
+
+#[test]
 fn snapshot_resumes_word_debt_and_same_tick_restart() {
     use retroflux_state::{State, decode, encode};
     let mut dma = Dma::default();
