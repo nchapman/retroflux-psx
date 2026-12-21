@@ -142,8 +142,7 @@ impl Cpu {
     // can straddle an event; only cache hits can skip to the exact deadline.
     pub(crate) fn halt_fetch(&mut self, bus: &mut impl Bus, until_event: u32) {
         let deadline = self.cycles + u64::from(until_event);
-        self.fetch(bus);
-        self.issue_clock();
+        self.timed_fetch(bus);
         if self.pc < 0xa000_0000 && self.cache.control & ENABLE != 0 && self.cycles < deadline {
             self.stall((deadline - self.cycles) as u32);
         }
@@ -228,8 +227,7 @@ impl Cpu {
         self.end_overlap(mem.rs);
         // A fault retires even a matching load; only a valid read replaces it.
         let Some((start, width)) = access.span(address) else {
-            self.commit_load(None);
-            return Err(Exception::Load(address));
+            return self.trap(Exception::Load(address));
         };
         let consecutive = self.load.is_some();
         let old = self.gpr[mem.rt];

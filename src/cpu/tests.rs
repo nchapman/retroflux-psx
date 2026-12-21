@@ -168,6 +168,55 @@ fn jalr_uses_old_target_and_faults_only_after_the_slot() {
 }
 
 #[test]
+fn misaligned_target_preempts_irq_without_retiring_the_slot_load() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= 0x401;
+    cpu.gpr[1] = 3;
+    let mut bus = Memory::bios(&[0x0020_0008, 0x8c02_0000]); // jr r1; lw r2,0(zero)
+    bus.put(0, &[42]);
+    bus.put(BIOS + 0x180, &[0x2443_0001, 0x2444_0001]);
+    run(&mut cpu, &mut bus, 2);
+    cpu.set_irq(true);
+    cpu.step(&mut bus);
+    assert_eq!(bus.reads, [(BIOS, 4), (BIOS + 4, 4), (0, 4)]);
+    assert_eq!((cpu.pc(), cpu.cycles(), cpu.reg(2)), (RESET + 0x180, 17, 0));
+    assert_eq!((cpu.cop0(14), cpu.cop0(8), cpu.cop0(CAUSE)), (3, 3, 0x410));
+    // No instruction issued at the bad target. The handler still sees a load delay.
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!((cpu.reg(2), cpu.reg(3), cpu.reg(4)), (42, 1, 43));
+}
+
+#[test]
+fn jump_in_slot_uses_queued_pc_for_region_link_and_fault_context() {
+    let mut cpu = Cpu::default();
+    cpu.gpr[1] = 0x8000_0100;
+    let mut bus = Memory::bios(&[0x0020_0008, 0x0c00_0020]); // jr r1; jal 0x80
+    bus.put(0x100, &[0x0000_000c]); // syscall in the JAL slot
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!((cpu.pc(), cpu.reg(31)), (0x8000_0100, 0x8000_0104));
+    cpu.step(&mut bus);
+    assert_eq!(bus.reads, [(BIOS, 4), (BIOS + 4, 4), (0x100, 4)]);
+    assert_eq!((cpu.cop0(14), cpu.cop0(6)), (0x8000_00fc, 0x8000_0080));
+    assert_eq!((cpu.cop0(CAUSE), cpu.cycles()), (0xc000_0020, 15));
+}
+
+#[test]
+fn dma_refetch_holds_the_slot_until_irq_dispatch() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= 0x401;
+    let mut bus = Memory::bios(&[0x1000_0004, 0x2401_0007]);
+    cpu.step(&mut bus);
+    cpu.set_irq(true);
+    cpu.halt_fetch(&mut bus, 2);
+    assert_eq!((cpu.pc(), cpu.cycles()), (RESET + 4, 10));
+    cpu.step(&mut bus);
+    assert_eq!(bus.reads, [(BIOS, 4), (BIOS + 4, 4), (BIOS + 4, 4)]);
+    assert_eq!((cpu.reg(1), cpu.cycles()), (0, 15));
+    assert_eq!((cpu.cop0(14), cpu.cop0(6)), (RESET, RESET + 20));
+    assert_eq!(cpu.cop0(CAUSE), 0xd000_0400);
+}
+
+#[test]
 fn irq_pushes_status_commits_prior_load_and_rfe_restores_mode() {
     let mut cpu = Cpu::default();
     let mut bus = Memory::bios(&[0x2401_0401, 0x4081_6000, 0x8c02_0004, 0x2403_0007]);
@@ -350,6 +399,21 @@ fn cache_fills_only_tail_and_keeps_stale_code_until_invalidated() {
 }
 
 #[test]
+fn cached_dma_hold_skips_to_deadline_without_committing_load() {
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    bus.put(0, &[0x8c04_0010, 0x2485_0001, 0x2486_0001, 0]);
+    bus.put(16, &[123]);
+    cpu.step(&mut bus);
+    assert_eq!(cpu.cycles(), 30);
+    cpu.halt_fetch(&mut bus, 11);
+    assert_eq!((cpu.pc(), cpu.cycles(), cpu.reg(4)), (4, 41, 0));
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!((cpu.reg(4), cpu.reg(5), cpu.reg(6)), (123, 1, 124));
+    assert_eq!(cpu.cycles(), 42);
+    assert_eq!(&bus.reads[3..], &[(0, 4), (4, 4), (8, 4), (12, 4), (16, 4)]);
+}
+
+#[test]
 fn cached_load_overlaps_until_register_dependency() {
     let (mut cpu, mut bus) = cached(0, 0x800);
     bus.put(0, &[0x8c04_0010, 0, 0x2485_0001, 0]);
@@ -483,6 +547,31 @@ fn cop2_faults_precede_interlocks_and_bus_access() {
         assert_eq!(bus.reads.len(), 4);
         assert!(bus.writes.is_empty());
     }
+}
+
+#[test]
+fn cop2_slot_defers_irq_then_interrupt_commits_transfer_at_target() {
+    let mut cpu = Cpu::default();
+    cpu.cop0[SR] |= CU2 | 0x401;
+    cpu.gpr[1] = 42;
+    let mut bus = Memory::bios(&[
+        0x4881_0800, // mtc2 r1,VZ0
+        0x1000_0002, // beq zero,zero,+2
+        0x4802_0800, // mfc2 r2,VZ0
+        0,
+        0x8c02_0000, // preempted: must not cancel the pending MFC2
+    ]);
+    run(&mut cpu, &mut bus, 2);
+    cpu.set_irq(true);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc(), cpu.reg(2), cpu.cycles()), (RESET + 16, 0, 15));
+    cpu.step(&mut bus);
+    assert_eq!((cpu.cop0(14), cpu.cop0(CAUSE)), (RESET + 16, 0x3000_0400));
+    assert_eq!((cpu.reg(2), cpu.cycles()), (42, 20));
+    assert_eq!(
+        bus.reads,
+        [(BIOS, 4), (BIOS + 4, 4), (BIOS + 8, 4), (BIOS + 16, 4)]
+    );
 }
 
 #[test]

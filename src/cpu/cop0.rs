@@ -88,8 +88,7 @@ impl Cpu {
                 Ok(Flow::Next)
             }
             ControlTransfer("...... 00.10 ..... ................") => {
-                self.commit_load(None);
-                Err(Exception::Reserved)
+                self.trap(Exception::Reserved)
             }
             Bc0("...... 01.00 .... sense:bool imm:s16") => {
                 self.commit_load(None);

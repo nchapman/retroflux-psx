@@ -42,6 +42,14 @@ impl Cpu {
         Ok(Flow::Next)
     }
 
+    // Link wins over a pending load to the same register. The branch condition
+    // or register target must already be latched when the link aliases a source.
+    fn issue_link<const N: usize>(&mut self, sources: [usize; N], dst: usize) {
+        self.end_overlap(dst);
+        self.issue(sources);
+        self.gpr[dst] = self.next.wrapping_add(4);
+    }
+
     fn conditional<const N: usize>(
         &mut self,
         sources: [usize; N],
@@ -77,8 +85,7 @@ impl Cpu {
             Regimm(0x01) => {
                 let taken = ((self.gpr[rs] as i32) < 0) != (rt & 1 != 0);
                 if matches!(rt, 16 | 17) {
-                    self.issue([rs, 31]);
-                    self.gpr[31] = self.next.wrapping_add(4);
+                    self.issue_link([rs], 31);
                 } else {
                     self.issue([rs]);
                 }
@@ -87,15 +94,11 @@ impl Cpu {
             Jump("0000001 link:bool") => {
                 let target = word & 0x03ff_ffff;
                 if link {
-                    self.issue([31]);
-                    self.gpr[31] = self.next.wrapping_add(4);
+                    self.issue_link([], 31);
                 } else {
                     self.issue([]);
                 }
-                Ok(Flow::Branch(
-                    true,
-                    (self.next & 0xf000_0000) | (target << 2),
-                ))
+                Ok(Flow::Taken((self.next & 0xf000_0000) | (target << 2)))
             }
             Beq(0x04) => self.conditional([rs, rt], imm, self.gpr[rs] == self.gpr[rt]),
             Bne(0x05) => self.conditional([rs, rt], imm, self.gpr[rs] != self.gpr[rt]),
@@ -132,11 +135,6 @@ impl Cpu {
         }
     }
 
-    fn trap(&mut self, fault: Exception) -> Outcome {
-        self.commit_load(None);
-        Err(fault)
-    }
-
     #[decoder(8)]
     fn special(&mut self, function: u8, rs: usize, rt: usize, rd: usize, shift: u32) -> Outcome {
         let (a, b) = (self.gpr[rs], self.gpr[rt]);
@@ -149,11 +147,13 @@ impl Cpu {
             Srlv(0x06) => self.write_result(both, rd, srl(b, a)),
             Srav(0x07) => self.write_result(both, rd, sra(b, a)),
             JumpRegister("0000100 link:bool") => {
-                self.issue([rs, rd]);
                 if link {
-                    self.gpr[rd] = self.next.wrapping_add(4);
+                    self.issue_link([rs], rd);
+                } else {
+                    // Beetle tracks rd as a dependency even for JR.
+                    self.issue([rs, rd]);
                 }
-                Ok(Flow::Branch(true, a))
+                Ok(Flow::Taken(a))
             }
             Syscall(0x0c) => self.trap(Exception::Syscall),
             Break(0x0d) => self.trap(Exception::Break),

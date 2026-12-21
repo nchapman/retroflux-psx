@@ -88,7 +88,9 @@ impl Default for Cpu {
 
 enum Flow {
     Next,
-    Branch(bool, u32),
+    // Even a failed condition puts the following instruction in a delay slot.
+    NotTaken,
+    Taken(u32),
 }
 
 type Outcome = Result<Flow, Exception>;
@@ -130,49 +132,61 @@ impl Cpu {
         self.overlap[self.active] = 0;
     }
 
-    fn issue_clock(&mut self) {
+    // DMA holds still fetch and consume a tick, but do not retire a load or PC.
+    fn timed_fetch(&mut self, bus: &mut impl Bus) -> u32 {
+        let word = self.fetch(bus);
         if self.overlap[self.active] == 0 {
             self.cycles += 1;
         } else {
             self.overlap[self.active] -= 1;
         }
+        word
     }
 
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
     pub fn step(&mut self, bus: &mut impl Bus) {
+        // A fetch fault precedes even IRQ arbitration. No instruction issues,
+        // so a load from the branch slot survives into the exception handler.
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
             return;
         }
-        let word = self.fetch(bus);
-        self.issue_clock();
+        let word = self.timed_fetch(bus);
 
         let status = self.cop0[SR];
         let irq = status & 1 != 0 && status & self.cop0[CAUSE] & 0xff00 != 0;
-        let result = if irq && word >> 26 != 18 {
-            self.commit_load(None);
-            Err(Exception::Interrupt)
+        // COP2 defers the interrupt, unlike LWC2/SWC2. The fetched word
+        // supplies Cause.CE even when an interrupt preempts its execution.
+        let result = if irq && word >> 26 != 0x12 {
+            self.trap(Exception::Interrupt)
         } else {
             self.execute(bus, word)
         };
         self.gpr[0] = 0;
         match result {
             Err(e) => self.exception(e, word),
-            Ok(flow) => {
-                self.pc = self.next;
-                self.next = self.next.wrapping_add(4);
-                self.delay_taken = match flow {
-                    Flow::Next => None,
-                    Flow::Branch(taken, target) => {
-                        if taken {
-                            self.next = target;
-                        }
-                        Some(taken)
-                    }
-                };
-            }
+            Ok(flow) => self.advance(flow),
         }
+    }
+
+    fn advance(&mut self, flow: Flow) {
+        // The queued PC is the next instruction even for a branch in a slot.
+        // Only a successful issue may discard the old exception context.
+        self.pc = self.next;
+        let sequential = self.pc.wrapping_add(4);
+        (self.next, self.delay_taken) = match flow {
+            Flow::Next => (sequential, None),
+            Flow::NotTaken => (sequential, Some(false)),
+            Flow::Taken(target) => (target, Some(true)),
+        };
+    }
+
+    // For traps before operand issue. Once a handler has retired the pending
+    // load, return Err directly: even an empty commit changes overlap timing.
+    fn trap(&mut self, fault: Exception) -> Outcome {
+        self.commit_load(None);
+        Err(fault)
     }
 
     fn end_overlap(&mut self, reg: usize) {
@@ -200,6 +214,10 @@ impl Cpu {
     }
 
     fn branch(&self, imm: u32, taken: bool) -> Flow {
-        Flow::Branch(taken, self.next.wrapping_add(imm << 2))
+        if taken {
+            Flow::Taken(self.next.wrapping_add(imm << 2))
+        } else {
+            Flow::NotTaken
+        }
     }
 }

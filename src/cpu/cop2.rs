@@ -12,8 +12,7 @@ impl Cpu {
     #[decoder(32)]
     pub(super) fn cop2(&mut self, word: u32) -> Outcome {
         if !self.cop_enabled(2) {
-            self.commit_load(None);
-            return Err(Exception::Unusable);
+            return self.trap(Exception::Unusable);
         }
         match word {
             FromGte("...... 000 control:bool 0 rt:r5 rd:r5 ...........") => {
