@@ -3,7 +3,11 @@
 
 use native_core::{Core, bus::BIOS_NAME};
 use retroflux_libretro_export::sys;
-use retroflux_sdk::{AvInfo, Button, CoreError, NativeSession, Step, StereoSample};
+use retroflux_sdk::{
+    AvInfo, Button, Control, CoreError, Device, NativeSession, Step, StereoSample,
+};
+
+mod controllers;
 use retroflux_test_host::{PixelFormat, TestHost};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
@@ -50,6 +54,21 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
     // SAFETY: command-specific ABI payloads, borrowed for this callback only.
     unsafe {
         match cmd {
+            sys::RETRO_ENVIRONMENT_GET_VARIABLE if controllers::ACTIVE.get() => {
+                let var = &mut *data.cast::<sys::retro_variable>();
+                match std::ffi::CStr::from_ptr(var.key).to_bytes() {
+                    b"retroflux_psx_pad1" | b"retroflux_psx_pad2" => {
+                        var.value = c"dualshock".as_ptr();
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            sys::RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE if controllers::ACTIVE.get() => {
+                (*data.cast::<sys::retro_rumble_interface>()).set_rumble_state =
+                    Some(controllers::rumble);
+                true
+            }
             sys::RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY => {
                 data.cast::<*const c_char>().write(DIRECTORY.get());
                 true
@@ -76,6 +95,9 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
 
 extern "C" fn poll() {}
 extern "C" fn input(port: u32, device: u32, index: u32, id: u32) -> i16 {
+    if controllers::ACTIVE.get() {
+        return controllers::input(port, device, index, id);
+    }
     i16::from(
         (port, device, index) == (0, sys::RETRO_DEVICE_JOYPAD, 0)
             && id < 16
@@ -105,7 +127,8 @@ unsafe extern "C" fn audio(data: *const i16, count: usize) -> usize {
 }
 
 fn load(path: &Path, bios: &[u8]) -> Result<TestHost<Core>, CoreError> {
-    let session = NativeSession::<Core>::load_path(path, &[], &[(BIOS_NAME, bios)])?;
+    let session =
+        NativeSession::<Core>::load_path(path, controllers::options(), &[(BIOS_NAME, bios)])?;
     let path = CString::new(path.to_str().unwrap())?;
     let game = sys::retro_game_info {
         path: path.as_ptr(),
@@ -402,6 +425,7 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         replay(&mut fresh_host, 0, &initial, &early)?;
         // SAFETY: all snapshots are owned; the first game is no longer running.
         unsafe { retro_unload_game() };
+        controllers::check(&path, &bios)?;
         if let Some(recording) = std::env::var_os("PSX_RECORDING") {
             let mut gameplay = load(&path, &bios)?;
             recorded_branches(&mut gameplay, &path, Path::new(&recording))?;

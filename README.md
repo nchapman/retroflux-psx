@@ -11,8 +11,9 @@ and settings, not every game or hardware configuration.
 
 The default acceptance target is single-disc NTSC-U with full BIOS boot,
 an interpreter, stock clocks and disc speed, 1× software rendering, a digital
-pad on port 1, port 2 disconnected and one memory card in slot 1. Other regions, analog controllers,
-disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
+pad on port 1, port 2 disconnected and one memory card in slot 1. DualShock
+and player 2 are opt-in playtest features on the development branch. Other
+regions, disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
 [acceptance requirements](ROADMAP.md).
 
 Loading requires both:
@@ -27,17 +28,30 @@ By default the core exposes 2 MiB of system RAM and 128 KiB of card save RAM.
 Machine states are separate from host-managed card data. Restore both to
 replay a checkpoint with its original card.
 
-## Optional second controller and card (playtesting only)
+## Controllers and second card (playtesting only)
 
-Set either startup option to `enabled` in the frontend or pass the key/value
-pair to the SDK at load. Both default to `disabled`. **Close and reload the
-content** after a change; reset does not reconfigure the sockets.
+Set these options in the frontend or pass key/value pairs to the SDK at load.
+**Close and reload the content** after a change. Reset retains the pad types.
 
-- `retroflux_psx_pad2`: connect a second digital pad. Map frontend player 2
-  to a joypad. This alone leaves the save format unchanged.
-- `retroflux_psx_card2`: connect slot 2, independently of the pad. Save RAM
-  becomes exactly 262144 bytes: two raw 131072-byte cards in slot order.
-  New sessions initialize both formatted; reset preserves their contents.
+| Startup key | Default | Other values |
+| --- | --- | --- |
+| `retroflux_psx_pad1` | `digital` | `dualshock` |
+| `retroflux_psx_pad2` | `disabled` | `enabled` (digital), `dualshock` |
+| `retroflux_psx_card2` | `disabled` | `enabled` |
+
+Map each connected player to a joypad. DualShock starts in analog mode with
+both sticks and L3/R3. Press **L1 + R1 + Select** together, with no other
+buttons, to switch between analog and digital. Release before toggling again.
+The chord is reserved only on DualShock pads. Games can lock the mode. Reset
+returns to analog. Weak and strong rumble require host and controller support.
+Use `digital` for games that don't recognize a DualShock.
+
+### Second memory card
+
+Controller selection doesn't change the save format. Enabling
+`retroflux_psx_card2` connects slot 2 independently of the pad. Save RAM
+becomes exactly 262144 bytes: two raw 131072-byte cards in slot order.
+New sessions initialize both formatted; reset preserves their contents.
 
 **Never point both layouts at the same save file.** The frontend owns the
 file and may truncate, pad or overwrite it. Before changing the card option:
@@ -58,14 +72,15 @@ file and may truncate, pad or overwrite it. Before changing the card option:
 3. To switch back, close the frontend, disable slot 2 and reselect the
    original save directory. Changes made in the new profile stay there.
 
-Snapshots now use version 6 and require the same pad and card settings;
-version 5 states are not compatible. Snapshot restore never restores the
-card contents. Save and restore the matching host buffer separately.
+Development snapshots use version 7 and require the same pad types and card
+settings. Earlier snapshots, including version 6 from 0.2.0, are incompatible.
+Snapshot restore never restores the card contents. Save and restore the
+matching host buffer separately.
 
 The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/mednafen/psx/frontio.c#L896-L915):
 with DTR asserted, control bit `0x2000` selects the second socket. Switching
-sockets cancels the old ACK and any uncommitted sector write. Neither new
-option is part of the frozen single-card gameplay claim.
+sockets cancels the old ACK and any uncommitted sector write. Neither
+socket 2 nor DualShock is part of the frozen gameplay claim.
 
 ## Playtesting and diagnosing load failures
 

@@ -150,8 +150,8 @@ impl System {
         self.run_pads([buttons, 0])
     }
 
-    pub(crate) fn second_pad_connected(&self) -> bool {
-        self.bus.serial.second_pad_connected()
+    pub(crate) fn controllers(&mut self) -> &mut FrontIo {
+        &mut self.bus.serial
     }
 
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {

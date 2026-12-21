@@ -69,7 +69,12 @@ cargo test --release --locked -p retroflux-psx-libretro -- --ignored
 The first compares native output with direct machine execution and checks
 card ownership, restore, reset and counters. The [export test](../libretro/src/parity.rs)
 compares the two adapters and exercises cross-restore at load and around a
-BIOS display mode change, then checks reset and cold reload. Set `PSX_OTHER_CHD`
+BIOS display mode change, then checks reset and cold reload. It also reloads
+with two DualShock pads, varies each player's sticks independently and checks
+cross-restore, reset and idle motor callbacks. The [serial tests](../src/frontio/tests/dualshock.rs)
+cover nonzero motor commands, analog switching and negotiation, including
+restores inside a poll. These tests do not exercise physical vibration or
+replace a two-player gameplay comparison against Beetle. Set `PSX_OTHER_CHD`
 to the absolute path of a different supported US disc to also exercise
 concurrent native sessions and rejection of a foreign title’s state by both
 adapters. Set `PSX_RECORDING` to the absolute path of the matching single-pad

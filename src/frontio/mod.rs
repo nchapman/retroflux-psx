@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! SIO0, digital pads and memory cards. Ported from Mednafen / Beetle PSX
+//! SIO0, digital and DualShock pads and memory cards. Ported from Mednafen / Beetle PSX
 //! `mednafen/psx/frontio.c` at 0e58788ab10521f18a96c5b0a956589044a7c6c1.
 //! Both devices see the same clocks; their selection bytes are disjoint.
 //! Only one socket has DTR asserted. Switching sockets discards the old
@@ -11,7 +11,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use devices::Port;
+use devices::{DualShock, Port};
 
 const MODE_MASK: u16 = 0x13f;
 const CONTROL_MASK: u16 = 0x3f2f;
@@ -50,6 +50,7 @@ pub struct SerialState {
     port: Port,
     socket2: Socket2,
     buttons: [u16; 2],
+    pads: [DualShock; 2],
     written: [bool; 2],
 }
 
@@ -97,11 +98,32 @@ impl FrontIo {
         }
     }
 
+    /// Set controller types at startup; socket presence is configured separately.
+    pub(crate) fn configure_dualshock(&mut self, enabled: [bool; 2]) {
+        self.serial.pads = [enabled[0], enabled[1] && self.serial.socket2.pad].map(DualShock::new);
+    }
+
+    pub(crate) fn dualshock(&self, port: usize) -> bool {
+        self.serial.pads[port].enabled()
+    }
+
+    pub(crate) fn motors(&self, port: usize) -> [u8; 2] {
+        self.serial.pads[port].motors()
+    }
+
+    /// PSX order RX, RY, LX, LY and the current analog switch level.
+    pub(crate) fn set_sticks(&mut self, port: usize, axes: [u8; 4], toggle: bool) {
+        let c = &self.serial.controller;
+        self.serial.pads[port].update(axes, toggle, c.selected() && c.slot() == port);
+    }
+
     pub(crate) fn reset(&mut self) {
+        let enabled = self.serial.pads.each_ref().map(DualShock::enabled);
         self.serial = SerialState {
             socket2: self.serial.socket2,
             ..Default::default()
         };
+        self.configure_dualshock(enabled);
     }
 
     /// Contiguous raw save RAM in slot order.
@@ -129,7 +151,10 @@ impl FrontIo {
     /// # Errors
     /// Rejects a different startup configuration before changing any state.
     pub fn restore_serial(&mut self, state: SerialState) -> Result<(), &'static str> {
-        if self.serial.socket2 != state.socket2 {
+        if self.serial.socket2 != state.socket2
+            || self.serial.pads.each_ref().map(DualShock::enabled)
+                != state.pads.each_ref().map(DualShock::enabled)
+        {
             return Err("wrong controller or card configuration");
         }
         self.serial = state;
@@ -219,7 +244,13 @@ impl FrontIo {
                     .unwrap_or_default(),
                 changes: &mut self.changes,
             };
-            let (reply, delay) = s.port.clock(bit, buttons, &mut s.written[slot], &mut card);
+            let (reply, delay) = s.port.clock(
+                bit,
+                buttons,
+                &mut s.pads[slot],
+                &mut s.written[slot],
+                &mut card,
+            );
             c.ack_delay = delay;
             reply
         } else {
@@ -293,6 +324,7 @@ impl FrontIo {
                     *c = Controller::default();
                 }
                 if !c.selected() || old_slot != c.slot() {
+                    self.serial.pads[old_slot].release();
                     self.serial.port = Port::default();
                     c.ack_delay = 0;
                     c.ack_left = 0;

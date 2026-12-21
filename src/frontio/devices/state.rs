@@ -4,7 +4,7 @@ use super::*;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 impl State for Port {
-    const SIZE: usize = 3 + Phase::SIZE + u32::SIZE + 1 + u16::SIZE + 1 + SECTOR;
+    const SIZE: usize = 3 + Phase::SIZE + u32::SIZE + 1 + u16::SIZE + 1 + SECTOR + 6;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.bits)?;
@@ -15,7 +15,8 @@ impl State for Port {
         w.write(&self.writing)?;
         w.write(&(self.sector as u16))?;
         w.write(&self.checksum)?;
-        w.bytes(&self.staged)
+        w.bytes(&self.staged)?;
+        w.write(&self.response)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -30,8 +31,10 @@ impl State for Port {
             sector: r.read::<u16>()?.into(),
             checksum: r.read()?,
             staged: [0; SECTOR],
+            response: [0; 6],
         };
         r.bytes_into(&mut port.staged)?;
+        port.response = r.read()?;
         if port.bits >= 8 || port.input >> port.bits != 0 || !port.valid_phase() {
             return Err(Error::new(offset, Kind::Invariant("invalid serial port")));
         }
@@ -40,13 +43,19 @@ impl State for Port {
 }
 
 impl Port {
-    pub(in crate::frontio) fn valid_controller(&self, c: &Controller, socket2: Socket2) -> bool {
+    pub(in crate::frontio) fn valid_controller(
+        &self,
+        c: &Controller,
+        socket2: Socket2,
+        pad: &DualShock,
+    ) -> bool {
         // ACK length identifies the selected device throughout its transaction.
         if c.slot() == 1 && ((self.ack == 64 && !socket2.pad) || (self.ack == 256 && !socket2.card))
         {
             return false;
         }
-        (c.selected() || (self.bits == 0 && matches!(self.phase, Phase::Select)))
+        pad.valid_phase(self.phase, self.output, &self.response)
+            && (c.selected() || (self.bits == 0 && matches!(self.phase, Phase::Select)))
             && c.ack_delay <= self.ack
             && (c.ack_delay == 0 || (self.bits == 0 && c.ack_left == 0))
             && (c.ack_left == 0 || self.ack != 0)
@@ -57,7 +66,9 @@ impl Port {
         let in_range = self.sector < CARD_SIZE / SECTOR;
         match self.phase {
             Select => self.ack == 0 && !self.writing && self.output == 0xff,
-            PadCommand | PadLow(_) | PadHigh(_) => self.ack == 64 && !self.writing,
+            PadCommand | PadLow(_) | PadHigh(_) | Enter(_) | Shock(_, _) => {
+                self.ack == 64 && !self.writing
+            }
             CardCommand => self.ack == 256 && !self.writing,
             CardId | CardReady | AddressHigh => self.ack == 256,
             AddressLow => self.ack == 256 && self.sector & 0xff == 0,
@@ -101,6 +112,8 @@ impl State for Phase {
             WriteAck => [17, 0, 0],
             WriteEnd => [18, 0, 0],
             Done => [19, 0, 0],
+            Enter(i) => [20, i, 0],
+            Shock(cmd, i) => [21, cmd, i],
         })
     }
 
@@ -128,6 +141,8 @@ impl State for Phase {
             [17, 0, 0] => WriteAck,
             [18, 0, 0] => WriteEnd,
             [19, 0, 0] => Done,
+            [20, i, 0] => Enter(i),
+            [21, cmd, i] => Shock(cmd, i),
             _ => {
                 return Err(Error::new(
                     offset,

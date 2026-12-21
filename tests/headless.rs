@@ -153,11 +153,23 @@ fn bios_errors_identify_the_required_dump() {
 
 #[test]
 fn second_socket_devices_are_independent_startup_opt_ins() {
-    for key in ["retroflux_psx_pad2", "retroflux_psx_card2"] {
+    for (key, default, values) in [
+        (
+            "retroflux_psx_pad1",
+            "digital",
+            &["digital", "dualshock"][..],
+        ),
+        (
+            "retroflux_psx_pad2",
+            "disabled",
+            &["disabled", "enabled", "dualshock"],
+        ),
+        ("retroflux_psx_card2", "disabled", &["disabled", "enabled"]),
+    ] {
         assert!(Core::STARTUP_ONLY_OPTIONS.contains(&key));
         let option = Core::OPTIONS.iter().find(|opt| opt.key == key).unwrap();
-        assert_eq!(option.default, "disabled");
-        assert_eq!(option.values, ["disabled", "enabled"]);
+        assert_eq!(option.default, default);
+        assert_eq!(option.values, values);
     }
     assert_eq!(Core::SAVE_RAM_BYTES, 131072);
 }

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+mod dualshock;
+
 use super::*;
 use retroflux_state::{State, decode, encode};
 

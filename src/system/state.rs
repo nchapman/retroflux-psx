@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 6;
+const VERSION: u16 = 7;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 2 * DIGEST;
 
@@ -188,13 +188,19 @@ mod tests {
 
     #[test]
     fn rejected_socket_profiles_preserve_core_av_audio_cards_and_continuation() {
-        use crate::{CARD2, Core, PAD2, frontio::CARD_SIZE, mode, socket2};
+        use crate::{CARD2, Core, PAD1, PAD2, frontio::CARD_SIZE, mode, socket2};
         use retroflux_sdk::Emulator;
 
         const { assert!(Core::ATOMIC_RESTORE) };
-        let make = |options: &[(&str, &str)]| Core {
-            system: System::configured(Memory::with_program(&[0]), socket2(options)),
-            av: mode(320, 240, 2560, true),
+        let make = |options: &[(&str, &str)]| {
+            let mut system = System::configured(Memory::with_program(&[0]), socket2(options));
+            system
+                .controllers()
+                .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
+            Core {
+                system,
+                av: mode(320, 240, 2560, true),
+            }
         };
         let pad = (PAD2, "enabled");
         let card = (CARD2, "enabled");
@@ -214,7 +220,13 @@ mod tests {
         let mut before = vec![0; Core::STATE_BYTES];
         live.serialize(&mut before).unwrap();
         let mut bytes = before.clone();
-        for options in [&[][..], &[pad], &[card]] {
+        for options in [
+            &[][..],
+            &[pad],
+            &[card],
+            &[pad, card, (PAD1, "dualshock")],
+            &[(PAD2, "dualshock"), card],
+        ] {
             let other = make(options);
             assert_eq!(
                 other.save_ram_bytes(),

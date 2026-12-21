@@ -3,7 +3,8 @@ use super::*;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 impl State for SerialState {
-    const SIZE: usize = 5 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 6 + Port::SIZE;
+    const SIZE: usize =
+        5 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 6 + Port::SIZE + 2 * DualShock::SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         let c = &self.controller;
@@ -20,6 +21,7 @@ impl State for SerialState {
         w.write(&self.buttons)?;
         w.write(&self.written)?;
         w.write(&self.port)?;
+        w.write(&self.pads)?;
         w.write(&self.socket2.pad)?;
         w.write(&self.socket2.card)
     }
@@ -41,12 +43,17 @@ impl State for SerialState {
         let buttons: [u16; 2] = r.read()?;
         let written: [bool; 2] = r.read()?;
         let port: Port = r.read()?;
+        let pads: [DualShock; 2] = r.read()?;
         let socket2 = Socket2 {
             pad: r.read()?,
             card: r.read()?,
         };
         if !controller.valid()
-            || !port.valid_controller(&controller, socket2)
+            || !port.valid_controller(&controller, socket2, &pads[controller.slot()])
+            || pads.iter().enumerate().any(|(slot, pad)| {
+                pad.pending_switch() && !(controller.selected() && controller.slot() == slot)
+            })
+            || (!socket2.pad && pads[1].enabled())
             || (!socket2.pad && buttons[1] != 0)
             || (!socket2.card && written[1])
         {
@@ -58,6 +65,7 @@ impl State for SerialState {
         Ok(Self {
             controller,
             socket2,
+            pads,
             buttons,
             written,
             port,

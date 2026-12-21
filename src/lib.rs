@@ -3,6 +3,7 @@
 
 pub mod bus;
 pub mod cd;
+mod controller;
 pub mod cpu;
 pub mod dma;
 pub mod frontio;
@@ -64,12 +65,17 @@ const PAD: [InputDescriptor; 16] = [
 ];
 
 // Enumerate both physical sockets so a frontend can explicitly disconnect P2.
-const PORTS: [InputDescriptor; 32] = {
-    let mut ports = [PAD[0]; 32];
+const PORTS: [InputDescriptor; 40] = {
+    let mut ports = [PAD[0]; 40];
     let mut i = 0;
     while i < ports.len() {
-        ports[i] = PAD[i % PAD.len()];
-        ports[i].port = (i / PAD.len()) as u32;
+        let control = i % 20;
+        ports[i] = if control < PAD.len() {
+            PAD[control]
+        } else {
+            controller::STICKS[control - PAD.len()]
+        };
+        ports[i].port = (i / 20) as u32;
         i += 1;
     }
     ports
@@ -120,12 +126,13 @@ impl Core {
     }
 }
 
+const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
-        pad: options.contains(&(PAD2, "enabled")),
+        pad: options.contains(&(PAD2, "enabled")) || options.contains(&(PAD2, "dualshock")),
         card: options.contains(&(CARD2, "enabled")),
     }
 }
@@ -133,10 +140,16 @@ fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
 impl Emulator for Core {
     const OPTIONS: &'static [CoreOption] = &[
         CoreOption {
+            key: PAD1,
+            description: "Controller 1 (reload required)",
+            default: "digital",
+            values: &["digital", "dualshock"],
+        },
+        CoreOption {
             key: PAD2,
-            description: "Digital controller 2 (reload required)",
+            description: "Controller 2 (enabled = digital, reload required)",
             default: "disabled",
-            values: &["disabled", "enabled"],
+            values: &["disabled", "enabled", "dualshock"],
         },
         CoreOption {
             key: CARD2,
@@ -145,7 +158,7 @@ impl Emulator for Core {
             values: &["disabled", "enabled"],
         },
     ];
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[PAD2, CARD2];
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[PAD1, PAD2, CARD2];
     const ATOMIC_RESTORE: bool = true;
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
@@ -198,8 +211,12 @@ impl Emulator for Core {
             .ok_or("place scph5501.bin (US, 512 KiB) in the system directory")?;
         let disc = DiscImage::from_content(content)
             .map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
+        let mut system = System::load_configured(BIOS_NAME, bios, disc, socket2(options))?;
+        system
+            .controllers()
+            .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         Ok(Self {
-            system: System::load_configured(BIOS_NAME, bios, disc, socket2(options))?,
+            system,
             av: mode(320, 240, 2560, true),
         })
     }
@@ -228,13 +245,9 @@ impl Emulator for Core {
         // Beetle applies the previous frame's timing at retro_run entry,
         // but the crop window follows this frame's display writes.
         let (_, interlaced) = self.system.display_timing();
-        let first = buttons(frame.joypad(0));
-        let second = if self.system.second_pad_connected() {
-            buttons(frame.joypad(1))
-        } else {
-            0
-        };
-        self.system.run_pads([first, second])?;
+        let pads = controller::sample(self.system.controllers(), frame);
+        self.system.run_pads(pads)?;
+        controller::feedback(self.system.controllers(), frame);
         frame.copy_save_ram_from(self.system.card())?;
         let (pixels, width, height) = self.system.frame();
         let (clocks, _) = self.system.display_timing();

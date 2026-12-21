@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Digital pad and card protocols from Mednafen / Beetle PSX `frontio.c`.
+//! Pad and card protocols from Mednafen / Beetle PSX `frontio.c`.
 
+mod dualshock;
 mod state;
+
+pub(super) use dualshock::DualShock;
 
 use super::{CARD_SIZE, Card};
 
@@ -28,6 +31,8 @@ enum Phase {
     #[default]
     Select,
     PadCommand,
+    Enter(u8),
+    Shock(u8, u8),
     PadLow([u8; 2]),
     PadHigh(u8),
     CardCommand,
@@ -59,6 +64,7 @@ pub(super) struct Port {
     sector: usize,
     checksum: u8,
     staged: [u8; SECTOR],
+    response: [u8; 6],
 }
 
 impl Default for Port {
@@ -73,6 +79,7 @@ impl Default for Port {
             sector: 0,
             checksum: 0,
             staged: [0; SECTOR],
+            response: [0; 6],
         }
     }
 }
@@ -84,6 +91,7 @@ impl Port {
         &mut self,
         bit: u8,
         buttons: Option<u16>,
+        pad: &mut DualShock,
         written: &mut bool,
         card: &mut Card<'_>,
     ) -> (u8, u32) {
@@ -95,7 +103,7 @@ impl Port {
         }
         self.bits = 0;
         let input = std::mem::take(&mut self.input);
-        let (phase, output) = self.exchange(input, buttons, written, card);
+        let (phase, output) = self.exchange(input, buttons, pad, written, card);
         self.phase = phase;
         self.output = output.unwrap_or(0xff);
         (reply, if output.is_some() { self.ack } else { 0 })
@@ -106,6 +114,7 @@ impl Port {
         &mut self,
         input: u8,
         buttons: Option<u16>,
+        pad: &mut DualShock,
         written: &mut bool,
         card: &mut Card<'_>,
     ) -> (Phase, Option<u8>) {
@@ -113,7 +122,15 @@ impl Port {
         let (next, byte) = match self.phase {
             Select if input == 1 && buttons.is_some() => {
                 self.ack = 64;
-                (PadCommand, 0x41)
+                (PadCommand, pad.id())
+            }
+            PadCommand | Enter(_) | Shock(_, _) if pad.enabled() => {
+                return pad.exchange(
+                    self.phase,
+                    input,
+                    buttons.unwrap_or_default(),
+                    &mut self.response,
+                );
             }
             PadCommand if input == 0x42 => {
                 (PadLow((!buttons.unwrap_or_default()).to_le_bytes()), 0x5a)
@@ -196,7 +213,9 @@ impl Port {
                 *written = true;
                 (Done, b'G')
             }
-            Select | PadCommand | CardCommand | Done => return (Done, None),
+            Select | PadCommand | Enter(_) | Shock(_, _) | CardCommand | Done => {
+                return (Done, None);
+            }
         };
         (next, Some(byte))
     }
