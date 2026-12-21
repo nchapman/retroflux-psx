@@ -67,6 +67,8 @@ impl State for Cpu {
             active: usize::from(r.read::<u8>()?),
             gte: r.read()?,
             cache: r.read()?,
+            #[cfg(test)]
+            poll_folded: false,
         };
         cpu.validate(offset)?;
         Ok(cpu)

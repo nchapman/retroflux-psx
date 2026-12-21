@@ -393,6 +393,7 @@ impl Bus for CpuPort<'_> {
         }
     }
 
+    #[inline(never)]
     fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
         // A scheduled window excludes DMA transfers, GPU command issue and
         // scan edges in its interior. Only defer clocks for passive reads
@@ -430,6 +431,7 @@ impl Bus for CpuPort<'_> {
         self.read(address, width)
     }
 
+    #[inline(never)]
     fn synchronize(&mut self, cycle: u64) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
@@ -686,16 +688,10 @@ mod tests {
             };
             let mut batch = new();
             let mut single = new();
-            #[cfg(feature = "profile")]
-            let _ = crate::profile::take();
             for _ in 0..32 {
                 batch.execute(true).unwrap();
             }
-            #[cfg(feature = "profile")]
-            assert_eq!(
-                crate::profile::take()[crate::profile::Counter::CpuFoldedTurns as usize].1 > 0,
-                folds
-            );
+            assert_eq!(batch.cpu.poll_folded, folds);
             while single.cpu.cycles() < batch.cpu.cycles() {
                 single.step().unwrap();
             }
@@ -781,16 +777,10 @@ mod tests {
         }
         let mut state = vec![0; System::STATE_BYTES];
         machine.serialize(&mut state).unwrap();
-        #[cfg(feature = "profile")]
-        let _ = crate::profile::take();
         for _ in 0..100 {
             machine.execute(true).unwrap();
         }
-        #[cfg(feature = "profile")]
-        assert_eq!(
-            crate::profile::take()[crate::profile::Counter::CpuFoldedTurns as usize].1 > 0,
-            folds
-        );
+        assert_eq!(machine.cpu.poll_folded, folds);
         let end = machine.cpu.cycles();
         let mut expected = state.clone();
         machine.serialize(&mut expected).unwrap();

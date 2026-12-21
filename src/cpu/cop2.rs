@@ -9,6 +9,7 @@ impl Cpu {
         stall as u8
     }
 
+    #[inline(always)]
     #[decoder(32)]
     pub(super) fn cop2(&mut self, word: u32) -> Outcome {
         if !self.cop_enabled(2) {

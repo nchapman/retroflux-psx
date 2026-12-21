@@ -76,6 +76,8 @@ pub struct Cpu {
     overlap: [u8; 32],
     active: usize,
     cache: Cache,
+    #[cfg(test)]
+    pub(crate) poll_folded: bool,
 }
 
 impl Default for Cpu {
@@ -100,6 +102,8 @@ impl Default for Cpu {
             overlap: [0; 32],
             active: 0,
             cache: Cache::default(),
+            #[cfg(test)]
+            poll_folded: false,
         }
     }
 }

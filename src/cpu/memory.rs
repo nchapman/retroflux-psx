@@ -270,34 +270,45 @@ impl Cpu {
             self.cycles += u64::from(latency) + if consecutive { 0 } else { 2 };
             return (bus.read(address, width) & mask(width), latency);
         }
-        let latency = if (SCRATCH..SCRATCH + 1024).contains(&address) {
-            0
-        } else {
-            if !consecutive {
-                self.cycles += 2;
-            }
-            let device_wait = wait(address, width);
-            let latency = self.dma_steal + device_wait + tail;
-            let arrival = self.cycles + u64::from(self.dma_steal);
-            self.cycles += u64::from(latency);
-            if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
-                // Only SPU and serial catch up through the register wait.
-                // The load-use tail never advances the device at dispatch.
-                let dispatch = match address {
-                    0x1f80_1040..=0x1f80_105f | 0x1f80_1c00..=0x1f80_1fff => {
-                        arrival + u64::from(device_wait)
-                    }
-                    _ => arrival,
-                };
-                #[cfg(feature = "profile")]
-                crate::profile::add(crate::profile::Counter::CpuMmioReads, 1);
-                return (
-                    bus.read_device(dispatch, address, width) & mask(width),
-                    latency,
-                );
-            }
-            latency
-        };
+        if (SCRATCH..SCRATCH + 1024).contains(&address) {
+            return (bus.read(address, width) & mask(width), 0);
+        }
+        self.read_external(bus, address, width, consecutive, tail)
+    }
+
+    // Keep device waits and synchronization out of each specialized RAM load.
+    #[inline(never)]
+    fn read_external(
+        &mut self,
+        bus: &mut impl Bus,
+        address: u32,
+        width: u32,
+        consecutive: bool,
+        tail: u8,
+    ) -> (u32, u8) {
+        if !consecutive {
+            self.cycles += 2;
+        }
+        let device_wait = wait(address, width);
+        let latency = self.dma_steal + device_wait + tail;
+        let arrival = self.cycles + u64::from(self.dma_steal);
+        self.cycles += u64::from(latency);
+        if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
+            // Only SPU and serial catch up through the register wait.
+            // The load-use tail never advances the device at dispatch.
+            let dispatch = match address {
+                0x1f80_1040..=0x1f80_105f | 0x1f80_1c00..=0x1f80_1fff => {
+                    arrival + u64::from(device_wait)
+                }
+                _ => arrival,
+            };
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::CpuMmioReads, 1);
+            return (
+                bus.read_device(dispatch, address, width) & mask(width),
+                latency,
+            );
+        }
         let value = if address == BIU {
             self.cache.control
         } else {

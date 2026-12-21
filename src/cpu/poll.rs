@@ -463,6 +463,10 @@ impl Cpu {
             );
             crate::profile::add(crate::profile::Counter::CpuFoldedCycles, turns * period);
         }
+        #[cfg(test)]
+        {
+            self.poll_folded |= turns != 0;
+        }
         self.cycles += turns * period;
         Some(Probe::Folded)
     }
