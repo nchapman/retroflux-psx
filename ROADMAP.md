@@ -1,11 +1,13 @@
 # PlayStation roadmap
 
-Keep the 0.2 stock profile as the default and run its acceptance gate after
-changes. Add opt-in profiles and separate evidence for new behavior; do not
-change the reference pins to make an enhancement pass. Milestones below are
-work items, not release or compatibility claims.
+The checklist shows development order. Release timing and version numbers
+are separate decisions.
 
-## 0.3 — Controllers
+Keep the stock profile as the default and run its acceptance gate after
+changes. Add opt-in profiles and separate evidence for new behavior; do not
+change the reference pins to make an enhancement pass.
+
+## Controllers
 
 - [x] Select digital or DualShock independently on both ports. Preserve the
   existing digital P1, disconnected P2 and independent memory card options.
@@ -15,27 +17,27 @@ work items, not release or compatibility claims.
 - [ ] Verify actual analog-dependent gameplay, two players and motor feedback
   against the reference separately from the single-pad acceptance routes.
 
-## 0.4 — Multi-disc games
+## Multi-disc games
 
 - [ ] Load bounded M3U playlists and expose tray and disc selection to both hosts.
 - [ ] Model lid changes, no-disc responses, spin-up and disc handoff.
 - [ ] Share saves across a set. Bind states to the set, active disc and tray.
 - [ ] Replay a real disc transition and restore on either side of it.
 
-## 0.5 — International compatibility
+## International compatibility
 
 - [ ] Detect region, validate regional firmware and add NTSC-J first.
 - [ ] Add PAL scanout, clocks and AV changes; verify audio and video timing.
 - [ ] Freeze separate regional boot and gameplay comparisons.
 
-## 0.6 — Everyday usability
+## Everyday usability
 
 - [ ] Offer fast boot with validated firmware, preserving full boot by default.
 - [ ] Add aspect, overscan, dithering and deinterlacing controls.
 - [ ] Support GameShark codes and additional media formats including PBP.
 - [ ] Implement multitap routing and verify more than two players.
 
-## 0.7 — Enhanced software rendering
+## Enhanced software rendering
 
 - [ ] Render at higher internal resolutions, starting with 2×, and verify
   transfers, readback, scanout, restore and performance.
