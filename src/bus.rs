@@ -56,6 +56,17 @@ impl Memory {
         self.ram.as_slice()
     }
 
+    /// Read the aligned instruction line containing a physical RAM address.
+    pub(crate) fn ram_line(&self, address: u32) -> [u32; 4] {
+        let index = (address as usize & (RAM_LEN - 1)) >> 4;
+        let line = self.ram.as_chunks::<16>().0[index];
+        line.as_chunks::<4>()
+            .0
+            .first_chunk::<4>()
+            .unwrap()
+            .map(u32::from_le_bytes)
+    }
+
     /// Writable mapping of the same RAM accessed by the CPU and DMA.
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.ram.as_mut_slice()

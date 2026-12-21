@@ -705,6 +705,44 @@ fn cached_counter_stops_at_equality_across_signed_and_unsigned_wrap() {
 }
 
 #[test]
+fn mirrored_ram_line_fills_match_word_reads_including_stale_slots() {
+    use retroflux_state::{State, encode};
+    struct Lines(crate::bus::Memory);
+    impl Bus for Lines {
+        fn ram_line(&mut self, address: u32) -> Option<[u32; 4]> {
+            Some(self.0.ram_line(address))
+        }
+        fn read(&mut self, _: u32, _: u32) -> u32 {
+            panic!("expected a line fill")
+        }
+        fn write(&mut self, _: u32, _: u32, _: u32) {
+            unreachable!()
+        }
+    }
+
+    let mut lines = Lines(crate::bus::Memory::with_program(&[]));
+    let mut actual = vec![0; Cpu::SIZE];
+    let mut expected = actual.clone();
+    for offset in [0, 4, 8, 12] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        bus.put(0, &[1, 2, 3, 4]);
+        cpu.fetch(&mut bus);
+        // Conflict at the same cache index through the fourth RAM mirror.
+        cpu.pc = 0x8060_1000 + offset;
+        let data = [0x1234_5678, 0x8765_4321, 0xabab_cdcd, 0x7654_3210];
+        bus.put(0x60_1000, &data);
+        for (i, word) in data.into_iter().enumerate() {
+            lines.0.write(0x1000 + i as u32 * 4, 4, word);
+        }
+        let mut scalar = cpu.clone();
+        assert_eq!(cpu.fetch(&mut lines), scalar.fetch(&mut bus));
+        encode(&cpu, &mut actual).unwrap();
+        encode(&scalar, &mut expected).unwrap();
+        assert!(actual == expected, "offset {offset}");
+    }
+}
+
+#[test]
 fn cache_fills_only_tail_and_keeps_stale_code_until_invalidated() {
     let (mut cpu, mut bus) = cached(0x8000_0008, 0x804);
     bus.put(0, &[0, 0, 0x1000_ffff, 0x2484_0001]);

@@ -32,6 +32,11 @@ pub trait Bus {
 
     /// Read the low `width` bytes, including instruction fetches.
     fn read(&mut self, address: u32, width: u32) -> u32;
+    /// Return a side-effect-free RAM line when the entire line is mapped.
+    /// Only words from the requested offset onward participate in the fill.
+    fn ram_line(&mut self, _address: u32) -> Option<[u32; 4]> {
+        None
+    }
     /// Write the low `width` bytes in one transaction.
     fn write(&mut self, address: u32, width: u32, value: u32);
     /// RAM store with pre-translation provenance for physical byte watches.

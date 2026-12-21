@@ -437,6 +437,19 @@ impl Bus for CpuPort<'_> {
         }
     }
 
+    #[inline]
+    fn ram_line(&mut self, address: u32) -> Option<[u32; 4]> {
+        if address >= 0x80_0000 || self.result.is_err() {
+            return None;
+        }
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::BusRamReads,
+            4 - u64::from(address >> 2 & 3),
+        );
+        Some(self.bus.devices.memory.ram_line(address))
+    }
+
     #[inline(always)]
     fn read(&mut self, address: u32, width: u32) -> u32 {
         if self.result.is_err() {

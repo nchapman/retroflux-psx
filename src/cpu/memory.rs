@@ -222,6 +222,23 @@ impl Cpu {
         }
         // Only the requested word through the end of the line become valid.
         let line = &mut self.cache.lines[index];
+        if let Some(words) = bus.ram_line(physical(pc)) {
+            self.cycles += 7 - offset as u64;
+            let base = pc & !15;
+            if offset == 0 {
+                line.0 = std::array::from_fn(|i| Slot {
+                    address: base | (i as u32 * 4),
+                    data: words[i],
+                });
+                return words[0];
+            }
+            // Earlier slots lose validity but retain their stale data.
+            line.retag(base, 15 << offset);
+            for (slot, word) in line.0.iter_mut().zip(words).skip(offset) {
+                slot.data = word;
+            }
+            return words[offset];
+        }
         line.retag(pc & !15, 15 << offset);
         self.cycles += 3;
         for slot in &mut line.0[offset..] {
