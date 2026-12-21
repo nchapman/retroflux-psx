@@ -65,6 +65,11 @@ impl Counter {
     }
 }
 
+// Same base and displacement; ignore only the destination register.
+fn same_load(first: u32, second: u32) -> bool {
+    first >> 26 == 35 && (first ^ second) & !0x001f_0000 == 0
+}
+
 impl Cpu {
     // Search only at the start of a scheduler window. The short prefix
     // covers a load, comparison and back edge without charging every
@@ -256,6 +261,109 @@ impl Cpu {
             .then_some(delta)
     }
 
+    // A post-update loop can use two copies of the old RAM word:
+    // LW a; LW b; NOP; ADDIU c,b,+/-1; BEQ/BNE a,zero; SW c (delay slot).
+    // At the NOP, a and the pending load hold the test value. b and c
+    // are both overwritten before use. Prove the rest of the turn cannot
+    // observe or alter these registers or the changing RAM word.
+    #[inline(never)]
+    fn post_update(
+        &mut self,
+        bus: &mut impl Bus,
+        deadline: u64,
+        mut start: Head,
+        load: u32,
+    ) -> Option<Probe> {
+        let pc = start.pc;
+        let first = self.cached_word(pc.wrapping_sub(8))?;
+        let change = self.cached_word(pc.wrapping_add(4))?;
+        let test = self.cached_word(pc.wrapping_add(8))?;
+        let store = self.cached_word(pc.wrapping_add(12))?;
+        let reg = |w: u32| (w >> 16 & 31) as usize;
+        let source = |w: u32| (w >> 21 & 31) as usize;
+        let (a, b, c) = (reg(first), reg(load), reg(change));
+        let delta = change as i16 as u32;
+        let carried = [a, b, c];
+        let old = start.pending.value;
+        if carried.contains(&0)
+            || carried.contains(&source(load))
+            || a == b
+            || a == c
+            || b == c
+            || self.gpr[a] != old
+            || change >> 26 != 9
+            || source(change) != b
+            || !matches!(delta, 1 | u32::MAX)
+            || !matches!(test >> 26, 4 | 5)
+            || source(test) != a
+            || reg(test) != 0
+            || reg(store) != c
+            || !same_load(load, store ^ (8 << 26))
+        {
+            return None;
+        }
+        let address = self.ram_word(load, false)?;
+        let value = old.wrapping_add(delta);
+        for _ in 0..4 {
+            start.step(self, bus);
+        }
+        for _ in 0..24 {
+            if self.cycles >= deadline {
+                return None;
+            }
+            let w = self.cached_word(self.pc)?;
+            if self.pc == pc.wrapping_sub(8) {
+                if self.delay_taken.is_some()
+                    || self.next != pc.wrapping_sub(4)
+                    || self.ram_word(w, false)? != address
+                {
+                    return None;
+                }
+                start.step(self, bus);
+                // A delayed writeback at the first load can change the base.
+                if self.cycles >= deadline || self.ram_word(load, false)? != address {
+                    return None;
+                }
+                start.step(self, bus);
+                if self.gpr[a] != value || self.gpr[b] != old || self.gpr[c] != value {
+                    return None;
+                }
+                // The three proven outputs advance together. All other
+                // pipeline state must still pass the normal equality check.
+                for r in carried {
+                    start.gpr[r] = self.gpr[r];
+                }
+                let counter = Counter {
+                    address,
+                    reg: b,
+                    delta,
+                    value,
+                    live: false,
+                    // The branch tests the old value, not the stored one.
+                    limit: old.wrapping_neg().wrapping_mul(delta).saturating_sub(1),
+                };
+                let result = self.finish_turn(bus, deadline, start, Some(counter))?;
+                let advance = self.load?.value.wrapping_sub(value);
+                for r in carried {
+                    self.gpr[r] = self.gpr[r].wrapping_add(advance);
+                }
+                return Some(result);
+            }
+            if carried.contains(&source(w)) || carried.contains(&reg(w)) {
+                return None;
+            }
+            match w >> 26 {
+                0 if matches!(w & 63, 0 | 2..=4 | 6 | 7 | 33 | 35..=39 | 42 | 43)
+                    && !carried.contains(&((w >> 11 & 31) as usize)) => {}
+                4 | 5 | 9..=15 => (),
+                35 if self.ram_word(w, false)? != address => (),
+                _ => return None,
+            }
+            start.step(self, bus);
+        }
+        None
+    }
+
     fn finish_turn(
         &mut self,
         bus: &mut impl Bus,
@@ -305,7 +413,7 @@ impl Cpu {
     fn probe_turn(&mut self, bus: &mut impl Bus, deadline: u64) -> Option<Probe> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
-        let mut start = self.poll_head()?;
+        let start = self.poll_head()?;
         if self.cached_word(start.pc)? != 0 {
             return None;
         }
@@ -315,6 +423,26 @@ impl Cpu {
         if !matches!(load >> 26, 32 | 33 | 35..=37) || pending.reg != (load >> 16 & 31) as usize {
             return None;
         }
+        if !cfg!(feature = "diagnostics")
+            && load >> 26 == 35
+            && self
+                .cached_word(head.wrapping_sub(4))
+                .is_some_and(|w| same_load(w, load))
+        {
+            return self.post_update(bus, deadline, start, load);
+        }
+        self.probe_body(bus, deadline, start, load)
+    }
+
+    fn probe_body(
+        &mut self,
+        bus: &mut impl Bus,
+        deadline: u64,
+        mut start: Head,
+        load: u32,
+    ) -> Option<Probe> {
+        let head = start.pc.wrapping_sub(4);
+        let pending = start.pending;
         let mut counter = if let Some(delta) = self.counter_delta(load) {
             let address = self.ram_word(load, false)?;
             for _ in 0..3 {
@@ -355,7 +483,20 @@ impl Cpu {
                         }
                         return self.finish_turn(bus, deadline, start, counter);
                     }
-                    if self.cycles >= deadline || self.cached_word(self.pc)? != 0 {
+
+                    if self.cycles >= deadline {
+                        return None;
+                    }
+                    let slot = self.cached_word(self.pc)?;
+                    if counter.is_none()
+                        && !cfg!(feature = "diagnostics")
+                        && same_load(word, slot)
+                        && self.ram_word(slot, false)? == address
+                    {
+                        start.step(self, bus);
+                        return Some(Probe::RetryAtCounter);
+                    }
+                    if slot != 0 {
                         return None;
                     }
                     if let Some(c) = &mut counter {

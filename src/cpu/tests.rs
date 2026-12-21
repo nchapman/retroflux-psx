@@ -523,6 +523,80 @@ fn counter_poll_cannot_fold_a_narrow_alias_of_the_changing_word() {
 }
 
 #[test]
+fn post_update_poll_stops_before_zero_and_preserves_both_old_copies() {
+    // Read an independent word, load the counter twice, branch on the
+    // original value and store the updated value in the delay slot.
+    let mut program = [
+        0x8c06_0204,
+        0,
+        0x8c02_0200,
+        0x8c03_0200,
+        0,
+        0x2465_ffff,
+        0x1440_fff9,
+        0xac05_0200,
+    ];
+    check_poll(&program, 10, 0, !cfg!(feature = "diagnostics"));
+    program[5] = 0x2465_0001;
+    check_poll(&program, u32::MAX - 9, 0, !cfg!(feature = "diagnostics"));
+    // The extra read must not leak the evolving value through another register.
+    program[0] = 0x8c06_0200;
+    check_poll(&program, u32::MAX - 9, 0, false);
+
+    // A separate read is fine, but copying a carried register is not.
+    let escape = [
+        0x8c06_0204,
+        0,
+        0x2447_0000,
+        0x8c02_0200,
+        0x8c03_0200,
+        0,
+        0x2465_ffff,
+        0x1440_fff8,
+        0xac05_0200,
+    ];
+    check_poll(&escape, 10, 0, false);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[test]
+fn post_update_head_commits_first_reload_and_keeps_second_pending() {
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    let program = [
+        0x8c02_0200,
+        0x8c03_0200,
+        0,
+        0x2465_ffff,
+        0x1440_fffb,
+        0xac05_0200,
+    ];
+    bus.put(0, &program);
+    bus.put(0x200, &[100]);
+    run(&mut cpu, &mut bus, 2 * program.len() + 2);
+    let mut single = cpu.clone();
+    let mut ram = bus.clone();
+    let deadline = cpu.cycles() + 500;
+    cpu.fold_poll(&mut bus, deadline);
+    assert_eq!(cpu.pc(), 8);
+    assert!(cpu.cycles() < deadline);
+    let mut turns = 0;
+    while single.cycles() < cpu.cycles() {
+        run(&mut single, &mut ram, program.len());
+        turns += 1;
+    }
+    assert!(turns > 1);
+    assert_eq!(single.cycles(), cpu.cycles());
+    assert_eq!(single.gpr, cpu.gpr);
+    assert!(single.load == cpu.load);
+    assert_eq!(ram.bytes, bus.bytes);
+    let stored = bus.read(0x200, 4);
+    assert_eq!(cpu.reg(2), stored);
+    assert_eq!(cpu.reg(3), stored + 1);
+    assert_eq!(cpu.reg(5), stored);
+    assert_eq!(cpu.load.unwrap().value, stored);
+}
+
+#[test]
 fn cached_counter_stops_at_equality_across_signed_and_unsigned_wrap() {
     // Increment a RAM counter; exit on equality, otherwise clear r2 and loop.
     let mut program = [
