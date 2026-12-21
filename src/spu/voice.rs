@@ -56,7 +56,18 @@ impl Voice {
 
     /// Return the delayed block-end flag. A stalled decoder tests the last
     /// fetched address, not the next (possibly not yet started) block.
+    #[inline(always)]
     pub fn decode(&mut self, ram: &mut Ram, noise: bool) -> bool {
+        // A full decoder can still clear the manual loop latch during
+        // startup or raise an IRQ from its last fetch address.
+        if self.available >= 11 && self.delay == 0 && !ram.irq_enabled {
+            return false;
+        }
+        self.run_decoder(ram, noise)
+    }
+
+    #[inline(never)]
+    fn run_decoder(&mut self, ram: &mut Ram, noise: bool) -> bool {
         if self.delay != 0 {
             self.manual_loop = false;
         }
@@ -91,22 +102,32 @@ impl Voice {
             shift = 8;
             data &= 0x8888;
         }
-        let (a, b) = match self.header >> 4 & 15 {
-            1 => (60, 0),
-            2 => (115, -52),
-            3 => (98, -55),
-            4 => (122, -60),
-            _ => (0, 0),
+        // Unpack independently before applying any history-dependent filter.
+        // Even unfiltered words seed the history of the following block.
+        let mut samples: [i16; 4] = std::array::from_fn(|i| {
+            let nibble = data >> (i * 4);
+            ((nibble << 12) as i16) >> shift
+        });
+        let coefficients = match self.header >> 4 & 15 {
+            1 => Some((60, 0)),
+            2 => Some((115, -52)),
+            3 => Some((98, -55)),
+            4 => Some((122, -60)),
+            _ => None,
         };
-        for _ in 0..4 {
-            let raw = i32::from((data << 12) as i16 >> shift);
-            let [recent, older] = self.history;
-            let sample = sat(raw + ((recent * a) >> 6) + ((older * b) >> 6));
-            self.history = [i32::from(sample), recent];
-            self.decoded[(self.read_pos + self.available) & 31] = sample;
-            self.available += 1;
-            data >>= 4;
+        if let Some((a, b)) = coefficients {
+            let [mut recent, mut older] = self.history;
+            for sample in &mut samples {
+                *sample = sat(i32::from(*sample) + ((recent * a) >> 6) + ((older * b) >> 6));
+                older = recent;
+                recent = i32::from(*sample);
+            }
         }
+        self.history = [i32::from(samples[3]), i32::from(samples[2])];
+        for (i, sample) in samples.into_iter().enumerate() {
+            self.decoded[(self.read_pos + self.available + i) & 31] = sample;
+        }
+        self.available += 4;
         end
     }
 
@@ -240,5 +261,51 @@ impl State for Voice {
             return Err(Error::new(offset, Kind::Invariant("invalid SPU voice")));
         }
         Ok(voice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfiltered_nibbles_are_signed_independently_and_seed_the_next_block() {
+        let mut ram = Ram::default();
+        ram.words[7] = 0x87f1;
+        ram.words[8] = 0x001c; // predictor 1, shift 12
+        let mut voice = Voice {
+            address: 7,
+            header: 12,
+            read_pos: 28,
+            ..Voice::default()
+        };
+        voice.decode(&mut ram, false);
+        assert_eq!(voice.decoded[28..], [1, -1, 7, -8]);
+        assert_eq!(voice.history, [-8, 7]);
+        voice.decode(&mut ram, false);
+        assert_eq!(voice.decoded[..4], [-8; 4]);
+        assert_eq!(voice.available, 8);
+    }
+
+    #[test]
+    fn full_decoder_holds_position_but_observes_startup_and_irq() {
+        let mut ram = Ram::default();
+        let mut voice = Voice {
+            address: 16,
+            available: 12,
+            manual_loop: true,
+            ..Voice::default()
+        };
+        voice.decode(&mut ram, false);
+        assert!(voice.manual_loop);
+        voice.delay = 1;
+        voice.decode(&mut ram, false);
+        assert!(!voice.manual_loop);
+        voice.delay = 0;
+        ram.irq_enabled = true;
+        ram.irq_address = 8; // aligned block of the last word, not the next
+        voice.decode(&mut ram, false);
+        assert!(ram.asserted);
+        assert_eq!((voice.address, voice.available), (16, 12));
     }
 }
