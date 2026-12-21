@@ -15,8 +15,8 @@ change the reference pins to make an enhancement pass.
   switching, digital or analog startup and game-controlled mode locking.
 - [x] Route weak and strong rumble per port without requiring a capable host.
 - [x] Test two-player input, in-flight restore, reset and native/export parity.
-- [ ] Verify actual analog-dependent gameplay, two players and motor feedback
-  against the reference separately from the single-pad acceptance routes.
+- [x] Verify independent analog steering, two-player gameplay and nonzero
+  motor commands against Beetle in the separate [R4 compatibility route](suites/gameplay/README.md#two-dualshock-compatibility).
 
 ## Multi-disc games
 

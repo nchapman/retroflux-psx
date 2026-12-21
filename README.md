@@ -86,7 +86,10 @@ matching host buffer separately.
 The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/mednafen/psx/frontio.c#L896-L915):
 with DTR asserted, control bit `0x2000` selects the second socket. Switching
 sockets cancels the old ACK and any uncommitted sector write. Neither
-socket 2 nor DualShock is part of the frozen gameplay claim.
+socket 2 nor DualShock is part of the stock acceptance claim. A separate
+[R4 split-screen replay](suites/gameplay/README.md#two-dualshock-compatibility)
+matched Beetle for 6,753 frames with two DualShocks, including both ports'
+weak and strong motor commands. It does not test a second memory card.
 
 ## Multi-disc games (playtesting only)
 
@@ -155,10 +158,10 @@ export does not forward detailed core validation errors.
 
 ## Building locally
 
-Cargo fetches the pinned [SDK and Lab revision](https://github.com/nchapman/retroflux/commit/5f0edbb64e400f819bf04ff0456f3364cce81fd8)
-from GitHub.
-The [Lab wrapper](tools/lab.sh) builds
-and caches it on first use unless `RETROFLUX_LAB` selects a trusted executable.
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/5f0edbb64e400f819bf04ff0456f3364cce81fd8)
+from GitHub. The [Lab wrapper](tools/lab.sh) separately builds and caches
+[Lab with multiplayer analog and rumble support](https://github.com/nchapman/retroflux/commit/659bffdfd91c15d1c83331dccd193cabdfdc173e)
+on first use unless `RETROFLUX_LAB` selects a trusted executable.
 
 With that SDK available, install mise and a C compiler/linker (on Linux also
 install `pkg-config`, `libasound2-dev` and `libudev-dev`). Review `mise.toml`

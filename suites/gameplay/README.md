@@ -12,9 +12,10 @@ not parity with this emulator.
 
 ## Required Lab and reference
 
-The project launcher builds the pinned release Lab with single-pad recording
-support. Every case connects a digital P1 and disconnects P2. Keep
-`single_pad` enabled when replaying the suite.
+The project launcher builds [Lab `659bffd`](https://github.com/nchapman/retroflux/commit/659bffdfd91c15d1c83331dccd193cabdfdc173e)
+with multiplayer analog recording, rumble comparison and support for Beetle's
+controller list. Every **stock acceptance** case connects a digital P1 and
+disconnects P2. Keep `single_pad` enabled for those suites.
 
 The macOS ARM64 reference is **Beetle PSX**, not PSX HW, from the
 [official nightly directory](https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/).
@@ -38,6 +39,46 @@ disables all seven in its own plan. Its recording preserves the original
 time. At frame 5,700 the racer approaches the FEISAR banner on lap one.
 For future titles, check resolved per-game options before recording: native
 CD speed alone does not turn off Fast I/O.
+
+## Two-DualShock compatibility
+
+The frozen [`dualshock` suite](compatibility/dualshock.json) is separate from
+acceptance. Its `r4` case matched Beetle for 6,753 frames from full BIOS boot
+through R4: Ridge Racer Type 4's Helter Skelter VS Battle. Both players held
+Cross and steered with different left-stick values. At frame 6,273 both cars
+are moving in split screen. At 6,333 they face opposite walls.
+
+The comparison includes raw motor commands, not physical vibration. At frame
+6,240 both controllers reported weak/strong levels of `65535/46260`. At 6,435
+P1 reported `65535/0` and P2 `0/38550`. The candidate also passed 120-frame
+full-context replays from both checkpoints. Neither window changed save RAM.
+
+With the [private bundle](#verify) and a fresh export, replay offline:
+
+```sh
+shasum -a 256 -c suites/gameplay/compatibility/dualshock.sha256
+mise run lab -- --local retroflux.local.toml doctor --suite dualshock
+mise run lab -- --local retroflux.local.toml suite run --suite dualshock
+```
+
+### Recording another pilot
+
+Use the [two-controller workflow](https://github.com/nchapman/retroflux/blob/659bffdfd91c15d1c83331dccd193cabdfdc173e/docs/playtest.md#two-controllers)
+with the same BIOS and all `reference_options` from `presets/ntsc.json`.
+Use `--player model` with an approved endpoint and `--preview replay` if a
+checkpoint diverges. Pass `--reference-controller 1=517 --reference-controller
+2=517 --rumble` instead of `--single-pad`, including when extending a prefix.
+Check that Beetle reports DualShock on both ports. Offer simultaneous choices
+such as `p1:b+p1:lx=-18000+p2:b+p2:lx=21000` and inspect both players in the
+resulting recording.
+
+For offline `diff --replay-input`, the recording supplies controller IDs;
+do not pass controller flags again. Select the candidate's devices with
+`--candidate-option retroflux_psx_pad1=dualshock --candidate-option
+retroflux_psx_pad2=dualshock`. Compare `video,audio,av,system,save,rumble`.
+A suite plan needs `"reference_controllers": ["1=517", "2=517"]`, no
+`single_pad`, and the same six channels. Verify nonzero motor output separately:
+matching two silent devices does not demonstrate vibration.
 
 ## Reviewed pilot
 
@@ -102,13 +143,13 @@ mise run lab -- --local retroflux.local.toml suite inspect --trial "$TRIAL"
 Watch the replay and record the observed event and frame. Retry menu-only
 runs in a fresh trial. Freeze only after review, then replay offline on the
 reference. Freezing does not promote a trial; follow the
-[project workflow](https://github.com/nchapman/retroflux/blob/5f0edbb64e400f819bf04ff0456f3364cce81fd8/docs/projects.md#prepare-a-new-trial)
+[project workflow](https://github.com/nchapman/retroflux/blob/659bffdfd91c15d1c83331dccd193cabdfdc173e/docs/projects.md#prepare-a-new-trial)
 to install and pin the reviewed inputs.
 
 ## Verify
 
 Implementation agents use frozen inputs, **not generation**. The release
-target is 20 NTSC-U single-disc games. Expected suite IDs: `ntsc` and
+target is 20 NTSC-U single-disc games. Expected acceptance suite IDs: `ntsc` and
 `ntsc-wipeout`.
 Check `mise run lab -- suite list` and `mise run doctor:public`. An empty
 project or missing manifest means the handoff is incomplete. Do not turn
@@ -126,7 +167,7 @@ For each suite, obtain the matching private bundle from the recording owner:
 The `roms` directory can link to the authorized collection for that mode.
 A content root in local configuration does not substitute for the recorded
 workspace. Keep filenames, recording checksums and lock bytes intact. Check
-the public plan and lock against `suites/gameplay/acceptance/<suite>.sha256`
+the public plan and lock against `suites/gameplay/<group>/<suite>.sha256`
 from the project root with `shasum -a 256 -c`. Stop on any difference.
 Never repair a missing private input by changing a pin.
 

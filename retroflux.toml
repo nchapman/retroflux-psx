@@ -19,6 +19,18 @@ content = "PS"
 presets = "suites/gameplay/presets/ntsc.json"
 player = "model"
 
+[modes.dualshock]
+content = "PS"
+player = "model"
+candidate_options = ["retroflux_psx_pad1=dualshock", "retroflux_psx_pad2=dualshock"]
+
+[suites.dualshock]
+mode = "dualshock"
+group = "compatibility"
+plan = "suites/gameplay/compatibility/dualshock.json"
+pins = "suites/gameplay/compatibility/dualshock.sha256"
+workspace = "gameplay/dualshock"
+
 [suites.ntsc]
 mode = "ntsc"
 group = "acceptance"
