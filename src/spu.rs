@@ -256,9 +256,12 @@ impl Spu {
         }
         self.capture = (self.capture + 1) & 511;
         self.noise.clock(control);
-        let echo = self
-            .reverb
-            .run(&mut self.ram, wet.map(sat), control & 128 != 0);
+        let echo = self.reverb.run(
+            &mut self.ram,
+            wet.map(sat),
+            control & 128 != 0,
+            self.global[2] | self.global[3] != 0,
+        );
         let mut pair = [0; 2];
         for ch in 0..2 {
             dry[ch] += (i32::from(echo[ch]) * i32::from(self.global[2 + ch] as i16)) >> 15;

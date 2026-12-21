@@ -213,9 +213,9 @@ fn disabled_reverb_still_checks_reflection_reads_and_retains_input() {
         // A left-channel destination reads word 40 but would write word 41.
         s.ram.words[address + 1] = 456;
         // Right runs at cursor 0; left at cursor 1 reads destination - 1.
-        s.reverb.run(&mut s.ram, [0; 2], false);
+        s.reverb.run(&mut s.ram, [0; 2], false, true);
         assert_eq!(s.irq_asserted(), right);
-        s.reverb.run(&mut s.ram, [0; 2], false);
+        s.reverb.run(&mut s.ram, [0; 2], false, true);
         assert!(s.irq_asserted());
         assert_eq!(s.ram.words[address], 123);
         assert_eq!(s.ram.words[address + 1], 456);
@@ -225,16 +225,15 @@ fn disabled_reverb_still_checks_reflection_reads_and_retains_input() {
     s.reverb.regs[2] = 0x4000;
     s.reverb.regs[30] = 0x4000;
     s.reverb.regs[10] = 10;
-    s.reverb.run(&mut s.ram, [0x4000, 0], false);
+    s.reverb.run(&mut s.ram, [0x4000, 0], false, true);
     for _ in 1..19 {
-        s.reverb.run(&mut s.ram, [0; 2], false);
+        s.reverb.run(&mut s.ram, [0; 2], false, true);
     }
-    s.reverb.run(&mut s.ram, [0; 2], true);
+    s.reverb.run(&mut s.ram, [0; 2], true, true);
     assert_eq!(s.ram.words[50], 2048);
 }
 
-#[test]
-fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_restore() {
+fn reverb_with_cd_input() -> Spu {
     let mut s = Spu::default();
     for (offset, value) in [
         (0x180, 0x3fff),
@@ -262,6 +261,33 @@ fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_restore
     ] {
         s.write(BASE + offset, value);
     }
+    s
+}
+
+#[test]
+fn muted_reverb_keeps_history_for_the_first_unmuted_sample() {
+    let mut audible = reverb_with_cd_input();
+    let mut muted = audible.clone();
+    for offset in [0x184, 0x186] {
+        muted.write(BASE + offset, 0);
+    }
+    for s in [&mut audible, &mut muted] {
+        s.advance_with_cd(71 * TICK, || [12000, -8000]);
+    }
+    assert_ne!(audible.output, muted.output);
+    audible.output.clear();
+    muted.output.clear();
+    for offset in [0x184, 0x186] {
+        muted.write(BASE + offset, 0x7fff);
+    }
+    audible.advance(TICK);
+    muted.advance(TICK);
+    assert!(snapshot(&audible) == snapshot(&muted));
+}
+
+#[test]
+fn alternating_reverb_preserves_pending_audio_and_subsample_phase_across_restore() {
+    let mut s = reverb_with_cd_input();
     let input = |n: i32| [(n * 731) as i16, (n * -9127) as i16];
     for i in 0..35 {
         s.advance_with_cd(TICK, || input(i));

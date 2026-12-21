@@ -87,7 +87,7 @@ impl Reverb {
         sat(b + ((i32::from(second) * coeff(9)) >> 15))
     }
 
-    pub fn run(&mut self, ram: &mut Ram, input: [i16; 2], write: bool) -> [i16; 2] {
+    pub fn run(&mut self, ram: &mut Ram, input: [i16; 2], write: bool, audible: bool) -> [i16; 2] {
         // Split the 64-sample input rings by parity: all FIR taps except
         // the central one access the same parity as the current sample.
         let parity = self.pos & 1;
@@ -113,6 +113,12 @@ impl Reverb {
                 self.cursor = self.base;
             }
         }
+        self.pos = (self.pos + 1) & 63;
+        // The output FIR has no state of its own. Keep the half-rate
+        // history and RAM traffic above, even with both return gains zero.
+        if !audible {
+            return [0; 2];
+        }
         let mut up = 0;
         for (i, tap) in FIR.into_iter().enumerate() {
             up += tap * i32::from(self.output[ch][(start + i) & 31]);
@@ -120,7 +126,6 @@ impl Reverb {
         let mut pair = [0; 2];
         pair[ch] = sat(up >> 14);
         pair[ch ^ 1] = self.output[ch ^ 1][(start + 9) & 31];
-        self.pos = (self.pos + 1) & 63;
         pair
     }
 }
