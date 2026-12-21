@@ -61,7 +61,22 @@ and interrupt check. The machine owns pending loads, branch delay slots,
 coprocessor access, memory timing and exception retirement. Frame execution
 does not require recording or a compiler.
 
-Run `mise run test:cpu` for the release CPU tests.
+Run `mise run test:cpu` for the release CPU tests. To measure standalone
+interpreter throughput without a BIOS or disc:
+
+```sh
+cargo build --locked --release --example cpu_bench
+./target/release/examples/cpu_bench
+```
+
+The example prints one SDK `bench::Report` JSON line for
+`psx/cpu/integer-load-branch`. Each of the 120 `frames` is **94,208 CPU
+instructions**, not a video frame. After one untimed warmup window, the
+cached loop mixes integer operations, RAM loads and stores, load dependencies
+and alternating branch outcomes with useful delay slots. The timed run and
+a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
+cycle count, general registers and data word. Hashing is outside the timed
+windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
 
 ## Verification
 
