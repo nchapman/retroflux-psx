@@ -248,10 +248,7 @@ impl Drive {
         } else {
             0
         };
-        [self.command.delay, self.sector_in, ready]
-            .into_iter()
-            .filter(|&n| n > 0)
-            .min()
+        crate::earliest_countdown(self.command.delay, self.sector_in, ready)
     }
 
     /// Run elapsed CPU clocks, preserving the order of simultaneous events.
@@ -265,26 +262,37 @@ impl Drive {
             let Some(next) = self.next_event() else { break };
             let step = clocks.min(next);
             clocks -= step;
-            if self.flags & 15 == 0 {
-                self.inhibit = self.inhibit.saturating_sub(step);
-                self.deliver();
+            self.advance_step(step, disc)?;
+        }
+        Ok(())
+    }
+
+    // The system scheduler has already bounded this step by next_event().
+    // Preserve advance's no-event behavior even with a pending response.
+    #[inline]
+    pub(crate) fn advance_step(&mut self, step: u32, disc: &mut impl Disc) -> io::Result<()> {
+        debug_assert!(self.next_event().is_none_or(|n| step <= n));
+        if self.flags & 15 == 0
+            && (self.inhibit != 0 || self.sector_in != 0 || self.command.delay != 0)
+        {
+            self.inhibit = self.inhibit.saturating_sub(step);
+            self.deliver();
+        }
+        if self.sector_in != 0 {
+            self.report_delay = self.report_delay.saturating_sub(step);
+            self.sector_in -= step;
+            if self.sector_in == 0 {
+                self.sector_tick(disc)?;
             }
-            if self.sector_in != 0 {
-                self.report_delay = self.report_delay.saturating_sub(step);
-                self.sector_in -= step;
-                if self.sector_in == 0 {
-                    self.sector_tick(disc)?;
-                }
-            }
-            if self.command.delay != 0 {
-                self.command.delay -= step;
-                if self.command.delay == 0 {
-                    self.command.delay = if self.inhibit != 0 {
-                        self.inhibit
-                    } else {
-                        self.command_tick(disc)
-                    };
-                }
+        }
+        if self.command.delay != 0 {
+            self.command.delay -= step;
+            if self.command.delay == 0 {
+                self.command.delay = if self.inhibit != 0 {
+                    self.inhibit
+                } else {
+                    self.command_tick(disc)
+                };
             }
         }
         Ok(())

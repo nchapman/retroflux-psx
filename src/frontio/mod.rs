@@ -118,10 +118,7 @@ impl FrontIo {
     /// Stock CPU clocks to the next shift or ACK transition, or None if idle.
     pub fn next_event(&self) -> Option<u32> {
         let c = &self.serial.controller;
-        [c.divider, c.ack_delay, c.ack_left]
-            .into_iter()
-            .filter(|&x| x != 0)
-            .min()
+        crate::earliest_countdown(c.divider, c.ack_delay, c.ack_left)
     }
 
     /// Advance by elapsed stock CPU clocks. Synchronize before each MMIO access.

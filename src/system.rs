@@ -231,14 +231,18 @@ impl System {
 impl SystemBus {
     fn sample_lines(&mut self) {
         let pulses = self.timers.take_irqs();
-        self.interrupts.set(pulses, true);
-        self.interrupts.set(pulses, false);
-        self.interrupts.set(1 << 1, self.devices.gpu.irq_pending());
-        self.interrupts.set(1 << 2, self.devices.cd.irq());
-        self.interrupts.set(1 << 3, self.dma.irq());
-        self.interrupts.set(1 << 7, self.serial.irq());
-        self.interrupts.set(1 << 8, self.link.irq);
-        self.interrupts.set(1 << 9, self.devices.spu.irq_asserted());
+        let levels = (u16::from(self.devices.gpu.irq_pending()) << 1)
+            | (u16::from(self.devices.cd.irq()) << 2)
+            | (u16::from(self.dma.irq()) << 3)
+            | (u16::from(self.serial.irq()) << 7)
+            | (u16::from(self.link.irq) << 8)
+            | (u16::from(self.devices.spu.irq_asserted()) << 9);
+        // Latch rising edges together, then lower pulses and inactive
+        // device lines. Vblank is driven separately by the scan transition.
+        const DEVICE_LINES: u16 = (0b111 << 7) | (0b111 << 1);
+        self.interrupts.set(pulses | levels, true);
+        self.interrupts
+            .set(pulses | (DEVICE_LINES & !levels), false);
     }
 
     // Inert GPU/DMA service ticks cannot affect CPU-visible state. Keep
@@ -339,7 +343,7 @@ impl SystemBus {
             }
         }
         if let Some(disc) = self.disc.as_mut() {
-            d.cd.advance(step, disc)?;
+            d.cd.advance_step(step, disc)?;
         }
         d.spu.advance_with_cd(step, || d.cd.audio_sample());
         d.mdec.advance(step);

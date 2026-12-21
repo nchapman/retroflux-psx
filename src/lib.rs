@@ -16,6 +16,16 @@ pub mod spu;
 pub mod system;
 pub mod timers;
 
+/// Earliest device countdown. Map disabled counters (zero) to the largest
+/// value before taking the minimum; overflow on restoration means all are off.
+#[inline]
+fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
+    a.wrapping_sub(1)
+        .min(b.wrapping_sub(1))
+        .min(c.wrapping_sub(1))
+        .checked_add(1)
+}
+
 use bus::BIOS_NAME;
 use media::ChdDisc;
 use retroflux_sdk::{
@@ -218,6 +228,18 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdown_ignores_disabled_sources_without_losing_the_longest_delay() {
+        for a in [0, 1, 7, u32::MAX] {
+            for b in [0, 1, 7, u32::MAX] {
+                for c in [0, 1, 7, u32::MAX] {
+                    let expected = [a, b, c].into_iter().filter(|&n| n != 0).min();
+                    assert_eq!(super::earliest_countdown(a, b, c), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn pad_bits_follow_serial_order() {
