@@ -5,7 +5,7 @@ const BIOS: u32 = 0x1fc0_0000;
 const RESET: u32 = 0xbfc0_0000;
 const BIU: u32 = 0xfffe_0130;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Memory {
     bytes: BTreeMap<u32, u8>,
     reads: Vec<(u32, u32)>,
@@ -380,6 +380,89 @@ fn cached(target: u32, control: u32) -> (Cpu, Memory) {
     assert_eq!(cpu.cycles(), 15);
     assert!(bus.writes.is_empty());
     (cpu, bus)
+}
+
+// Compare against single issue at every possible position around the loop,
+// including a zero-cost successor and the turn on which a branch changes.
+fn check_poll(program: &[u32], initial: u32, stop: u32, folds: bool) {
+    use retroflux_state::{State, encode};
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    cpu.gpr[4] = stop;
+    bus.put(0, program);
+    bus.put(0x200, &[initial]);
+    run(&mut cpu, &mut bus, 2 * program.len() + 1);
+    assert_eq!(cpu.pc(), 4);
+    let mut skipped = false;
+    for ticks in (60..180).chain([256, 500, 768]) {
+        let deadline = cpu.cycles() + ticks;
+        let trial = |fold: bool| {
+            let mut core = cpu.clone();
+            let mut ram = bus.clone();
+            if fold {
+                core.fold_poll(&mut ram, deadline);
+            }
+            while core.cycles() < deadline {
+                core.step(&mut ram);
+            }
+            let mut state = vec![0; Cpu::SIZE];
+            encode(&core, &mut state).unwrap();
+            (state, ram)
+        };
+        let (single, control) = trial(false);
+        let (batch, fast) = trial(true);
+        assert!(single == batch, "pipeline diverged at {ticks}");
+        assert_eq!(control.bytes, fast.bytes, "RAM at {ticks}");
+        if cfg!(feature = "diagnostics") {
+            assert_eq!(control.writes, fast.writes);
+        }
+        skipped |= fast.reads.len() < control.reads.len();
+    }
+    assert_eq!(skipped, folds);
+}
+
+#[test]
+fn cached_ram_poll_stops_before_deadlines_and_rejects_device_reads() {
+    let mut program = [0x8c02_0200, 0, 0x1444_fffd, 0];
+    check_poll(&program, 1, 0, true);
+    // A non-idempotent computation must never be folded.
+    program[1] = 0x24a5_0001;
+    check_poll(&program, 1, 0, false);
+    let (mut cpu, mut bus) = cached(0, 0x800);
+    cpu.gpr[5] = 0x1f80_1000;
+    bus.put(0, &[0x8ca2_0100, 0, 0x1000_fffd, 0]);
+    run(&mut cpu, &mut bus, 9);
+    bus.synchronized = None;
+    let deadline = cpu.cycles() + 768;
+    cpu.fold_poll(&mut bus, deadline);
+    assert!(bus.synchronized.is_none());
+    assert_eq!(cpu.pc(), 0);
+}
+
+#[test]
+fn cached_counter_stops_at_equality_across_signed_and_unsigned_wrap() {
+    // Increment a RAM counter; exit on equality, otherwise clear r2 and loop.
+    let mut program = [
+        0x8c02_0200,
+        0,
+        0x2442_0001,
+        0xac02_0200,
+        0x1044_0004,
+        0,
+        0x3c02_0000,
+        0x1000_fff8,
+        0,
+    ];
+    check_poll(&program, u32::MAX - 5, 4, !cfg!(feature = "diagnostics"));
+    program[2] = 0x2442_ffff;
+    check_poll(
+        &program,
+        0x8000_0004,
+        0x7fff_fffa,
+        !cfg!(feature = "diagnostics"),
+    );
+    // A register other than the counter would carry its value out.
+    program[6] = 0x0040_2821;
+    check_poll(&program, 200, 0, false);
 }
 
 #[test]

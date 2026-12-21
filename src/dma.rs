@@ -171,7 +171,9 @@ impl Dma {
             if std::mem::take(&mut channel.kick) {
                 outcome = t.run(index, enabled, EVENT_CLOCKS / 2, bus);
             }
-            if clocks != 0 {
+            // Inactive channels cannot request the bus, but a finished
+            // transfer can still owe cycles from its last word.
+            if clocks != 0 && (t.busy() || t.clocks != 0) {
                 let later = t.run(index, enabled, clocks, bus);
                 if later != Outcome::Pending {
                     outcome = later;
@@ -185,6 +187,17 @@ impl Dma {
                 _ => (),
             }
         }
+    }
+
+    // Portion of an idle interval ending on the final service tick.
+    pub(crate) fn idle_service(&self, elapsed: u32) -> u32 {
+        elapsed - (self.phase + elapsed) % EVENT_CLOCKS
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.channels
+            .iter()
+            .all(|c| !c.transfer.busy() && !c.kick && c.drain.is_none())
     }
 
     /// Whether GPU DMA is started or still inside a packet.
@@ -212,9 +225,9 @@ impl Dma {
     /// Additional CPU read cycles while a GPU read block can run.
     pub fn cycle_steal(&self, bus: &impl DmaBus) -> u32 {
         let gpu = &self.channels[GPU].transfer;
-        if !self.cpu_halted(bus)
-            && gpu.control & (START | 0x700) == START | BLOCK
+        if gpu.control & (START | 0x700) == START | BLOCK
             && self.control & 0x800 != 0
+            && !self.cpu_halted(bus)
             && gpu.ready(GPU, bus)
         {
             (gpu.block & 0xffff).saturating_sub(1)

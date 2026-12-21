@@ -69,27 +69,29 @@ impl Memory {
     }
 
     /// Physical accesses only. Device ports are decoded by the machine.
+    #[inline(always)]
     pub fn read(&self, address: u32, width: u32) -> u32 {
         if width == 0 || width > 4 - (address & 3) {
             return 0;
         }
         let value = match address {
-            0..=0x007f_ffff => load(&self.ram, address, width),
+            0..=0x007f_ffff => load(&self.ram, address),
             0x1f00_0000..=0x1f7f_ffff => u32::MAX,
-            0x1f80_0000..=0x1f80_03ff => load(&self.scratch, address, width),
+            0x1f80_0000..=0x1f80_03ff => load(&self.scratch, address),
             0x1f80_1000..=0x1f80_1023 => {
                 // Beetle decodes five offset bits: common delay aliases EXP1.
                 let index = (address as usize & 31) >> 2;
                 let fixed = if index < 2 { 0x1f00_0000 } else { 0 };
                 (self.control[index] | fixed) >> lane(address)
             }
-            0x1fc0_0000..=0x1fc7_ffff => load(&self.bios, address, width),
+            0x1fc0_0000..=0x1fc7_ffff => load(&self.bios, address),
             _ => 0,
         };
         value & mask(width)
     }
 
     /// Store one to four bytes within a naturally aligned word.
+    #[inline]
     pub fn write(&mut self, address: u32, width: u32, value: u32) {
         if width == 0 || width > 4 - (address & 3) {
             return;
@@ -123,18 +125,22 @@ pub(crate) fn mask(width: u32) -> u32 {
     u32::MAX >> (32 - width * 8)
 }
 
-fn load(bytes: &[u8], address: u32, width: u32) -> u32 {
-    let offset = address as usize & (bytes.len() - 1);
-    let mut word = [0; 4];
-    let n = width as usize;
-    word[..n].copy_from_slice(&bytes[offset..offset + n]);
-    u32::from_le_bytes(word)
+// All three memories are power-of-two arrays of complete words. Read the
+// containing word once; the caller masks the requested lanes after shifting.
+fn load(bytes: &[u8], address: u32) -> u32 {
+    let words = bytes.as_chunks::<4>().0;
+    let index = (address as usize >> 2) & (words.len() - 1);
+    u32::from_le_bytes(words[index]) >> lane(address)
 }
 
 fn store(bytes: &mut [u8], address: u32, width: u32, value: u32) {
     let offset = address as usize & (bytes.len() - 1);
-    let n = width as usize;
-    bytes[offset..offset + n].copy_from_slice(&value.to_le_bytes()[..n]);
+    match width {
+        4 => bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes()),
+        2 => bytes[offset..offset + 2].copy_from_slice(&(value as u16).to_le_bytes()),
+        1 => bytes[offset] = value as u8,
+        _ => bytes[offset..offset + 3].copy_from_slice(&value.to_le_bytes()[..3]),
+    }
 }
 
 /// Edge-latched I_STAT and level-sensitive CPU interrupt output.
@@ -209,6 +215,25 @@ mod tests {
         memory.reset();
         assert_eq!(ptr, memory.ram().as_ptr());
         assert_eq!(memory.read(0, 4), 0);
+    }
+
+    #[test]
+    fn partial_reads_select_only_requested_lanes_at_mirror_boundaries() {
+        let mut memory = Memory::power(vec![0; BIOS_LEN].into());
+        for base in [0x1f_fffc, 0x7f_fffc, 0x1f80_03fc] {
+            memory.write(base, 4, 0xfeab_1280);
+            for start in 0..4 {
+                for width in 1..=4 - start {
+                    let mut expected = [0; 4];
+                    expected[..width]
+                        .copy_from_slice(&[0x80, 0x12, 0xab, 0xfe][start..start + width]);
+                    assert_eq!(
+                        memory.read(base + start as u32, width as u32),
+                        u32::from_le_bytes(expected)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -394,6 +394,7 @@ dependencies = [
  "chd",
  "retroflux-core",
  "retroflux-cpu",
+ "retroflux-recording",
  "retroflux-sdk",
  "retroflux-state",
  "retroflux-test-host",

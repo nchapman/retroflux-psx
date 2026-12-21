@@ -67,6 +67,7 @@ impl Timer {
         self.mode & RESET_AT_TARGET != 0 && self.target == 0 && self.count == 0
     }
 
+    #[inline]
     fn clock(&mut self, index: usize, mut clocks: u32) {
         if self.gate != Gate::Running {
             clocks = 0;
@@ -84,20 +85,32 @@ impl Timer {
         }
         if self.held_at_zero() {
             self.target_match();
-        } else if clocks != 0 {
-            self.increment(clocks);
+            return;
         }
-    }
-
-    fn increment(&mut self, clocks: u32) {
+        if clocks == 0 {
+            return;
+        }
         let before = self.count;
         self.count = before.wrapping_add(clocks);
         if self.mode & REPEAT != 0 {
             self.irq_done = false;
         }
+        // Until the first target or carry, no status flags or pulses change.
+        let boundary = if before < self.target {
+            self.target
+        } else {
+            WRAP
+        };
+        if self.count >= boundary {
+            self.cross_boundary(before);
+        }
+    }
+
+    #[inline(never)]
+    fn cross_boundary(&mut self, before: u32) {
         // Beetle evaluates the target before carry, even for a batched wrap.
         let mut exact = false;
-        if (before < self.target && self.count >= self.target) || self.count >= WRAP + self.target {
+        if before < self.target || self.count >= WRAP + self.target {
             exact = self.target_match();
         }
         if self.count >= WRAP {
@@ -164,6 +177,16 @@ impl Timers {
             .enumerate()
             .filter_map(|(i, t)| t.deadline(i))
             .fold(8 * 128, u32::min)
+    }
+
+    // Even with IRQs disabled an overflow and target match must not
+    // be combined across a wrap when coalescing service intervals.
+    pub(crate) fn quiet_limit(&self) -> u32 {
+        self.channels
+            .iter()
+            .map(|t| WRAP - t.count)
+            .min()
+            .unwrap_or(WRAP)
     }
 
     /// Drain pulses as I_STAT bits 4..=6. OR into the interrupt latch before acknowledgement.
@@ -348,6 +371,26 @@ mod tests {
         t.advance(3);
         assert_eq!(t.read(T1), 0);
         assert_eq!(t.take_irqs(), 0x70);
+    }
+
+    #[test]
+    fn target_behind_count_matches_only_after_wrap_and_before_carry() {
+        let mut t = Timers::default();
+        t.write(T0 + TARGET, 5);
+        t.write(
+            T0 + MODE,
+            RESET_AT_TARGET | TARGET_IRQ | OVERFLOW_IRQ | REPEAT,
+        );
+        t.write(T0, 6);
+        t.advance(WRAP - 7);
+        assert_eq!(t.read(T0), 0xffff);
+        assert_eq!(t.take_irqs(), 0);
+        // The batch reaches target after wrapping. Beetle reduces the full
+        // count modulo target before checking overflow, suppressing carry.
+        t.advance(6);
+        assert_eq!(t.read(T0), (WRAP + 5) % 5);
+        assert_eq!(t.read(T0 + MODE) & (MATCHED | OVERFLOWED), MATCHED);
+        assert_eq!(t.take_irqs(), 0x10);
     }
 
     #[test]

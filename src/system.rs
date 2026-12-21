@@ -161,11 +161,13 @@ impl System {
         let mut port = CpuPort {
             bus,
             accessed: false,
+            scheduled: 0,
             now: before,
             result: Ok(()),
         };
         if port.bus.dma.cpu_halted(&port.bus.devices) {
             let until_event = port.bus.next_event();
+            port.scheduled = until_event;
             self.cpu.halt_fetch(&mut port, until_event);
         } else {
             self.cpu
@@ -173,20 +175,30 @@ impl System {
             self.cpu.set_irq(port.bus.interrupts.pending());
             // A CPU access can change the next deadline or IRQ level. Never
             // batch past it, even when a delayed load hides all its cycles.
-            let deadline = if batch && !port.bus.timers.dot_clock_active() {
-                before + u64::from(port.bus.next_event())
-            } else {
-                before
-            };
-            loop {
-                self.cpu.step(&mut port);
-                if port.accessed || self.cpu.cycles() >= deadline {
-                    break;
+            if batch && !port.bus.timers.dot_clock_active() {
+                port.scheduled = port.bus.cpu_window();
+                let deadline = before + u64::from(port.scheduled);
+                while self.cpu.cycles() < deadline && !port.accessed {
+                    self.cpu.fold_poll(&mut port, deadline);
+                    if port.accessed || self.cpu.cycles() >= deadline {
+                        break;
+                    }
+                    self.cpu.step(&mut port);
                 }
+            } else {
+                self.cpu.step(&mut port);
             }
         }
         port.result?;
-        port.bus.advance((self.cpu.cycles() - port.now) as u32)
+        // The CPU normally runs straight to this event. Reuse the deadline
+        // unless a device transaction changed it, then handle any overshoot.
+        let elapsed = (self.cpu.cycles() - port.now) as u32;
+        // An uncached DMA hold can finish its fetch before the event.
+        let first = elapsed.min(port.scheduled);
+        if first != 0 {
+            port.bus.advance_step(first)?;
+        }
+        port.bus.advance(elapsed - first)
     }
 }
 
@@ -203,11 +215,31 @@ impl SystemBus {
         self.interrupts.set(1 << 9, self.devices.spu.irq_asserted());
     }
 
+    // Empty GPU/DMA service ticks cannot affect CPU-visible state. Keep
+    // the normal grid if the decoder can run, or a timer can wrap: target
+    // and carry handling on a single large increment is order-sensitive.
+    fn cpu_window(&self) -> u32 {
+        let d = &self.devices;
+        if d.gpu.fifo_empty() && self.dma.idle() && d.mdec.is_blocked() {
+            let window = self.device_deadline().min(d.gpu.scan_deadline());
+            if window < self.timers.quiet_limit() {
+                return window;
+            }
+        }
+        self.next_event()
+    }
+
     fn next_event(&self) -> u32 {
         let d = &self.devices;
         (d.gpu.cycles_until_event() as u32)
             .min(self.dma.next_event_in() - self.dma_elapsed)
-            .min(self.timers.next_event_in())
+            .min(self.device_deadline())
+    }
+
+    fn device_deadline(&self) -> u32 {
+        let d = &self.devices;
+        self.timers
+            .next_event_in()
             .min(self.link.next_event())
             .min(d.spu.cycles_until_sample())
             .min(d.cd.next_event().unwrap_or(u32::MAX))
@@ -219,17 +251,32 @@ impl SystemBus {
             let step = elapsed.min(self.next_event());
             debug_assert!(step > 0);
             elapsed -= step;
-            self.timers.advance(step);
-            self.advance_peripherals(step)?;
+            self.advance_step(step)?;
         }
         Ok(())
     }
 
+    fn advance_step(&mut self, step: u32) -> io::Result<()> {
+        self.timers.advance(step);
+        self.advance_peripherals(step)
+    }
+
     fn advance_peripherals(&mut self, step: u32) -> io::Result<()> {
+        let dots = self.devices.gpu.dot_clocks();
+        let blank = self.devices.gpu.hblank();
+        let mut gpu_step = step;
+        if self.dma_elapsed + step > self.dma.next_event_in() {
+            // Idle DMA still services GPU credits. Only the last service
+            // matters while the FIFO is empty; retain its exact phase.
+            let service = self.dma.idle_service(self.dma_elapsed + step);
+            let before = service - self.dma_elapsed;
+            self.devices.gpu.advance(u64::from(before));
+            self.dma_elapsed = service;
+            self.service_dma();
+            gpu_step -= before;
+        }
         let d = &mut self.devices;
-        let dots = d.gpu.dot_clocks();
-        let blank = d.gpu.hblank();
-        d.gpu.advance(u64::from(step));
+        d.gpu.advance(u64::from(gpu_step));
         self.timers
             .add_dot_clocks((d.gpu.dot_clocks() - dots) as u32);
         if blank != d.gpu.hblank() {
@@ -246,7 +293,7 @@ impl SystemBus {
         }
         d.spu.advance_with_cd(step, || d.cd.audio_sample());
         d.mdec.advance(step);
-        self.dma_elapsed += step;
+        self.dma_elapsed += gpu_step;
         if self.dma_elapsed == self.dma.next_event_in() {
             self.service_dma();
         }
@@ -269,6 +316,7 @@ struct CpuPort<'a> {
     bus: &'a mut SystemBus,
     now: u64,
     accessed: bool,
+    scheduled: u32,
     result: io::Result<()>,
 }
 
@@ -284,16 +332,24 @@ impl Bus for CpuPort<'_> {
 
     fn synchronize(&mut self, cycle: u64) {
         self.accessed = true;
+        self.scheduled = 0;
         if self.result.is_ok() {
             self.result = self.bus.advance((cycle - self.now) as u32);
             self.now = cycle;
         }
     }
 
+    #[inline(always)]
     fn read(&mut self, address: u32, width: u32) -> u32 {
         if self.result.is_err() {
             return 0;
         }
+        // Fetches and normal data reads never need the device decoder.
+        if !(0x1f80_1000..0x1fc0_0000).contains(&address) {
+            return self.bus.devices.memory.read(address, width);
+        }
+        // A fetch from a device need not have called synchronize().
+        self.scheduled = 0;
         if (0x1f80_1100..=0x1f80_113f).contains(&address) {
             // TIMER_Read sees its own clock now, but not coincident GPU edges.
             self.bus.timers.advance(1);
@@ -305,9 +361,14 @@ impl Bus for CpuPort<'_> {
         self.bus.read(address, width)
     }
 
+    #[inline(always)]
     fn write(&mut self, address: u32, width: u32, value: u32) {
         if self.result.is_ok() {
-            self.bus.write(address, width, value);
+            if address < 0x1f80_1000 {
+                self.bus.devices.memory.write(address, width, value);
+            } else {
+                self.bus.write(address, width, value);
+            }
         }
     }
 }
@@ -441,6 +502,41 @@ mod tests {
     }
 
     #[test]
+    fn idle_grids_match_each_service_tick_through_scan_and_timer_edges() {
+        let new = || System::from_memory(Memory::with_program(&[]));
+        let mut batch = new();
+        let mut single = new();
+        for machine in [&mut batch, &mut single] {
+            machine.bus.advance(37).unwrap();
+            machine.bus.service_dma();
+            machine.bus.advance(19).unwrap();
+            machine.bus.devices.gpu.rephase_draw();
+            machine.bus.timers.write(0x1f80_1108, 0x400);
+            machine.bus.timers.write(0x1f80_1104, 0x58);
+        }
+        let mut coalesced = 0;
+        for _ in 0..120 {
+            let span = batch.bus.cpu_window();
+            if span > batch.bus.next_event() {
+                coalesced += 1;
+            }
+            batch.bus.advance_step(span).unwrap();
+            single.bus.advance(span).unwrap();
+            assert_eq!(batch.bus.dma_elapsed, single.bus.dma_elapsed);
+            assert_eq!(
+                batch.bus.devices.gpu.cycles_until_event(),
+                single.bus.devices.gpu.cycles_until_event()
+            );
+        }
+        assert!(coalesced > 0);
+        let mut a = vec![0; System::STATE_BYTES];
+        let mut b = a.clone();
+        batch.serialize(&mut a).unwrap();
+        single.serialize(&mut b).unwrap();
+        assert!(a == b);
+    }
+
+    #[test]
     fn presentation_restarts_gpu_service_grid_after_instruction_overrun() {
         let mut machine = System::from_memory(Memory::with_program(&[]));
         let presentation = ((3412_u64 * 519 + 259) << 16).div_ceil(103_896);
@@ -482,6 +578,7 @@ mod tests {
         assert!(machine.bus.dma.cpu_halted(&machine.bus.devices));
         machine.step().unwrap();
         assert_eq!(machine.cpu.cycles(), 5);
+        assert_eq!(machine.bus.dma_elapsed, 5);
         assert_eq!(machine.cpu.pc(), 0xbfc0_0000);
         assert_eq!(machine.cpu.reg(8), 0);
     }

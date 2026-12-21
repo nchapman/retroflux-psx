@@ -125,7 +125,16 @@ impl FrontIo {
     }
 
     /// Advance by elapsed stock CPU clocks. Synchronize before each MMIO access.
-    pub fn advance(&mut self, mut clocks: u32) {
+    #[inline]
+    pub fn advance(&mut self, clocks: u32) {
+        let c = &self.serial.controller;
+        if c.divider | c.ack_delay | c.ack_left == 0 {
+            return;
+        }
+        self.advance_serial(clocks);
+    }
+
+    fn advance_serial(&mut self, mut clocks: u32) {
         while clocks != 0 {
             let Some(event) = self.next_event() else {
                 break;

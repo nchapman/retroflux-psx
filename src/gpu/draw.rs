@@ -1,5 +1,8 @@
 //! Native-resolution drawing; all primitives and GP0 transfers share VRAM.
+mod raster;
+
 use super::{Gpu, Pending};
+use raster::{Paint, Span};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, Default)]
@@ -66,10 +69,10 @@ impl Drawing {
         ((self.mode >> 7) & 3).min(2)
     }
 
-    fn texture_slot(&self, tag: u32) -> usize {
+    fn texture_slot(depth: u32, tag: u32) -> usize {
         let x = tag & 1023;
         let y = tag >> 10;
-        (if self.depth() == 0 {
+        (if depth == 0 {
             (y & 63) * 4 + ((x >> 2) & 3)
         } else {
             (y & 31) * 8 + ((x >> 2) & 7)
@@ -108,84 +111,6 @@ impl Gpu {
         }
     }
 
-    fn texel(&mut self, u: i32, v: i32) -> u16 {
-        let d = &mut self.drawing;
-        let depth = d.depth();
-        let window = |value: i32, bits: u32| {
-            let mask = (bits & 31) << 3;
-            (value as u32 & 255 & !mask) | ((bits >> 7) & mask)
-        };
-        let u = window(u, d.window);
-        let v = window(v, d.window >> 5);
-        let x = ((d.mode & 15) * 64 + (u >> (2 - depth))) & 1023;
-        let y = (d.mode & 16) * 16 + v;
-        let tag = y * 1024 + (x & !3);
-        let slot = d.texture_slot(tag);
-        if d.tags[slot] != tag {
-            self.credit -= 4;
-            d.tags[slot] = tag;
-            d.texture[slot].copy_from_slice(&self.vram[tag as usize..][..4]);
-        }
-        let word = d.texture[slot][(x & 3) as usize];
-        match depth {
-            0 => d.palette[((word >> ((u & 3) * 4)) & 15) as usize],
-            1 => d.palette[((word >> ((u & 1) * 8)) & 255) as usize],
-            _ => word,
-        }
-    }
-
-    fn plot(&mut self, op: u8, x: i32, y: i32, attr: [i32; 5]) {
-        const DITHER: [[i32; 4]; 4] = [
-            [-4, 0, -3, 1],
-            [2, -2, 3, -1],
-            [-3, 1, -4, 0],
-            [3, -1, 2, -2],
-        ];
-        let line = (0x40..0x60).contains(&op);
-        let textured = !line && op & 4 != 0;
-        let tex = if textured {
-            self.texel(attr[3], attr[4])
-        } else {
-            0x8000
-        };
-        if tex == 0 {
-            return;
-        }
-        let index = y as usize * 1024 + x as usize;
-        let mode = self.drawing.mode;
-        let dither = if mode & 512 != 0 && (line || (op < 0x40 && op & 0x14 != 0)) {
-            DITHER[y as usize & 3][x as usize & 3]
-        } else {
-            0
-        };
-        let mut pixel = if textured { tex & 0x8000 } else { 0 };
-        for (i, &color) in attr[..3].iter().enumerate() {
-            let shift = 5 * i;
-            let channel = i32::from((tex >> shift) & 31);
-            let mut fore = if textured && op & 1 != 0 {
-                channel
-            } else {
-                let intensity = if textured {
-                    (channel * color) >> 4
-                } else {
-                    color
-                };
-                ((intensity + dither) >> 3).clamp(0, 31)
-            };
-            if op & 2 != 0 && tex & 0x8000 != 0 {
-                let back = i32::from((self.vram[index] >> shift) & 31);
-                fore = match (mode >> 5) & 3 {
-                    0 => (fore + back) / 2,
-                    1 => (back + fore).min(31),
-                    2 => (back - fore).max(0),
-                    _ => (back + fore / 4).min(31),
-                };
-            }
-            pixel |= (fore as u16) << shift;
-        }
-        self.store(index, pixel);
-    }
-
     pub(super) fn rectangle(&mut self, op: u8, words: &[u32]) {
         self.credit -= 16;
         let textured = op & 4 != 0;
@@ -217,6 +142,7 @@ impl Gpu {
         } else {
             1
         };
+        let paint = Paint::new(&self.drawing, op);
         for y in top.max(y0)..bottom.min(y0 + h) {
             if self.skip_row(y as u32) {
                 continue;
@@ -225,12 +151,12 @@ impl Gpu {
             if op & 2 != 0 || self.drawing.mask & 2 != 0 {
                 self.credit -= (end + 1) / 2 - start / 2;
             }
-            for x in start..end {
-                let mut attr = point.attr;
-                attr[3] += (x - x0) * du;
-                attr[4] += (y - y0) * dv;
-                self.plot(op, x, y, attr);
-            }
+            let mut attr = point.attr;
+            attr[3] += (start - x0) * du;
+            attr[4] += (y - y0) * dv;
+            let mut span = Span::new(attr);
+            span.dx[3] = (du as u32) << 12;
+            self.span(op, paint, y, start..end, span);
         }
     }
 
@@ -263,6 +189,9 @@ impl Gpu {
         let [left, top, right, bottom] = self.drawing.bounds();
         let step_x = step(dx, len.max(1));
         let step_y = step(dy, len.max(1));
+        let paint = Paint::new(&self.drawing, op);
+        let slopes: [i32; 3] =
+            std::array::from_fn(|c| ((b.attr[c] - a.attr[c]) << 12) / len.max(1));
         for i in 0..=len {
             let x = (a.x + (((1_i64 << 31) - 1024 + step_x * i64::from(i)) >> 32) as i32) & 2047;
             let y = (a.y
@@ -272,11 +201,8 @@ impl Gpu {
             if x < left || x >= right || y < top || y >= bottom || self.skip_row(y as u32) {
                 continue;
             }
-            let attr = std::array::from_fn(|c| {
-                let slope = ((b.attr[c] - a.attr[c]) << 12) / len.max(1);
-                a.attr[c] + ((2048 + slope * i) >> 12)
-            });
-            self.plot(op, x, y, attr);
+            let rgb = std::array::from_fn(|c| a.attr[c] + ((2048 + slopes[c] * i) >> 12));
+            paint.line_pixel(&mut self.vram[y as usize * 1024 + x as usize], x, y, rgb);
         }
     }
 
@@ -343,17 +269,28 @@ impl Gpu {
         if area == 0 {
             return;
         }
+        let paint = Paint::new(&self.drawing, op);
         // Quantize each derivative separately, then seed at the leftmost vertex.
-        let slopes: [(i64, i64); 5] = std::array::from_fn(|i| {
+        let mut origin = Span::new(core.attr);
+        let mut dy = [0; 5];
+        for (i, step_y) in dy.iter_mut().enumerate() {
+            // Raw textures ignore RGB; untextured polygons ignore UV.
+            if (i < 3 && op & 5 == 5) || (i >= 3 && op & 4 == 0) {
+                continue;
+            }
             let db = b.attr[i] - a.attr[i];
             let dc = c.attr[i] - a.attr[i];
-            let slope = |n| (i64::from(n) << 12) / i64::from(area);
-            (
-                slope(db * (c.y - a.y) - dc * (b.y - a.y)),
-                slope(dc * (b.x - a.x) - db * (c.x - a.x)),
-            )
-        });
+            if db == 0 && dc == 0 {
+                continue;
+            }
+            let slope = |n| ((i64::from(n) << 12) / i64::from(area)) as u32;
+            origin.dx[i] = slope(db * (c.y - a.y) - dc * (b.y - a.y));
+            *step_y = slope(dc * (b.x - a.x) - db * (c.x - a.x));
+        }
         let [left, top, right, bottom] = self.drawing.bounds();
+        let long = edge(a, c);
+        let upper = edge(a, b);
+        let lower = edge(b, c);
         let mut halves = [(a.y, b.y), (b.y, c.y)];
         if core.y != a.y {
             halves.reverse();
@@ -369,11 +306,11 @@ impl Gpu {
             if self.skip_row(y as u32) {
                 continue;
             }
-            let base = edge(a, c, raw_y);
+            let base = long(raw_y);
             let side = if raw_y < b.y {
-                edge(a, b, raw_y)
+                upper(raw_y)
             } else {
-                edge(b, c, raw_y)
+                lower(raw_y)
             };
             let raw_x = base.min(side);
             let x0 = signed(raw_x as u32);
@@ -390,15 +327,23 @@ impl Gpu {
             } else {
                 width
             };
-            for x in start..end {
-                let attr = std::array::from_fn(|i| {
-                    let (dx, dy) = slopes[i];
-                    let delta =
-                        dx * i64::from(raw_x + x - x0 - core.x) + dy * i64::from(raw_y - core.y);
-                    (core.attr[i] + ((2048 + delta) >> 12) as i32) & 255
-                });
-                self.plot(op, x, y, attr);
-            }
+            let x_offset = (raw_x + start - x0 - core.x) as u32;
+            let y_offset = (raw_y - core.y) as u32;
+            let attr = std::array::from_fn(|i| {
+                origin.attr[i]
+                    .wrapping_add(origin.dx[i].wrapping_mul(x_offset))
+                    .wrapping_add(dy[i].wrapping_mul(y_offset))
+            });
+            self.span(
+                op,
+                paint,
+                y,
+                start..end,
+                Span {
+                    attr,
+                    dx: origin.dx,
+                },
+            );
         }
     }
 }
@@ -427,9 +372,13 @@ fn step(delta: i32, length: i32) -> i64 {
     ((i64::from(delta) << 32) + i64::from(delta.signum() * (length - 1))) / i64::from(length)
 }
 
-fn edge(a: Vertex, b: Vertex, y: i32) -> i32 {
-    let dx = step(b.x - a.x, b.y - a.y) * i64::from(y - a.y);
-    a.x + (((1_i64 << 32) - 2048 + dx) >> 32) as i32
+fn edge(a: Vertex, b: Vertex) -> impl Fn(i32) -> i32 {
+    // A horizontal edge has no rows and will never be sampled.
+    let slope = step(b.x - a.x, (b.y - a.y).max(1));
+    move |y| {
+        let dx = slope * i64::from(y - a.y);
+        a.x + (((1_i64 << 32) - 2048 + dx) >> 32) as i32
+    }
 }
 
 impl State for Vertex {
@@ -502,7 +451,9 @@ impl State for Drawing {
             ));
         }
         for (slot, &tag) in d.tags.iter().enumerate() {
-            if tag != u32::MAX && (tag & !0x7fffc != 0 || d.texture_slot(tag) != slot) {
+            if tag != u32::MAX
+                && (tag & !0x7fffc != 0 || Self::texture_slot(d.depth(), tag) != slot)
+            {
                 return Err(Error::new(
                     offset,
                     Kind::Invariant("invalid GPU texture tag"),

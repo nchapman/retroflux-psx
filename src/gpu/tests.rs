@@ -284,6 +284,18 @@ fn exact_blank_edges_field_parity_and_first_presentation() {
 }
 
 #[test]
+fn rgb555_scanout_wraps_within_the_same_vram_row() {
+    let mut gpu = ready();
+    gpu.vram[1022] = 31;
+    gpu.vram[1023] = 31 << 5;
+    gpu.vram[0] = 31 << 10;
+    gpu.write(GP1, 0x0300_0000);
+    gpu.write(GP1, 0x0500_03ff);
+    gpu.advance(at_line(519) - 128);
+    assert_eq!(&gpu.frame().0[..3], &[0xf80000, 0x00f800, 0x0000f8]);
+}
+
+#[test]
 fn scanout_preserves_previous_rows_and_wraps_24_bit_byte_stream() {
     let mut gpu = ready();
     send(

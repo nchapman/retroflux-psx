@@ -109,7 +109,47 @@ tar. It executes both revisions, so choose a trusted base with a compatible
 into the base, builds separate release binaries and alternates trial order.
 Frame counts and digests must agree. A negative median paired change means
 less elapsed time. This checks repeatability, not hardware accuracy. The probe
-accepts no `--workload`; Lab's `bench:suite` workload v1 cannot supply the BIOS.
+accepts no `--workload`; the native workload v1 format cannot supply the BIOS.
+
+## Iterating on a gameplay window
+
+For a quick local comparison, set `PSX_BIOS` and `PSX_CHD` as for boot,
+`PSX_RECORDING` to a matching frozen recording, `PSX_SKIP` to the number of
+frames before the window and `PSX_CHECKPOINTS` to a private scratch directory.
+Run `cargo run --locked --release --example window`. The first run plays the
+prefix and saves the machine and card. Repeats restore both and time only
+the next 120 frames. Compare the printed frame count, nanoseconds and final
+machine-plus-card digest against the same window on the baseline. Use fresh
+checkpoints after changing firmware, disc, settings or state format; cached
+runs deliberately skip the full disc hash. Never commit these files. Check
+full replay separately: a restored window cannot detect prefix divergence
+or transient differences in audio and video.
+
+The scheduler considers only cached RAM polls with repeatable pipeline
+state. Unlike Beetle PSX `0e58788ab10521f18a96c5b0a956589044a7c6c1`
+(`cpu.c`, `CPU_PollStep`), discovery needs no patch list. A turn must finish
+before the next device deadline. Counter stores are never combined under
+`diagnostics`, so watchpoints see every write.
+
+## Comparing gameplay against Beetle
+
+Use Lab's paired libretro benchmark for firmware-backed playback. Build the
+release export, then time both suites serially on an otherwise idle host:
+
+```sh
+mise run build:export
+mise run lab -- --local retroflux.local.toml suite bench --suite ntsc --paired --verify-first --trials 1
+mise run lab -- --local retroflux.local.toml suite bench --suite ntsc-wipeout --paired --verify-first --trials 1
+```
+
+The preflight checks the frozen comparisons outside the timed trials. Omit
+`--verify-first` only after verifying the same export, locks and settings
+separately. Without `--paired`, Lab times only the candidate. Compare the
+same frame range from power-on, sum elapsed times across both suites before
+computing throughput, and check individual routes too. One pair is a survey;
+repeat close results with multiple trials so the order alternates. Keep the
+reports private. Neither the native boot probe nor a selected fast interval
+establishes a gameplay win.
 
 ## Profiling boot work
 

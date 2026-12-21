@@ -3,7 +3,12 @@ use super::Gpu;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const CLOCK_RATIO: u32 = 103_896;
-const DIVISORS: [u32; 4] = [10, 8, 5, 4];
+
+const fn dot_ratio(divisor: u32) -> (u32, u32) {
+    (divisor, (1_u32 << 16).div_ceil(divisor))
+}
+
+const DOT_RATIOS: [(u32, u32); 4] = [dot_ratio(10), dot_ratio(8), dot_ratio(5), dot_ratio(4)];
 
 #[derive(Clone)]
 pub(super) struct Display {
@@ -33,7 +38,7 @@ impl Display {
         if self.mode & 64 != 0 {
             7
         } else {
-            DIVISORS[(self.mode & 3) as usize]
+            DOT_RATIOS[(self.mode & 3) as usize].0
         }
     }
 
@@ -130,6 +135,23 @@ impl Default for Scan {
 }
 
 impl Scan {
+    #[inline]
+    fn tick(&mut self, mode: u32, step: u32, ticks: u32) {
+        self.draw_elapsed += step;
+        self.grid -= step;
+        self.fraction = ticks & 0xffff;
+        // Timer 0 uses the two low mode bits even in 368-dot mode. At most
+        // 128 CPU cycles give 203 clocks plus 9 carried. Rounding the Q16
+        // reciprocal up adds < 213/65536, less than the smallest gap (1/10)
+        // to the next integer, so the whole-dot count is exact.
+        let (divisor, reciprocal) = DOT_RATIOS[(mode & 3) as usize];
+        let total = self.dot_phase + (ticks >> 16);
+        debug_assert!(total <= 212);
+        let dots = (total * reciprocal) >> 16;
+        self.dot_phase = total - dots * divisor;
+        self.dots = self.dots.wrapping_add(u64::from(dots));
+    }
+
     fn crop_origin(&self) -> usize {
         // Supported dot divisors have disjoint cropped width ranges.
         if self.width == 0 || self.width == 384 && self.lines > 263 {
@@ -206,9 +228,16 @@ impl Gpu {
     /// CPU cycles to next FIFO service or scan phase boundary. Advance no
     /// further than this when the machine needs every timer or IRQ edge.
     pub fn cycles_until_event(&self) -> u64 {
+        u64::from(self.scan_deadline().min(self.scan.grid))
+    }
+
+    pub(crate) fn scan_deadline(&self) -> u32 {
         let s = &self.scan;
-        let boundary = ((s.remaining << 16) - s.fraction).div_ceil(CLOCK_RATIO);
-        u64::from(boundary.min(s.grid))
+        ((s.remaining << 16) - s.fraction).div_ceil(CLOCK_RATIO)
+    }
+
+    pub(crate) fn fifo_empty(&self) -> bool {
+        self.fifo.is_empty()
     }
 
     // ForceEventUpdates schedules the next GPU event from the retired CPU
@@ -222,26 +251,41 @@ impl Gpu {
         let elapsed = std::mem::take(&mut self.scan.draw_elapsed);
         if elapsed != 0 {
             self.credit = (self.credit + 2 * elapsed as i32).min(256);
-            self.issue();
+            if !self.fifo.is_empty() {
+                self.issue();
+            }
         }
     }
 
     /// Run drawing and scanout for `cycles` elapsed CPU clocks.
-    pub fn advance(&mut self, mut cycles: u64) {
+    #[inline]
+    pub fn advance(&mut self, cycles: u64) {
+        if cycles == 0 {
+            return;
+        }
+        // Most scheduler steps end before either GPU event. Compare in
+        // GPU clocks instead of converting the phase deadline back to CPU time.
+        let s = &mut self.scan;
+        if cycles < u64::from(s.grid) {
+            let step = cycles as u32;
+            let ticks = s.fraction + step * CLOCK_RATIO;
+            if ticks >> 16 < s.remaining {
+                s.tick(self.display.mode, step, ticks);
+                s.remaining -= ticks >> 16;
+                return;
+            }
+        }
+        self.advance_events(cycles);
+    }
+
+    fn advance_events(&mut self, mut cycles: u64) {
         while cycles != 0 {
             let step = cycles.min(self.cycles_until_event()) as u32;
             cycles -= u64::from(step);
             let s = &mut self.scan;
-            s.draw_elapsed += step;
             let ticks = s.fraction + step * CLOCK_RATIO;
-            s.fraction = ticks & 0xffff;
-            s.grid -= step;
+            s.tick(self.display.mode, step, ticks);
             let clocks = ticks >> 16;
-            // Timer 0 uses the two low mode bits even in 368-dot mode.
-            let divisor = DIVISORS[(self.display.mode & 3) as usize];
-            s.dot_phase += clocks;
-            s.dots = s.dots.wrapping_add(u64::from(s.dot_phase / divisor));
-            s.dot_phase %= divisor;
             if s.grid == 0 || clocks >= s.remaining {
                 s.grid = 128;
                 self.service_draw();
@@ -363,8 +407,8 @@ impl Gpu {
         // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
         let dest = &mut s.pixels[y * STRIDE..][..(2800 / div) as usize];
-        dest.fill(0);
         if d.off || s.vblank {
+            dest.fill(0);
             return;
         }
         let [left, right] = d.horizontal;
@@ -375,19 +419,29 @@ impl Gpu {
         };
         let first = from / div - 488 / div;
         let end = to.max(from) / div - 488 / div;
-        let skip = first as usize;
-        let count = end as usize;
+        let skip = (first as usize).min(dest.len());
+        let count = (end as usize).min(dest.len());
+        dest[..skip].fill(0);
+        dest[count..].fill(0);
+        let dest = &mut dest[skip..count];
         let row = &vram[s.read_y as usize * 1024..][..1024];
-        let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
-        for (column, pixel) in dest.iter_mut().take(count).enumerate().skip(skip) {
-            let x = column - skip;
-            *pixel = if d.mode & 16 != 0 {
+        if d.mode & 16 != 0 {
+            let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
+            for (x, pixel) in dest.iter_mut().enumerate() {
                 let i = 2 * d.x as usize + 3 * x;
-                (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2)
-            } else {
-                let p = u32::from(row[(d.x as usize + x) & 1023]);
-                ((p & 31) << 19) | ((p & 0x3e0) << 6) | ((p & 0x7c00) >> 7)
-            };
+                *pixel = (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2);
+            }
+        } else {
+            // A visible row is shorter than VRAM's stride. Split at its
+            // only possible wrap so both RGB555 spans can vectorize.
+            let tail = &row[d.x as usize & 1023..];
+            let (first, wrapped) = dest.split_at_mut(tail.len().min(dest.len()));
+            for (out, input) in [(first, tail), (wrapped, row)] {
+                for (pixel, &word) in out.iter_mut().zip(input) {
+                    let p = u32::from(word);
+                    *pixel = ((p & 31) << 19) | ((p & 0x3e0) << 6) | ((p & 0x7c00) >> 7);
+                }
+            }
         }
     }
 
@@ -597,6 +651,28 @@ mod tests {
         let previous = gpu.frame_count();
         while gpu.frame_count() == previous {
             gpu.advance(gpu.cycles_until_event());
+        }
+    }
+
+    #[test]
+    fn dot_dividers_preserve_phase_across_mode_changes_and_blank_edges() {
+        let mut gpu = Gpu::default();
+        let (mut cycles, mut clocks, mut dots, mut phase) = (0_u64, 0, 0, 0);
+        for (mode, divisor) in [(0, 10), (3, 4), (0x41, 8), (0x42, 5)] {
+            gpu.write(GP1, 0x0800_0000 | mode);
+            for step in [0, 1, 127, 128, 129, 2_000, 5] {
+                gpu.advance(step);
+                cycles += step;
+                let next = (cycles * 103_896) >> 16;
+                phase += next - clocks;
+                clocks = next;
+                if step != 0 {
+                    dots += phase / divisor;
+                    phase %= divisor;
+                }
+                assert_eq!(gpu.dot_clocks(), dots);
+                assert_eq!(u64::from(gpu.scan.dot_phase), phase);
+            }
         }
     }
 

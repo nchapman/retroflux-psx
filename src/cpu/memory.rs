@@ -64,7 +64,7 @@ const BIU: u32 = 0xfffe_0130;
 const ENABLE: u32 = 0x800;
 const SCRATCH: u32 = 0x1f80_0000;
 
-fn physical(address: u32) -> u32 {
+pub(super) fn physical(address: u32) -> u32 {
     match address >> 29 {
         4 | 5 => address & 0x1fff_ffff,
         _ => address,
@@ -95,11 +95,34 @@ fn wait(address: u32, width: u32) -> u8 {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Line {
-    tag: u32,
-    valid: u32,
-    words: [u32; 4],
+// Compare the PC directly with a word's address on the hot path. Bit 1
+// marks an invalid word, even when the tag and stale data are retained.
+#[derive(Clone, Copy)]
+struct Slot {
+    address: u32,
+    data: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Line([Slot; 4]);
+
+impl Line {
+    fn retag(&mut self, tag: u32, valid: u32) {
+        for (i, slot) in self.0.iter_mut().enumerate() {
+            slot.address = tag | (i as u32) << 2 | (u32::from(valid & (1 << i) == 0) << 1);
+        }
+    }
+}
+
+impl Default for Line {
+    fn default() -> Self {
+        Self(
+            [Slot {
+                address: 2,
+                data: 0,
+            }; 4],
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -125,14 +148,16 @@ impl Cache {
         let line = &mut self.lines[(address >> 4 & 255) as usize];
         let shifted = value << (8 * (address & 3));
         if self.control & 7 == 0 {
-            line.words[(address >> 2 & 3) as usize] = shifted;
+            line.0[(address >> 2 & 3) as usize].data = shifted;
         } else {
-            line.tag = address & !15;
-            line.valid = if self.control & 4 != 0 {
-                shifted & 15
-            } else {
-                0
-            };
+            line.retag(
+                address & !15,
+                if self.control & 4 != 0 {
+                    shifted & 15
+                } else {
+                    0
+                },
+            );
         }
     }
 }
@@ -148,20 +173,34 @@ impl Cpu {
         }
     }
 
+    pub(super) fn cached_word(&self, pc: u32) -> Option<u32> {
+        let slot = self.cache.lines[(pc >> 4 & 255) as usize].0[(pc >> 2 & 3) as usize];
+        (self.cache.control & ENABLE != 0 && slot.address == pc).then_some(slot.data)
+    }
+
     fn stop_overlap(&mut self) {
         self.overlap[self.active] = 0;
         self.active = 0;
     }
 
+    #[inline(always)]
     pub(super) fn fetch(&mut self, bus: &mut impl Bus) -> u32 {
         let pc = self.pc;
         let index = (pc >> 4 & 255) as usize;
         let offset = (pc >> 2 & 3) as usize;
-        let line = &self.cache.lines[index];
+        let slot = self.cache.lines[index].0[offset];
         let enabled = self.cache.control & ENABLE != 0;
-        if enabled && line.tag == pc & !15 && line.valid & (1 << offset) != 0 {
-            return line.words[offset];
+        if enabled && slot.address == pc & !3 {
+            return slot.data;
         }
+        self.fetch_miss(bus, enabled)
+    }
+
+    #[inline(never)]
+    fn fetch_miss(&mut self, bus: &mut impl Bus, enabled: bool) -> u32 {
+        let pc = self.pc;
+        let index = (pc >> 4 & 255) as usize;
+        let offset = (pc >> 2 & 3) as usize;
         self.stop_overlap();
         if pc >= 0xa000_0000 || !enabled {
             self.cycles += 4;
@@ -169,16 +208,16 @@ impl Cpu {
         }
         // Only the requested word through the end of the line become valid.
         let line = &mut self.cache.lines[index];
-        line.tag = pc & !15;
-        line.valid = (15 << offset) & 15;
+        line.retag(pc & !15, 15 << offset);
         self.cycles += 3;
-        for n in offset..4 {
+        for slot in &mut line.0[offset..] {
             self.cycles += 1;
-            line.words[n] = bus.read(physical(line.tag + 4 * n as u32), 4);
+            slot.data = bus.read(physical(slot.address), 4);
         }
-        line.words[offset]
+        line.0[offset].data
     }
 
+    #[inline(always)]
     pub(super) fn read_data(
         &mut self,
         bus: &mut impl Bus,
@@ -193,6 +232,11 @@ impl Cpu {
         };
         self.stop_overlap();
         let address = physical(address);
+        if address < 0x80_0000 {
+            let latency = self.dma_steal + 3 + tail;
+            self.cycles += u64::from(latency) + if consecutive { 0 } else { 2 };
+            return (bus.read(address, width) & mask(width), latency);
+        }
         let latency = if (SCRATCH..SCRATCH + 1024).contains(&address) {
             0
         } else {
@@ -244,6 +288,7 @@ impl Cpu {
         Ok(Flow::Next)
     }
 
+    #[inline(always)]
     pub(super) fn store_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
         let address = mem.address(self);
         self.end_overlap(mem.rs);
@@ -264,6 +309,7 @@ impl Cpu {
         result
     }
 
+    #[inline(always)]
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {
         let value = value & mask(width);
         if self.cop0[SR] & 0x10000 != 0 {
@@ -295,17 +341,29 @@ impl State for Line {
     const SIZE: usize = 2 * u32::SIZE + <[u32; 4]>::SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> retroflux_state::Result<()> {
-        w.write(&self.tag)?;
-        w.write(&self.valid)?;
-        w.write(&self.words)
+        let mut valid = 0u32;
+        for (i, slot) in self.0.iter().enumerate() {
+            valid |= u32::from(slot.address & 2 == 0) << i;
+        }
+        w.write(&(self.0[0].address & !15))?;
+        w.write(&valid)?;
+        w.write(&self.0.map(|slot| slot.data))
     }
 
     fn decode(r: &mut Reader<'_>) -> retroflux_state::Result<Self> {
-        Ok(Self {
-            tag: r.read()?,
-            valid: r.read()?,
-            words: r.read()?,
-        })
+        let tag: u32 = r.read()?;
+        let pos = r.position();
+        let valid: u32 = r.read()?;
+        if tag & 15 != 0 || valid > 15 {
+            return Err(Error::new(
+                pos - 4,
+                Kind::Invariant("invalid instruction cache tag or valid mask"),
+            ));
+        }
+        let words: [u32; 4] = r.read()?;
+        let mut line = Self(words.map(|data| Slot { address: 0, data }));
+        line.retag(tag, valid);
+        Ok(line)
     }
 }
 
@@ -325,8 +383,9 @@ impl State for Cache {
         }
         let lines: [Line; 256] = r.read()?;
         for (i, line) in lines.iter().enumerate() {
-            let untagged = line.tag == 0 && line.valid == 0;
-            if line.valid > 15 || (!untagged && line.tag & 0xfff != (i as u32) << 4) {
+            let tag = line.0[0].address & !15;
+            let untagged = tag == 0 && line.0.iter().all(|s| s.address & 2 != 0);
+            if !untagged && tag & 0xfff != (i as u32) << 4 {
                 return Err(Error::new(
                     offset + u32::SIZE + i * Line::SIZE,
                     Kind::Invariant("invalid instruction cache tag or valid mask"),

@@ -7,6 +7,7 @@
 mod cop0;
 mod cop2;
 mod memory;
+mod poll;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -32,7 +33,7 @@ pub trait Bus {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Load {
     reg: usize,
     value: u32,
@@ -133,6 +134,7 @@ impl Cpu {
     }
 
     // DMA holds still fetch and consume a tick, but do not retire a load or PC.
+    #[inline(always)]
     fn timed_fetch(&mut self, bus: &mut impl Bus) -> u32 {
         let word = self.fetch(bus);
         if self.overlap[self.active] == 0 {
@@ -145,6 +147,7 @@ impl Cpu {
 
     /// Execute one instruction or take an exception. Independent cached
     /// instructions can overlap a load and add no cycles to the timestamp.
+    #[inline(always)]
     pub fn step(&mut self, bus: &mut impl Bus) {
         // A fetch fault precedes even IRQ arbitration. No instruction issues,
         // so a load from the branch slot survives into the exception handler.

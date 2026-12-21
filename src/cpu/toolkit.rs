@@ -63,6 +63,7 @@ impl Cpu {
     // Matching full 32-bit prefix ranges produced a branch chain on arm64.
     // Match the six-bit primary selector directly and share the I-type fields.
     #[decoder(8)]
+    #[inline(always)]
     pub(super) fn execute(&mut self, bus: &mut impl Bus, word: u32) -> Outcome {
         let op = (word >> 26) as u8;
         let rs = (word >> 21 & 31) as usize;
@@ -76,6 +77,12 @@ impl Cpu {
         };
         match op {
             Special(0x00) => {
+                // SLL $zero,$zero,0 has no register dependencies. It still
+                // issues the preceding load, including its overlap selector.
+                if word == 0 {
+                    self.issue([]);
+                    return Ok(Flow::Next);
+                }
                 let rd = (word >> 11 & 31) as usize;
                 let shift = word >> 6 & 31;
                 self.special((word & 63) as u8, rs, rt, rd, shift)
@@ -136,6 +143,7 @@ impl Cpu {
     }
 
     #[decoder(8)]
+    #[inline(always)]
     fn special(&mut self, function: u8, rs: usize, rt: usize, rd: usize, shift: u32) -> Outcome {
         let (a, b) = (self.gpr[rs], self.gpr[rt]);
         let both = [rs, rt];

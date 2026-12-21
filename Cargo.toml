@@ -41,6 +41,7 @@ retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
 
 [dev-dependencies]
+retroflux-recording.workspace = true
 retroflux-cpu = { workspace = true, features = ["record"] }
 retroflux-core.workspace = true
 retroflux-test-host.workspace = true
