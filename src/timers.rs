@@ -160,6 +160,10 @@ pub struct Timers {
 }
 
 impl Timers {
+    pub(crate) fn counts_scanlines(&self) -> bool {
+        self.channels[1].mode & GPU_CLOCK != 0
+    }
+
     /// Advance by elapsed stock CPU cycles, not an absolute timestamp.
     pub fn advance(&mut self, cycles: u32) {
         for (index, timer) in self.channels.iter_mut().enumerate() {

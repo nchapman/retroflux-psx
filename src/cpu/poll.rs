@@ -66,6 +66,47 @@ impl Counter {
 }
 
 impl Cpu {
+    // Search only at the start of a scheduler window. The short prefix
+    // covers a load, comparison and back edge without charging every
+    // instruction in a compute-heavy batch for the poll checks.
+    #[inline(never)]
+    pub(crate) fn seek_poll<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        deadline: u64,
+        scan: bool,
+        bank: u8,
+        accessed: impl Fn(&B) -> bool,
+    ) {
+        for _ in 0..8 {
+            let Some(word) = self.cached_word(self.pc) else {
+                return;
+            };
+            if self.load.is_some() {
+                // A load followed by JR can be a polling subroutine. Only
+                // attempt it when the whole call path can be checked.
+                if word & 0xfc00_003f == 8 || self.previous_device_read(scan) {
+                    self.fixed_turn(bus, deadline, scan, bank);
+                    return;
+                }
+                if word == 0 {
+                    self.fold_poll(bus, deadline);
+                    return;
+                }
+            }
+            if word != 0
+                && !matches!(word >> 26, 4 | 5 | 15 | 32 | 33 | 35..=37)
+                && !(word >> 26 == 0 && matches!(word & 63, 42 | 43))
+            {
+                return;
+            }
+            self.step(bus);
+            if accessed(bus) || self.cycles >= deadline {
+                return;
+            }
+        }
+    }
+
     // For the system scheduler only: plain RAM, no other bus master or
     // interrupt transition before deadline. Never fold a public single step.
     #[inline]
@@ -83,6 +124,102 @@ impl Cpu {
                 let _ = self.probe_turn(bus, deadline);
             }
         }
+    }
+
+    fn poll_head(&self) -> Option<Head> {
+        let pc = self.pc;
+        let sr = self.cop0[SR];
+        if self.delay_taken.is_some()
+            || self.next != pc.wrapping_add(4)
+            || pc & 3 != 0
+            || sr & 0x10000 != 0
+            || sr & 1 != 0 && sr & self.cop0[CAUSE] & 0xff00 != 0
+        {
+            return None;
+        }
+        Some(Head {
+            pc,
+            cycles: self.cycles,
+            gpr: self.gpr,
+            overlap: self.overlap,
+            active: self.active,
+            pending: self.load?,
+            #[cfg(feature = "profile")]
+            instructions: 0,
+        })
+    }
+
+    // Between scheduler deadlines, neither retrace-clocked timer 1 nor CD
+    // interrupt flags can change without a write. Reading either is passive
+    // (Beetle 0e58788: timer.c TIMER_Read, cdc.c PS_CDC_Read). The preceding
+    // load is only a trigger; prove the actual turn through its final read.
+    fn stable_read(op: u32, addr: u32, scan: bool) -> bool {
+        (scan && op == 37 && addr == 0x1f80_1110) || (op == 36 && addr == 0x1f80_1803)
+    }
+
+    fn previous_device_read(&self, scan: bool) -> bool {
+        self.cached_word(self.pc.wrapping_sub(4)).is_some_and(|w| {
+            let addr = physical(self.gpr[(w >> 21 & 31) as usize].wrapping_add(w as i16 as u32));
+            Self::stable_read(w >> 26, addr, scan)
+        })
+    }
+
+    #[inline(never)]
+    fn fixed_turn(
+        &mut self,
+        bus: &mut impl Bus,
+        deadline: u64,
+        scan: bool,
+        bank: u8,
+    ) -> Option<Probe> {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
+        let mut start = self.poll_head()?;
+        for _ in 0..64 {
+            if self.cycles >= deadline || self.pc & 3 != 0 {
+                return None;
+            }
+            let word = self.cached_word(self.pc)?;
+            let rs = (word >> 21 & 31) as usize;
+            let addr = physical(self.gpr[rs].wrapping_add(word as i16 as u32));
+            match word >> 26 {
+                0 if matches!(word & 63, 0 | 2..=4 | 6..=9 | 33 | 35..=39 | 42 | 43) => (),
+                2..=7 | 9..=15 => (),
+                // PS_CDC_Write at offset zero only selects a bank. Re-selecting
+                // the current bank still synchronizes, but changes no deadline.
+                40 if addr == 0x1f80_1800
+                    && self.gpr[(word >> 16 & 31) as usize] as u8 & 3 == bank => {}
+                op if Self::stable_read(op, addr, scan) => {
+                    // The only allowed device read ends the probe. Issue it normally
+                    // (including synchronization) even if the read overshoots.
+                    start.step(self, bus);
+                    if self.cycles >= deadline
+                        || self.delay_taken.is_some()
+                        || self.next != start.pc.wrapping_add(4)
+                    {
+                        return None;
+                    }
+                    return self.finish_turn(bus, deadline, start, None);
+                }
+                32 | 33 | 35..=37 => {
+                    self.ram_word(word, true)?;
+                }
+                // Only unchanged RAM stores are invisible, and never with watches.
+                43 if !cfg!(feature = "diagnostics")
+                    && addr < 0x80_0000
+                    && addr & 3 == 0
+                    && bus.read(addr, 4) == self.gpr[(word >> 16 & 31) as usize] => {}
+                _ => return None,
+            }
+            start.step(self, bus);
+            if self.pc == start.pc
+                && self.delay_taken.is_none()
+                && self.next == self.pc.wrapping_add(4)
+            {
+                return self.finish_turn(bus, deadline, start, None);
+            }
+        }
+        None
     }
 
     // Return the containing physical word for alias checks. Only full
@@ -168,33 +305,16 @@ impl Cpu {
     fn probe_turn(&mut self, bus: &mut impl Bus, deadline: u64) -> Option<Probe> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuPollProbes, 1);
-        let pc = self.pc;
-        let sr = self.cop0[SR];
-        if self.delay_taken.is_some()
-            || self.next != pc.wrapping_add(4)
-            || pc & 3 != 0
-            || sr & 0x10000 != 0
-            || sr & 1 != 0 && sr & self.cop0[CAUSE] & 0xff00 != 0
-            || self.cached_word(pc)? != 0
-        {
+        let mut start = self.poll_head()?;
+        if self.cached_word(start.pc)? != 0 {
             return None;
         }
-        let head = pc.wrapping_sub(4);
+        let head = start.pc.wrapping_sub(4);
         let load = self.cached_word(head)?;
-        let pending = self.load?;
+        let pending = start.pending;
         if !matches!(load >> 26, 32 | 33 | 35..=37) || pending.reg != (load >> 16 & 31) as usize {
             return None;
         }
-        let mut start = Head {
-            pc,
-            cycles: self.cycles,
-            gpr: self.gpr,
-            overlap: self.overlap,
-            active: self.active,
-            pending,
-            #[cfg(feature = "profile")]
-            instructions: 0,
-        };
         let mut counter = if let Some(delta) = self.counter_delta(load) {
             let address = self.ram_word(load, false)?;
             for _ in 0..3 {

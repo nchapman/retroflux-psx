@@ -178,8 +178,8 @@ impl System {
             self.cpu
                 .set_dma_cycle_steal(port.bus.dma.cycle_steal(&port.bus.devices));
             self.cpu.set_irq(port.bus.interrupts.pending());
-            // A CPU access can change the next deadline or IRQ level. Never
-            // batch past it, even when a delayed load hides all its cycles.
+            // A device transaction can change the next deadline or IRQ level.
+            // Only the poll proof may cross an unchanged CD bank selection.
             if batch && !port.bus.timers.dot_clock_active() {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemBatches, 1);
@@ -190,11 +190,13 @@ impl System {
                     u64::from(port.scheduled),
                 );
                 let deadline = before + u64::from(port.scheduled);
+                if port.scheduled >= 64 {
+                    let scan = port.bus.timers.counts_scanlines();
+                    let bank = port.bus.devices.cd.peek(0) & 3;
+                    self.cpu
+                        .seek_poll(&mut port, deadline, scan, bank, |p| p.accessed);
+                }
                 while self.cpu.cycles() < deadline && !port.accessed {
-                    self.cpu.fold_poll(&mut port, deadline);
-                    if port.accessed || self.cpu.cycles() >= deadline {
-                        break;
-                    }
                     self.cpu.step(&mut port);
                 }
                 #[cfg(feature = "profile")]
@@ -554,6 +556,80 @@ mod tests {
         }
         machine.serialize(&mut start).unwrap();
         assert!(expected == start);
+    }
+
+    #[test]
+    fn cached_scanline_poll_matches_single_issue_across_retrace_edges() {
+        // lhu t1,1110(t0); nop; b loop; delay slot
+        for (mode, slot, folds) in [
+            (0x100, 0, true),
+            (0x100, 0xac00_0200, !cfg!(feature = "diagnostics")),
+            (0x100, 0x2463_0001, false), // advancing register
+            (0, 0, false),               // system clock rather than scanlines
+        ] {
+            check_device_poll(&[0x9509_1110, 0, 0x1000_fffd, slot], mode, folds);
+        }
+    }
+
+    #[test]
+    fn cached_cd_poll_only_folds_passive_reads_and_unchanged_banks() {
+        // Select bank 1, read flags, branch back and reselect bank 1.
+        let mut program = [0x240a_0001, 0xa10a_1800, 0x9109_1803, 0, 0x1000_fffc, 0];
+        check_device_poll(&program, 0, true);
+        program[2] = 0x9109_1801; // destructive result FIFO read
+        check_device_poll(&program, 0, false);
+        program[2] = 0x9109_1803;
+        program[5] = 0xa100_1800; // switch back to bank zero
+        check_device_poll(&program, 0, false);
+    }
+
+    #[test]
+    fn cached_poll_can_cross_a_call_and_return_but_not_a_changing_delay_slot() {
+        // jal read; nop; b loop; nop; read: lw t1,512(zero); jr ra; nop
+        let mut program = [0x0c00_0004, 0, 0x1000_fffd, 0, 0x8c09_0200, 0x03e0_0008, 0];
+        check_device_poll(&program, 0, true);
+        program[6] = 0x2463_0001;
+        check_device_poll(&program, 0, false);
+    }
+
+    fn check_device_poll(program: &[u32], mode: u32, folds: bool) {
+        // Enable the instruction cache, then jump to RAM with t0 = MMIO base.
+        let boot = [
+            0x3c01_fffe,
+            0x3402_0800,
+            0xac22_0130,
+            0x0000_0008,
+            0x3c08_1f80,
+        ];
+        let mut machine = System::from_memory(Memory::with_program(&boot));
+        machine.bus.timers.write(0x1f80_1114, mode);
+        for (i, &word) in program.iter().enumerate() {
+            machine.bus.devices.memory.write(i as u32 * 4, 4, word);
+        }
+        let mut state = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut state).unwrap();
+        #[cfg(feature = "profile")]
+        let _ = crate::profile::take();
+        for _ in 0..100 {
+            machine.execute(true).unwrap();
+        }
+        #[cfg(feature = "profile")]
+        assert_eq!(
+            crate::profile::take()[crate::profile::Counter::CpuFoldedTurns as usize].1 > 0,
+            folds
+        );
+        let end = machine.cpu.cycles();
+        let mut expected = state.clone();
+        machine.serialize(&mut expected).unwrap();
+        machine.unserialize(&state).unwrap();
+        while machine.cpu.cycles() < end {
+            machine.step().unwrap();
+        }
+        machine.serialize(&mut state).unwrap();
+        assert!(
+            expected == state,
+            "mode={mode:x} program={program:x?} folds={folds}"
+        );
     }
 
     #[test]

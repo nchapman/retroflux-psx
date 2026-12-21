@@ -111,6 +111,23 @@ Frame counts and digests must agree. A negative median paired change means
 less elapsed time. This checks repeatability, not hardware accuracy. The probe
 accepts no `--workload`; the native workload v1 format cannot supply the BIOS.
 
+## Checking CPU code generation
+
+Run `cargo rustc --offline --locked --release --lib -- --emit=asm` and inspect
+`System::execute` in the resulting assembly under `target/release/deps`.
+Check the actual dispatch loop, not just the presence of standalone helper
+symbols elsewhere in the library.
+
+On ARM64 with the CPU toolkit pinned at `ae7e1ff`, the primary and SPECIAL
+selectors compiled to jump tables. The loop had no calls to the shared
+`Word` operations or the [integer ALU](../src/cpu/toolkit/alu.rs). Signed
+overflow used processor flags (`adds`/`subs`, then `cset vs`). The calls that
+showed up in sampling and assembly were local instruction issue and delayed
+writeback. Inlining those two helpers removed the calls and improved all
+four measured replay windows. This is evidence for keeping the shared
+decoder and arithmetic API, not a guarantee for other compilers or targets.
+Keep PSX-specific load overlap and polling proofs in the port.
+
 ## Iterating on a gameplay window
 
 For a quick local comparison, set `PSX_BIOS` and `PSX_CHD` as for boot,
