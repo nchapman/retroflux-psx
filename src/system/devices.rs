@@ -5,7 +5,7 @@ use crate::cd::{Disc, Drive, Track};
 use crate::dma::DmaBus;
 use crate::gpu::Gpu;
 use crate::mdec::Mdec;
-use crate::media::{ChdDisc, SectorType};
+use crate::media::{ChdDisc, DiscImage, SectorType};
 use crate::spu::Spu;
 
 pub(super) struct Devices {
@@ -120,27 +120,35 @@ impl DmaBus for Devices {
     }
 }
 
-impl Disc for ChdDisc {
-    fn track_count(&self) -> u8 {
-        self.tracks().len() as u8
-    }
-    fn track(&self, number: u8) -> Track {
-        let track = self.tracks()[usize::from(number) - 1];
-        Track {
-            start_lba: track.start_lba,
-            pregap: track.pregap,
-            stored_pregap: track.stored_pregap,
-            audio: track.kind == SectorType::Audio,
+// Keep standalone CHD readers usable by Drive as well as the mounted machine.
+macro_rules! drive_media {
+    ($image:ty) => {
+        impl Disc for $image {
+            fn track_count(&self) -> u8 {
+                self.tracks().len() as u8
+            }
+            fn track(&self, number: u8) -> Track {
+                let track = self.tracks()[usize::from(number) - 1];
+                Track {
+                    start_lba: track.start_lba,
+                    pregap: track.pregap,
+                    stored_pregap: track.stored_pregap,
+                    audio: track.kind == SectorType::Audio,
+                }
+            }
+            fn lead_out_lba(&self) -> u32 {
+                self.lead_out_lba()
+            }
+            fn disc_id(&self) -> Option<[u8; 4]> {
+                // The only supported region is NTSC-U. Audio-only media has no SCEx.
+                (self.tracks()[0].kind == SectorType::Mode2Raw).then_some(*b"SCEA")
+            }
+            fn read_sector(&mut self, lba: u32) -> std::io::Result<[u8; 2352]> {
+                Ok(self.read_sector(lba)?.bytes)
+            }
         }
-    }
-    fn lead_out_lba(&self) -> u32 {
-        self.lead_out_lba()
-    }
-    fn disc_id(&self) -> Option<[u8; 4]> {
-        // The only supported region is NTSC-U. Audio-only media has no SCEx.
-        (self.tracks()[0].kind == SectorType::Mode2Raw).then_some(*b"SCEA")
-    }
-    fn read_sector(&mut self, lba: u32) -> std::io::Result<[u8; 2352]> {
-        Ok(self.read_sector(lba)?.bytes)
-    }
+    };
 }
+
+drive_media!(ChdDisc);
+drive_media!(DiscImage);

@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Raw Mode 2 and little-endian BINARY audio layout, informed by Beetle PSX
+//! mednafen/cdrom/CDAccess_Image.c at 0e58788ab10521f18a96c5b0a956589044a7c6c1.
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod cue;
+
+use super::{ChdDisc, SECTOR_BYTES, Sector, SectorType, Track, invalid, layout, locate, sector};
+use retroflux_sdk::PathContent;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+
+/// A mounted image retaining the original SDK file or verified BIN handles.
+pub struct DiscImage(Backend);
+
+enum Backend {
+    Chd(Box<ChdDisc>),
+    Raw(Raw),
+}
+
+struct Raw {
+    files: Vec<File>,
+    file_indices: Vec<usize>,
+    tracks: Vec<Track>,
+    lead_out: u32,
+    identity: [u8; 32],
+}
+
+fn mode_two(header: &[u8; 16]) -> bool {
+    header[0] == 0 && header[1..11] == [0xff; 10] && header[11] == 0 && header[15] == 2
+}
+
+impl From<ChdDisc> for DiscImage {
+    fn from(disc: ChdDisc) -> Self {
+        Self(Backend::Chd(Box::new(disc)))
+    }
+}
+
+impl DiscImage {
+    /// Mount a CHD, standalone raw data BIN or local CUE sheet.
+    ///
+    /// # Errors
+    /// Rejects unsupported layouts, unsafe references and incomplete media.
+    pub fn from_content(mut content: PathContent) -> io::Result<Self> {
+        let metadata = content.file.metadata()?;
+        if !metadata.is_file() || metadata.len() != content.size {
+            return Err(invalid("expected an unchanged regular disc file"));
+        }
+        content.file.rewind()?;
+        let mut header = [0; 16];
+        content
+            .file
+            .read_exact(&mut header)
+            .map_err(|_| invalid("truncated disc; select a CHD v5, CUE or raw Mode 2 BIN"))?;
+        if &header[..8] == b"MComprHD" {
+            return ChdDisc::from_content(content).map(Self::from);
+        }
+        if mode_two(&header) {
+            let sectors = frame_count(content.size)?;
+            return Ok(Self(Backend::Raw(Raw {
+                files: vec![content.file],
+                file_indices: vec![0],
+                tracks: vec![Track {
+                    number: 1,
+                    kind: SectorType::Mode2Raw,
+                    start_lba: 0,
+                    sectors,
+                    pregap: 0,
+                    stored_pregap: false,
+                    file_start: 0,
+                }],
+                lead_out: sectors,
+                identity: content.content_id,
+            })));
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return cue::mount(content).map(|raw| Self(Backend::Raw(raw)));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
+    }
+
+    /// State binding, including the contents of every referenced BIN.
+    pub fn identity(&self) -> [u8; 32] {
+        match &self.0 {
+            Backend::Chd(d) => d.identity(),
+            Backend::Raw(d) => d.identity,
+        }
+    }
+
+    /// Tracks in ascending disc order.
+    pub fn tracks(&self) -> &[Track] {
+        match &self.0 {
+            Backend::Chd(d) => d.tracks(),
+            Backend::Raw(d) => &d.tracks,
+        }
+    }
+
+    /// First LBA after the final track.
+    pub fn lead_out_lba(&self) -> u32 {
+        match &self.0 {
+            Backend::Chd(d) => d.lead_out_lba(),
+            Backend::Raw(d) => d.lead_out,
+        }
+    }
+
+    /// Read one recorded sector without simulating guest time.
+    ///
+    /// # Errors
+    /// Returns an error for virtual gaps, out-of-range LBAs or host I/O failures.
+    pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
+        match &mut self.0 {
+            Backend::Chd(d) => d.read_sector(lba),
+            Backend::Raw(d) => {
+                let (track, frame) = locate(&d.tracks, lba)?;
+                let file = &mut d.files[d.file_indices[usize::from(track.number - 1)]];
+                file.seek(SeekFrom::Start(u64::from(frame) * SECTOR_BYTES as u64))?;
+                let mut bytes = [0; SECTOR_BYTES];
+                file.read_exact(&mut bytes)?;
+                Ok(sector(track, lba, bytes))
+            }
+        }
+    }
+}
+
+fn frame_count(size: u64) -> io::Result<u32> {
+    let frames = size / SECTOR_BYTES as u64;
+    if frames == 0
+        || frames > u64::from(layout::MAX_FRAMES)
+        || !size.is_multiple_of(SECTOR_BYTES as u64)
+    {
+        return Err(invalid(
+            "BIN must contain 1–450000 complete 2352-byte sectors",
+        ));
+    }
+    Ok(frames as u32)
+}

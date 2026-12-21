@@ -103,6 +103,7 @@ run = [
     { task = "build" },
     { task = "test" },
     "cargo test --locked --example cpu_bench",
+    "cargo test --locked --example preflight",
     "cargo test --locked --example profile",
     "cargo test --locked --features profile --example profile",
     "python3 -B -m unittest discover -s tools -p 'test_profile_*.py'",

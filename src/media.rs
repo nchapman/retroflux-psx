@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Read-only CHD media. Track addressing, four-frame padding and CD-DA byte
+//! Read-only CHD and BIN/CUE media. Track addressing, four-frame padding and CD-DA byte
 //! order follow Mednafen/Beetle PSX `mednafen/cdrom/CDAccess_CHD.c` at
 //! `0e58788ab10521f18a96c5b0a956589044a7c6c1` (Mednafen and libretro contributors).
 //! The drive, not this cache, owns guest time and decides how to play gaps.
 
 mod layout;
+mod raw;
+pub use raw::DiscImage;
 #[cfg(test)]
 mod tests;
 
@@ -160,18 +162,7 @@ impl<R: Read + Seek> ChdDisc<R> {
     /// `InvalidInput` denotes a virtual pregap or LBA beyond the program area.
     /// Host read and decode failures never return substitute sectors.
     pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
-        let track = *self
-            .tracks
-            .iter()
-            .find(|t| lba < t.start_lba + t.sectors)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "LBA outside disc"))?;
-        if lba < track.start_lba && !track.stored_pregap {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unrecorded pregap",
-            ));
-        }
-        let frame = track.file_start + lba - track.start_lba;
+        let (track, frame) = locate(&self.tracks, lba)?;
         let per_hunk = self.image.header().hunk_size() / FRAME_BYTES;
         let hunk = frame / per_hunk;
         if self.cached != Some(hunk) {
@@ -197,15 +188,33 @@ impl<R: Read + Seek> ChdDisc<R> {
                 sample.swap(0, 1);
             }
         }
-        #[cfg(feature = "profile")]
-        crate::profile::add(crate::profile::Counter::MediaSectorsRead, 1);
-        Ok(Sector {
-            absolute_frame: lba + LEAD_IN,
-            track: track.number,
-            index: u8::from(lba >= track.start_lba),
-            kind: track.kind,
-            bytes,
-        })
+        Ok(sector(track, lba, bytes))
+    }
+}
+
+fn locate(tracks: &[Track], lba: u32) -> io::Result<(Track, u32)> {
+    let track = *tracks
+        .iter()
+        .find(|t| lba < t.start_lba + t.sectors)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "LBA outside disc"))?;
+    if lba < track.start_lba && !track.stored_pregap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unrecorded pregap",
+        ));
+    }
+    Ok((track, track.file_start + lba - track.start_lba))
+}
+
+fn sector(track: Track, lba: u32, bytes: [u8; SECTOR_BYTES]) -> Sector {
+    #[cfg(feature = "profile")]
+    crate::profile::add(crate::profile::Counter::MediaSectorsRead, 1);
+    Sector {
+        absolute_frame: lba + LEAD_IN,
+        track: track.number,
+        index: u8::from(lba >= track.start_lba),
+        kind: track.kind,
+        bytes,
     }
 }
 

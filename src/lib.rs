@@ -27,7 +27,7 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 }
 
 use bus::BIOS_NAME;
-use media::ChdDisc;
+use media::DiscImage;
 use retroflux_sdk::{
     AvInfo, Button, Content, CoreError, CoreInfo, Emulator, Firmware, FirmwareRequirement,
     FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
@@ -112,7 +112,10 @@ impl Emulator for Core {
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
-        extensions: &["chd"],
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        extensions: &["chd", "cue", "bin"],
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        extensions: &["chd", "bin"],
         supports_no_content: false,
     };
     const NEED_FULLPATH: bool = true;
@@ -144,7 +147,7 @@ impl Emulator for Core {
     }
 
     fn load(_: Content<'_>) -> Result<Self, CoreError> {
-        Err("a full-path CHD and scph5501.bin are required".into())
+        Err("select a full-path .chd, .cue (macOS/Linux) or single-track .bin and supply scph5501.bin (US, 512 KiB) in the system directory".into())
     }
 
     fn load_path(
@@ -152,8 +155,11 @@ impl Emulator for Core {
         _: &[(&str, &str)],
         firmware: Firmware<'_>,
     ) -> Result<Self, CoreError> {
-        let bios = firmware.get(BIOS_NAME).ok_or("missing scph5501.bin")?;
-        let disc = ChdDisc::from_content(content)?;
+        let bios = firmware
+            .get(BIOS_NAME)
+            .ok_or("place scph5501.bin (US, 512 KiB) in the system directory")?;
+        let disc = DiscImage::from_content(content)
+            .map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
         Ok(Self {
             system: System::load(BIOS_NAME, bios, disc)?,
             av: mode(320, 240, 2560, true),

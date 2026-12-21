@@ -242,3 +242,27 @@ fn profile_counts_successful_reads_and_cache_fills() {
     assert_eq!(counts[Counter::MediaSectorsRead as usize].1, 4);
     assert_eq!(counts[Counter::MediaHunksDecoded as usize].1, 3);
 }
+
+#[test]
+fn sdk_mount_keeps_chd_identity_and_drive_layout() -> io::Result<()> {
+    use crate::cd::Disc;
+    let bytes = fixture(&[DATA, AUDIO], 3);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&bytes)?;
+    let mut expected = ChdDisc::from_reader(file.try_clone()?)?;
+    let mut mounted = DiscImage::from_content(retroflux_sdk::PathContent {
+        file,
+        size: bytes.len() as u64,
+        content_id: expected.identity(),
+    })?;
+    assert_eq!(mounted.identity(), expected.identity());
+    assert_eq!(mounted.tracks(), expected.tracks());
+    assert_eq!(mounted.lead_out_lba(), expected.lead_out_lba());
+    for lba in 0..expected.lead_out_lba() {
+        assert_eq!(
+            Disc::read_sector(&mut mounted, lba)?,
+            Disc::read_sector(&mut expected, lba)?
+        );
+    }
+    Ok(())
+}

@@ -6,7 +6,7 @@ use chd::map::{CompressionTypeV5, MapEntry};
 use std::io::{self, Read, Seek, SeekFrom};
 
 // 100 minutes at 75 Hz. One map entry per frame even in the worst case.
-const MAX_FRAMES: u32 = 100 * 60 * 75;
+pub(super) const MAX_FRAMES: u32 = 100 * 60 * 75;
 const HEADER_SIZE: u64 = 124;
 pub(super) const MAX_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 

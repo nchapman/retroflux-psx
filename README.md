@@ -16,13 +16,47 @@ disc swaps and fast boot are out of scope. See [architecture](PLAN.md) and
 Loading requires both:
 
 - A full path to a self-contained CHD v5 CD image (raw Mode 2 and audio
-  tracks). No byte-backed or no-content launch is supported.
+  tracks), a raw single-track MODE2/2352 `.bin`, or, on macOS and Linux,
+  a `.cue` with sibling BIN files. No byte-backed or no-content launch.
 - The pinned US `scph5501.bin` (512 KiB, checked by name, size and BLAKE3).
   Supply it separately to the SDK or in the libretro system directory.
 
 The core exposes 2 MiB of system RAM and 128 KiB of card save RAM. Machine
 states are separate from host-managed card data. Restore both to replay a
 checkpoint with its original card.
+
+## Playtesting and diagnosing load failures
+
+For multi-track discs **open the CUE, not track 1**. A standalone BIN has
+no track table. BIN/CUE is playtest support, not part of the CHD replay
+claim above. Use a UTF-8 sheet (≤128 KiB) with consecutive tracks 01–99,
+`FILE "name.bin" BINARY`, `TRACK 01 MODE2/2352`, and `INDEX 01 00:00:00`.
+Subsequent tracks can also be AUDIO (little-endian CD-DA). Each file starts
+at offset zero and contains whole 2352-byte sectors. Later tracks may have
+either a stored INDEX 00 or a virtual PREGAP. No compressed audio, cooked
+sectors, additional indexes or POSTGAP. The disc including gaps must fit
+100 minutes.
+
+Keep the sheet and all its BINs in one directory as regular files, not
+links. Use plain filenames, not absolute paths or subdirectories. The
+pinned SDK passes a file handle only; the core verifies its directory via
+`F_GETPATH` on macOS or `/proc/self/fd` on Linux. If unavailable, use CHD.
+Do not edit mounted files. Snapshots bind to both the sheet and every BIN;
+the SDK recording ID alone covers only the selected file.
+
+If the frontend reports `machine or firmware validation failed`, use the
+same SDK load path without running a frame:
+
+```sh
+cargo run --locked --example preflight -- "$DISC" "$SYSTEM_DIRECTORY"
+```
+
+Point the second argument at the **directory**, not the BIOS. Put the
+regular file `scph5501.bin` directly inside (exact lowercase, 524288 bytes).
+A BLAKE3 mismatch means the dump is not the pinned US revision; renaming a
+different BIOS won't fix it. For CUE errors, check the reported directive
+or track, filename spelling and sector alignment. The pinned libretro
+export does not forward detailed core validation errors.
 
 ## Building locally
 

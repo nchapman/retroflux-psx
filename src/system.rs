@@ -7,7 +7,9 @@ use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Cpu};
 use crate::dma::Dma;
 use crate::frontio::FrontIo;
+#[cfg(test)]
 use crate::media::ChdDisc;
+use crate::media::DiscImage;
 use crate::timers::Timers;
 use devices::Devices;
 use std::io;
@@ -21,7 +23,7 @@ pub struct System {
 
 struct SystemBus {
     devices: Devices,
-    disc: Option<ChdDisc>,
+    disc: Option<DiscImage>,
     interrupts: Interrupts,
     serial: FrontIo,
     link: link::Link,
@@ -62,9 +64,12 @@ impl System {
     ///
     /// # Errors
     /// Fails if firmware validation or initial media access fails.
-    pub fn load(name: &str, bios: &[u8], mut disc: ChdDisc) -> io::Result<Self> {
+    pub fn load(name: &str, bios: &[u8], disc: impl Into<DiscImage>) -> io::Result<Self> {
         let mut system = Self::power(name, bios).map_err(io::Error::other)?;
-        disc.read_sector(0)?;
+        let mut disc = disc.into();
+        disc.read_sector(0).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot read PlayStation sector 0: {e}"))
+        })?;
         system.bus.disc = Some(disc);
         Ok(system)
     }
@@ -831,7 +836,11 @@ mod tests {
     #[ignore = "requires PSX_DISC"]
     fn quiet_windows_stop_at_cd_and_preceding_sample_edges() {
         let mut machine = System::from_memory(Memory::with_program(&[]));
-        machine.bus.disc = Some(ChdDisc::open(std::env::var_os("PSX_DISC").unwrap()).unwrap());
+        machine.bus.disc = Some(
+            ChdDisc::open(std::env::var_os("PSX_DISC").unwrap())
+                .unwrap()
+                .into(),
+        );
         let mut start = vec![0; System::STATE_BYTES];
         let mut actual = start.clone();
         let mut expected = start.clone();

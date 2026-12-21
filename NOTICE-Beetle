@@ -7,7 +7,8 @@ Reference sources: libretro.c (memory map and system control),
 mednafen/psx/{psx_mem.h,irq.c,timer.c,frontio.c,sio.c,dma.c} and the interpreter
 in mednafen/psx/{cpu.c,cpu.h,cpu_run.h} (Copyright (C) 2011-2016 Mednafen Team).
 Other reference sources: input.c, rhi/rhi_intf.c, mednafen/psx/{gpu*,gte.c,
-spu.c,mdec.c,mdec_idct.h,cdc.c}, mednafen/cdrom/CDAccess_CHD.c and the
+spu.c,mdec.c,mdec_idct.h,cdc.c}, mednafen/cdrom/{CDAccess_CHD.c,
+CDAccess_Image.c} (CHD, raw BIN and CUE layout and audio byte order) and the
 MIT-licensed libretro-common/formats/chd/rchd.c (CHD layout).
 Credit to the Mednafen Team and Beetle PSX/libretro contributors.
 The emulator port is distributed under the GNU General Public License,

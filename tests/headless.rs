@@ -5,8 +5,14 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn requires_a_full_path_disc() {
-    assert_eq!(Core::INFO.extensions, ["chd"]);
-    assert!(Core::load(Content::None).is_err());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    assert_eq!(Core::INFO.extensions, ["chd", "cue", "bin"]);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    assert_eq!(Core::INFO.extensions, ["chd", "bin"]);
+    let error = Core::load(Content::None).err().unwrap().to_string();
+    for hint in [".cue", ".bin", ".chd", BIOS_NAME, "512 KiB"] {
+        assert!(error.contains(hint), "{error}");
+    }
     assert!(Core::load(Content::Bytes(b"MComprHD")).is_err());
     assert!(NativeSession::<Core>::load(Content::Bytes(b"MComprHD")).is_err());
 }
@@ -132,4 +138,15 @@ fn assert_video(host: &mut TestHost<Core>, system: &System) {
             .copied()
             .eq(pixels.iter().flat_map(|p| p.to_ne_bytes()))
     );
+}
+
+#[test]
+fn bios_errors_identify_the_required_dump() {
+    for (bytes, reason) in [(vec![0; 10], "512 KiB"), (vec![0; 524288], "BLAKE3")] {
+        let error = System::power(BIOS_NAME, &bytes).err().unwrap();
+        assert!(
+            error.contains(BIOS_NAME) && error.contains(reason),
+            "{error}"
+        );
+    }
 }

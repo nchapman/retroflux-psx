@@ -399,7 +399,9 @@ dependencies = [
  "retroflux-state",
  "retroflux-test-host",
  "retroflux-trace",
+ "rustix",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

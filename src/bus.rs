@@ -22,13 +22,13 @@ impl Memory {
     /// Rejects firmware other than the pinned US boot ROM.
     pub fn new(name: &str, bios: &[u8]) -> Result<Self, &'static str> {
         if name != BIOS_NAME {
-            return Err("expected scph5501.bin");
+            return Err("use the exact US BIOS filename scph5501.bin");
         }
         if bios.len() != BIOS_LEN {
-            return Err("expected a 512 KiB BIOS");
+            return Err("scph5501.bin: expected a 512 KiB (524288 byte) US BIOS");
         }
         if blake3::hash(bios).to_hex().as_str() != BIOS_DIGEST {
-            return Err("US BIOS digest mismatch");
+            return Err("scph5501.bin: BLAKE3 mismatch; supply an unmodified US SCPH-5501 dump");
         }
         Ok(Self::power(bios.into()))
     }
