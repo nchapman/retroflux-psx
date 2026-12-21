@@ -12,6 +12,29 @@ fn idle_status_observes_serviced_credit_not_elapsed_scan_clocks() {
     assert_ne!(gpu.status() & (1 << 26), 0);
 }
 
+#[test]
+fn quiet_grid_preserves_draw_credit_and_dot_phase_through_the_first_issue() {
+    for mode in 0..4 {
+        let mut batch = Gpu {
+            credit: -2047,
+            ..Default::default()
+        };
+        batch.write(GP1, 0x0800_0000 | mode);
+        batch.advance(29);
+        send(&mut batch, &[0x1f00_0000]);
+        assert_eq!(batch.quiet_clocks(), 1023 - 29);
+        let mut single = batch.clone();
+        for clocks in [1023 - 29, 1, 4000] {
+            batch.advance(clocks);
+            for _ in 0..clocks {
+                single.advance(1);
+            }
+            assert!(snapshot(&batch) == snapshot(&single));
+        }
+        assert!(batch.irq_pending());
+    }
+}
+
 const GP0: u32 = 0x1f80_1810;
 const GP1: u32 = 0x1f80_1814;
 

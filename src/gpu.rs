@@ -190,6 +190,28 @@ impl Gpu {
         }
     }
 
+    fn needs_credit(op: u8) -> bool {
+        matches!(op, 1 | 2 | 0x1f..=0xdf | 0xe1 | 0xe2 | 0xe6)
+    }
+
+    // Beetle 0e58788: timed commands cannot issue while DrawTimeAvail
+    // is negative. Include unpaid clocks and stop strictly before zero.
+    pub(crate) fn quiet_clocks(&self) -> u32 {
+        let Some(&first) = self.fifo.front() else {
+            return u32::MAX;
+        };
+        let op = match self.pending {
+            Pending::Command => (first >> 24) as u8,
+            Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
+            Pending::Upload(_) | Pending::Download(_) => return 0,
+        };
+        if self.credit >= 0 || !Self::needs_credit(op) {
+            return 0;
+        }
+        let unpaid = (self.credit.unsigned_abs() - 1) / 2;
+        unpaid.saturating_sub(self.elapsed_draw())
+    }
+
     fn issue(&mut self) {
         let Some(&first) = self.fifo.front() else {
             return;
@@ -204,7 +226,7 @@ impl Gpu {
             Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
             Pending::Command => (first >> 24) as u8,
         };
-        let timed = matches!(op, 1 | 2 | 0x1f..=0xdf | 0xe1 | 0xe2 | 0xe6);
+        let timed = Self::needs_credit(op);
         if timed && self.credit < 0 {
             return;
         }

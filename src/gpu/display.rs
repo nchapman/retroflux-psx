@@ -141,12 +141,12 @@ impl Scan {
         self.grid -= step;
         self.fraction = ticks & 0xffff;
         // Timer 0 uses the two low mode bits even in 368-dot mode. At most
-        // 128 CPU cycles give 203 clocks plus 9 carried. Rounding the Q16
-        // reciprocal up adds < 213/65536, less than the smallest gap (1/10)
+        // one scan interval gives 3213 clocks plus one overshoot and 9
+        // carried. Q16 rounding adds < 3224/65536, less than the gap (1/10)
         // to the next integer, so the whole-dot count is exact.
         let (divisor, reciprocal) = DOT_RATIOS[(mode & 3) as usize];
         let total = self.dot_phase + (ticks >> 16);
-        debug_assert!(total <= 212);
+        debug_assert!(total <= 3223);
         let dots = (total * reciprocal) >> 16;
         self.dot_phase = total - dots * divisor;
         self.dots = self.dots.wrapping_add(u64::from(dots));
@@ -236,8 +236,8 @@ impl Gpu {
         ((s.remaining << 16) - s.fraction).div_ceil(CLOCK_RATIO)
     }
 
-    pub(crate) fn fifo_empty(&self) -> bool {
-        self.fifo.is_empty()
+    pub(crate) fn elapsed_draw(&self) -> u32 {
+        self.scan.draw_elapsed
     }
 
     // ForceEventUpdates schedules the next GPU event from the retired CPU
@@ -280,6 +280,13 @@ impl Gpu {
 
     fn advance_events(&mut self, mut cycles: u64) {
         while cycles != 0 {
+            // Skip only service points that cannot issue a command. Keep
+            // the last one on the original grid, even for a partial scan.
+            if cycles >= u64::from(self.scan.grid + 128) {
+                let end =
+                    cycles.min(u64::from(self.scan_deadline().min(self.quiet_clocks()))) as u32;
+                self.scan.grid += end.saturating_sub(self.scan.grid) & !127;
+            }
             let step = cycles.min(self.cycles_until_event()) as u32;
             cycles -= u64::from(step);
             let s = &mut self.scan;

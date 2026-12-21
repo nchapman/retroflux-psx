@@ -241,12 +241,13 @@ impl SystemBus {
         self.interrupts.set(1 << 9, self.devices.spu.irq_asserted());
     }
 
-    // Empty GPU/DMA service ticks cannot affect CPU-visible state. Keep
+    // Inert GPU/DMA service ticks cannot affect CPU-visible state. Keep
     // the normal grid if the decoder can run, or a timer can wrap: target
     // and carry handling on a single large increment is order-sensitive.
     fn cpu_window(&self) -> u32 {
         let d = &self.devices;
-        if d.gpu.fifo_empty() && self.dma.idle() && d.mdec.is_blocked() {
+        let quiet = d.gpu.quiet_clocks();
+        if quiet >= 128 && (self.dma.idle() || self.dma.waiting_for_gpu(d)) && d.mdec.is_blocked() {
             // Preserve real timer edges, not the periodic service cap. With
             // idle DMA and SPU IRQs off, audio can mix all due samples at once
             // unless CD input can change. At a coincident edge CD runs first.
@@ -254,7 +255,8 @@ impl SystemBus {
                 .timers
                 .irq_deadline()
                 .min(self.serial_deadline())
-                .min(d.gpu.scan_deadline());
+                .min(d.gpu.scan_deadline())
+                .min(quiet);
             let cd = d.cd.next_event().unwrap_or(u32::MAX);
             if d.spu.irq_enabled() || cd <= window {
                 window = window.min(d.spu.cycles_until_sample()).min(cd);
@@ -312,8 +314,8 @@ impl SystemBus {
         let blank = self.devices.gpu.hblank();
         let mut gpu_step = step;
         if self.dma_elapsed + step > self.dma.next_event_in() {
-            // Idle DMA still services GPU credits. Only the last service
-            // matters while the FIFO is empty; retain its exact phase.
+            // Even stalled DMA services GPU credits. Only the last service
+            // matters while the FIFO cannot progress; retain its exact phase.
             #[cfg(feature = "profile")]
             crate::profile::add(crate::profile::Counter::SystemIdleDmaSpans, 1);
             let service = self.dma.idle_service(self.dma_elapsed + step);
@@ -746,6 +748,39 @@ mod tests {
                 }
             }
             assert!(actual == expected, "CD edge {edge}");
+        }
+    }
+
+    #[test]
+    fn gpu_debt_holds_irq_and_list_dma_until_the_first_paid_service() {
+        let new = || System::from_memory(Memory::with_program(&[]));
+        let mut batch = new();
+        let mut single = new();
+        for machine in [&mut batch, &mut single] {
+            let bus = &mut machine.bus;
+            // A 32x32 copy spends 2050 credits. Queue GP0 IRQ behind it
+            // and a terminal list header behind the deasserted request.
+            for word in [0x8000_0000, 0, 32, 0x0020_0020, 0x1f00_0000] {
+                bus.write(0x1f80_1810, 4, word);
+            }
+            bus.write(0, 4, 0x00ff_ffff);
+            bus.write(0x1f80_10f0, 4, 0x800);
+            bus.write(0x1f80_10a8, 4, 0x0100_0401);
+            bus.advance(37).unwrap();
+            assert!(bus.dma.gpu_busy());
+            assert!(!bus.devices.gpu.dma_ready());
+        }
+        let mut actual = vec![0; System::STATE_BYTES];
+        let mut expected = actual.clone();
+        for (span, ready) in [(1024 - 37, false), (128, true)] {
+            assert_eq!(batch.bus.cpu_window(), span);
+            batch.bus.advance_step(span).unwrap();
+            single.bus.advance(span).unwrap();
+            assert_eq!(batch.bus.devices.gpu.irq_pending(), ready);
+            assert_eq!(batch.bus.dma.gpu_busy(), !ready);
+            batch.serialize(&mut actual).unwrap();
+            single.serialize(&mut expected).unwrap();
+            assert!(actual == expected);
         }
     }
 

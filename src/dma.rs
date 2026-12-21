@@ -211,6 +211,18 @@ impl Dma {
         elapsed - (self.phase + elapsed) % EVENT_CLOCKS
     }
 
+    // As in Beetle 0e58788 dma.c, the request line gates only the next
+    // packet. A channel with payload remaining must still get every grant.
+    pub(crate) fn waiting_for_gpu(&self, bus: &impl DmaBus) -> bool {
+        let gpu = &self.channels[GPU];
+        self.scheduled == 1 << GPU
+            && !gpu.kick
+            && gpu.drain.is_none()
+            && gpu.transfer.remaining == 0
+            && gpu.transfer.control & FROM_RAM != 0
+            && !bus.gpu_can_write()
+    }
+
     pub(crate) fn idle(&self) -> bool {
         self.scheduled == 0
             || self
