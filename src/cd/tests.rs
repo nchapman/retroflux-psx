@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::{CLOCK, Disc, Drive, Track, sector};
+use super::{CLOCK, Disc, Drive, Track, Tray, sector};
 use retroflux_state::{State, decode, encode};
 use std::io;
 
@@ -161,12 +161,12 @@ fn boot_reset_waits_for_motor_and_identifies_disc() {
 #[test]
 fn open_tray_keeps_shell_bit_and_rejects_disc_commands_before_media_access() {
     let mut d = Drive::default();
-    assert!(!d.tray_open());
-    d.set_tray_open(true);
+    assert!(d.tray() == Tray::Loaded);
+    d.set_tray(Tray::Open);
     d.write(0, 1);
     d.write(3, 0x80); // interface reset cannot close the tray
     d = restored(&d);
-    assert!(d.tray_open());
+    assert!(d.tray() == Tray::Open);
     for _ in 0..2 {
         issue(&mut d, 1, &[]);
         assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
@@ -192,6 +192,28 @@ fn open_tray_keeps_shell_bit_and_rejects_disc_commands_before_media_access() {
 }
 
 #[test]
+fn closing_empty_force_stops_without_inserting_media() {
+    let mut d = Drive::default();
+    d.set_tray(Tray::Open);
+    issue(&mut d, 10, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    d.set_tray(Tray::Empty); // Like eject, cancels the pending second phase.
+    d.advance(CLOCK, &mut Unavailable).unwrap();
+    assert_eq!(d.next_event(), None);
+    assert_eq!(d.peek(0) & 32, 0);
+    d.write(0, 1);
+    d.write(3, 0x80);
+    d = restored(&d);
+    assert!(d.tray() == Tray::Empty);
+    for _ in 0..2 {
+        issue(&mut d, 1, &[]);
+        assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
+    }
+    issue(&mut d, 0x1a, &[]);
+    assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x11, 0x80]);
+}
+
+#[test]
 fn eject_aborts_read_and_queued_irq_but_preserves_latched_irq_and_dma() {
     let mut d = Drive::default();
     let mut first = Image::default();
@@ -203,7 +225,7 @@ fn eject_aborts_read_and_queued_irq_but_preserves_latched_irq_and_dma() {
     d.write(3, 128);
     assert_eq!(d.dma_read().to_le_bytes(), [0, 2, 0, 2]);
     issue(&mut d, 1, &[]); // also abort a command in reception during ReadN
-    d.set_tray_open(true);
+    d.set_tray(Tray::Open);
     assert_eq!(d.peek(0) & 128, 0);
     assert!(d.irq());
     assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
@@ -218,7 +240,7 @@ fn eject_aborts_read_and_queued_irq_but_preserves_latched_irq_and_dma() {
 
     issue(&mut d, 2, &[0, 2, 0x16]);
     assert_eq!(receive(&mut d, &mut Unavailable, 3), [0x10]);
-    d.set_tray_open(false);
+    d.set_tray(Tray::Loaded);
     issue(&mut d, 6, &[]);
     assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x11, 0x80]);
     issue(&mut d, 0x1a, &[]);
@@ -249,7 +271,7 @@ fn eject_drains_decoded_audio_without_fetching_another_sector() {
         d.advance(d.next_event().unwrap(), &mut image).unwrap();
     }
     assert_eq!(d.audio_sample(), [1000, -100]);
-    d.set_tray_open(true);
+    d.set_tray(Tray::Open);
     d = restored(&d);
     for i in 1..588 {
         d.advance(768, &mut Unavailable).unwrap();
@@ -262,11 +284,11 @@ fn eject_drains_decoded_audio_without_fetching_another_sector() {
 #[test]
 fn insertion_deadline_precedes_coincident_command_and_survives_restore() {
     let mut d = Drive::default();
-    d.set_tray_open(true);
-    d.set_tray_open(false);
+    d.set_tray(Tray::Open);
+    d.set_tray(Tray::Loaded);
     assert_eq!(d.next_event(), Some(CLOCK));
     d.advance(CLOCK - 21_952, &mut Unavailable).unwrap();
-    d.set_tray_open(false); // idempotent
+    d.set_tray(Tray::Loaded); // idempotent
     d.write(0, 1);
     d.write(3, 0x80); // soft reset preserves remaining startup time
     assert_eq!(d.next_event(), Some(21_952));
@@ -287,10 +309,17 @@ fn insertion_deadline_precedes_coincident_command_and_survives_restore() {
 #[test]
 fn reopening_during_spinup_never_grants_media_access() {
     let mut d = Drive::default();
-    d.set_tray_open(true);
-    d.set_tray_open(false);
+    d.set_tray(Tray::Open);
+    d.set_tray(Tray::Loaded);
     d.advance(CLOCK - 1, &mut Unavailable).unwrap();
-    d.set_tray_open(true);
+    d.set_tray(Tray::Open);
+    let mut empty = d.clone();
+    empty.set_tray(Tray::Empty);
+    empty = restored(&empty);
+    assert_eq!(empty.next_event(), Some(1));
+    empty.advance(1, &mut Unavailable).unwrap();
+    issue(&mut empty, 0x1a, &[]);
+    assert_eq!(receive(&mut empty, &mut Unavailable, 5), [0x13, 0x80]);
     d = restored(&d);
     // Beetle leaves the motor timer running but still checks the open lid.
     assert_eq!(d.next_event(), Some(1));
@@ -298,7 +327,7 @@ fn reopening_during_spinup_never_grants_media_access() {
     issue(&mut d, 0x1a, &[]);
     assert_eq!(receive(&mut d, &mut Unavailable, 5), [0x13, 0x80]);
     d.advance(2000, &mut Unavailable).unwrap();
-    d.set_tray_open(false);
+    d.set_tray(Tray::Loaded);
     assert_eq!(d.next_event(), Some(CLOCK));
 }
 
@@ -309,10 +338,10 @@ fn eject_preserves_initial_command_while_idle_but_aborts_second_phase() {
     issue(&mut d, 0x1a, &[]);
     d.advance(13_452, &mut image).unwrap();
     let mut early = d.clone();
-    early.set_tray_open(true);
+    early.set_tray(Tray::Open);
     assert_eq!(receive(&mut early, &mut Unavailable, 5), [0x11, 0x80]);
     assert_eq!(receive(&mut d, &mut image, 3), [0x10]);
-    d.set_tray_open(true);
+    d.set_tray(Tray::Open);
     d.advance(CLOCK, &mut Unavailable).unwrap();
     assert_eq!(d.next_event(), None);
     assert_eq!(d.peek(0) & 32, 0);
@@ -569,7 +598,7 @@ fn checkpoint_rejects_bad_tags_cursors_and_padding() {
         (6, 4),   // command phase
         (26, 33), // received argument count
         (result + 17, 16),
-        (tray, 2),
+        (tray, 3),
         (tray + 4, 3), // startup > one second
         (motion, 8),
         (motion, 3), // seek with no deadline
@@ -594,9 +623,11 @@ fn checkpoint_rejects_media_access_without_ready_disc() {
         issue(&mut d, op, &[]);
         receive(&mut d, &mut Image::default(), 3);
         // A scheduled sector or GetID completion must not survive eject.
-        d.tray_open = true;
+        d.tray = Tray::Open;
         assert!(decode::<Drive>(&checkpoint(&d)).is_err());
-        d.tray_open = false;
+        d.tray = Tray::Empty;
+        assert!(decode::<Drive>(&checkpoint(&d)).is_err());
+        d.tray = Tray::Loaded;
         d.startup_in = CLOCK;
         assert!(decode::<Drive>(&checkpoint(&d)).is_err());
     }

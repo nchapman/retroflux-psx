@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 8;
+const VERSION: u16 = 9;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 1 + 2 * DIGEST;
 
@@ -23,6 +23,7 @@ impl System {
         + Dma::SIZE
         + 4
         + SerialState::SIZE
+        + <[[u8; 2]; 2]>::SIZE
         + Link::SIZE
         + Gpu::SIZE
         + Spu::SIZE
@@ -54,6 +55,7 @@ impl System {
         w.write(&bus.dma)?;
         w.write(&bus.dma_elapsed)?;
         w.write(&bus.serial.serial_state())?;
+        w.write(&self.motor_output)?;
         w.write(&bus.link)?;
         w.write(&d.gpu)?;
         w.write(&d.spu)?;
@@ -97,14 +99,15 @@ impl System {
         let dma = r.read::<Dma>()?;
         let dma_elapsed = r.read::<u32>()?;
         let serial = r.read::<SerialState>()?;
+        let motor_output = r.read::<[[u8; 2]; 2]>()?;
         let link = r.read::<Link>()?;
         let gpu = r.read::<Gpu>()?;
         let spu = r.read::<Spu>()?;
         let mdec = r.read::<Mdec>()?;
         let cd = r.read::<Drive>()?;
         r.finish()?;
-        if cd.tray_open() && self.bus.discs.len() < 2 {
-            return Err(invalid("open tray requires a disc set"));
+        if cd.tray() != crate::cd::Tray::Loaded && self.bus.discs.is_empty() {
+            return Err(invalid("tray changes require mounted media"));
         }
         if dma_elapsed >= dma.next_event_in() {
             return Err(invalid("overdue DMA event"));
@@ -122,6 +125,7 @@ impl System {
         // Last fallible step: restore_serial checks the startup profile before
         // assigning. Nothing below it can reject the staged machine.
         bus.serial.restore_serial(serial).map_err(invalid)?;
+        self.motor_output = motor_output;
         memory.apply(&mut bus.devices.memory);
         self.audio.clear();
         self.cpu = cpu;
@@ -178,10 +182,9 @@ mod tests {
             let mut system = System::from_memory(Memory::with_program(&[]));
             system.bus.discs.push(disc);
             let mut core = Core {
+                disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
                 system,
                 av: mode(320, 240, 2560, true),
-                disc_setting: Some(1),
-                disc_notice: None,
             };
             let id = core.disc_id();
             core.reset();
@@ -207,10 +210,9 @@ mod tests {
                 .controllers()
                 .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
             Core {
+                disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
                 system,
                 av: mode(320, 240, 2560, true),
-                disc_setting: Some(1),
-                disc_notice: None,
             }
         };
         let pad = (PAD2, "enabled");

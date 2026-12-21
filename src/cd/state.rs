@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Fixed-width continuation. The enclosing machine binds the disc and version.
-use super::{Audio, CLOCK, Command, Data, Drive, END, Jitter, Motion, Phase, READY, Response};
+use super::{
+    Audio, CLOCK, Command, Data, Drive, END, Jitter, Motion, Phase, READY, Response, Tray,
+};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 use std::collections::VecDeque;
 
@@ -15,6 +17,18 @@ pub(super) fn check(r: &Reader<'_>, valid: bool, reason: &'static str) -> Result
 pub(super) fn padding(r: &mut Reader<'_>, size: usize) -> Result<()> {
     let bytes = r.bytes(size)?;
     check(r, bytes.iter().all(|&b| b == 0), "nonzero CD padding")
+}
+
+impl TryFrom<u8> for Tray {
+    type Error = ();
+    fn try_from(value: u8) -> std::result::Result<Self, ()> {
+        Ok(match value {
+            0 => Self::Loaded,
+            1 => Self::Open,
+            2 => Self::Empty,
+            _ => return Err(()),
+        })
+    }
 }
 
 impl TryFrom<u8> for Motion {
@@ -118,7 +132,7 @@ impl State for Drive {
         + 6
         + 1
         + Response::SIZE
-        + bool::SIZE
+        + u8::SIZE
         + u32::SIZE
         + 4
         + 5
@@ -146,7 +160,7 @@ impl State for Drive {
         } else {
             w.bytes(&[0; 1 + Response::SIZE])?;
         }
-        w.write(&self.tray_open)?;
+        w.write(&(self.tray as u8))?;
         w.write(&self.startup_in)?;
         w.write(&self.changed)?;
         w.write(&self.mode)?;
@@ -190,7 +204,7 @@ impl State for Drive {
             mask: r.read()?,
             inhibit: r.read()?,
             pending: pending_response(r)?,
-            tray_open: r.read()?,
+            tray: r.tag("CD tray")?,
             startup_in: r.read()?,
             changed: r.read()?,
             mode: r.read()?,

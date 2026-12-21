@@ -12,6 +12,9 @@ pub(super) fn options() -> &'static [(&'static str, &'static str)] {
         &[
             ("retroflux_psx_pad1", "dualshock"),
             ("retroflux_psx_pad2", "dualshock"),
+            ("retroflux_psx_analog_toggle", "enabled"),
+            ("retroflux_psx_analog_toggle_combo", "l3+r3"),
+            ("retroflux_psx_analog_toggle_hold", "0"),
         ]
     } else {
         &[]

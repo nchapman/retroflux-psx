@@ -2,10 +2,10 @@
 //! disk_set_eject_state and MainStateAction at the revision in NOTICE-Beetle.
 
 use super::System;
+use crate::cd::Tray;
 
 #[cfg(test)]
-#[test]
-fn swaps_preserve_cards_and_restore_only_into_the_same_ordered_set() {
+pub(super) fn make(order: impl IntoIterator<Item = u8>) -> System {
     use crate::{
         bus::Memory,
         media::{DiscImage, SECTOR_BYTES},
@@ -13,26 +13,59 @@ fn swaps_preserve_cards_and_restore_only_into_the_same_ordered_set() {
     use retroflux_sdk::PathContent;
     use std::io::{Seek, Write};
 
-    let make = |order: [u8; 2]| {
-        let mut system = System::from_memory(Memory::with_program(&[]));
-        for marker in order {
-            let mut bytes = [0; SECTOR_BYTES];
-            bytes[1..11].fill(0xff);
-            bytes[15] = 2;
-            bytes[24] = marker;
-            let mut file = tempfile::tempfile().unwrap();
-            file.write_all(&bytes).unwrap();
-            file.rewind().unwrap();
-            let disc = DiscImage::from_content(PathContent {
-                file,
-                size: SECTOR_BYTES as u64,
-                content_id: [marker; 32],
-            })
-            .unwrap();
-            system.bus.discs.push(disc);
-        }
-        system
-    };
+    let mut system = System::from_memory(Memory::with_program(&[0x1000_ffff, 0]));
+    for marker in order {
+        let mut bytes = [0; SECTOR_BYTES];
+        bytes[1..11].fill(0xff);
+        bytes[15] = 2;
+        bytes[24] = marker;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.rewind().unwrap();
+        let disc = DiscImage::from_content(PathContent {
+            file,
+            size: SECTOR_BYTES as u64,
+            content_id: [marker; 32],
+        })
+        .unwrap();
+        system.bus.discs.push(disc);
+    }
+    system
+}
+
+#[cfg(test)]
+#[test]
+fn single_disc_eject_and_empty_close_keep_controller_running() {
+    let mut system = make([1]);
+    assert!(system.change_disc(Some(0)).is_err());
+    system.change_disc(None).unwrap();
+    system.change_disc(None).unwrap();
+    let mut state = vec![0; System::STATE_BYTES];
+    system.serialize(&mut state).unwrap();
+    system.change_disc(Some(1)).unwrap();
+    system.unserialize(&state).unwrap();
+    assert!(system.tray_open());
+    assert!(!system.empty_tray());
+    system.change_disc(Some(0)).unwrap();
+    system.change_disc(Some(0)).unwrap();
+    assert!(!system.tray_open());
+    assert!(system.change_disc(Some(1)).is_err());
+    system.reset();
+    system.serialize(&mut state).unwrap();
+    system.change_disc(None).unwrap();
+    system.change_disc(Some(1)).unwrap();
+    system.unserialize(&state).unwrap();
+    assert!(!system.tray_open());
+    assert!(system.empty_tray());
+    system.bus.devices.cd.write(1, 0x13);
+    system.bus.advance(50_000).unwrap();
+    assert_eq!(system.bus.devices.cd.read(1), 0x11);
+    assert_eq!(system.bus.devices.cd.read(1), 0x80);
+}
+
+#[cfg(test)]
+#[test]
+fn swaps_preserve_cards_and_restore_only_into_the_same_ordered_set() {
     let mut system = make([1, 2]);
     let id = system.disc_id();
     assert!(system.change_disc(Some(2)).is_err());
@@ -48,6 +81,11 @@ fn swaps_preserve_cards_and_restore_only_into_the_same_ordered_set() {
     system.serialize(&mut spinning).unwrap();
     assert_eq!(system.disc_id(), id);
     system.reset();
+    assert_eq!(system.disc_number(), 2);
+    system.change_disc(None).unwrap();
+    system.change_disc(Some(0)).unwrap();
+    system.reset();
+    assert!(system.empty_tray());
     assert_eq!(system.disc_number(), 2);
     system.card_mut()[8192] = 42;
     system.unserialize(&open).unwrap();
@@ -87,12 +125,17 @@ impl System {
         self.bus.discs.len()
     }
 
+    /// Last selected image, including while the tray is open or empty.
     pub(crate) fn disc_number(&self) -> u8 {
         self.bus.selected + 1
     }
 
     pub(crate) fn tray_open(&self) -> bool {
-        self.bus.devices.cd.tray_open()
+        self.bus.devices.cd.tray() == Tray::Open
+    }
+
+    pub(crate) fn empty_tray(&self) -> bool {
+        self.bus.devices.cd.tray() == Tray::Empty
     }
 
     /// Choose initial media before power-on execution, without a lid event.
@@ -102,28 +145,35 @@ impl System {
         }
     }
 
-    /// None opens the lid. Changing the image and closing are a single action
-    /// only after eject; callers can leave the lid open for any number of frames.
+    /// None opens the lid; zero closes empty. Keep the last valid image
+    /// index even without media so the bus still clocks the controller.
     pub(crate) fn change_disc(&mut self, number: Option<u8>) -> Result<(), &'static str> {
-        if self.disc_count() < 2 {
-            return Err("Load a multi-disc M3U playlist to change discs.");
+        if self.bus.discs.is_empty() {
+            return Err("No disc images mounted.");
         }
-        if let Some(number) = number {
-            if !(1..=self.disc_count()).contains(&usize::from(number)) {
-                return Err("Disc number is outside this playlist.");
-            }
-            if !self.tray_open() {
-                return if number == self.disc_number() {
-                    Ok(())
-                } else {
-                    Err("Open the tray before choosing another disc.")
-                };
-            }
-            self.bus.selected = number - 1;
-        } else if self.tray_open() {
+        let current = match self.bus.devices.cd.tray() {
+            Tray::Open => None,
+            Tray::Empty => Some(0),
+            Tray::Loaded => Some(self.disc_number()),
+        };
+        if number == current {
             return Ok(());
         }
-        self.bus.devices.cd.set_tray_open(number.is_none());
+        let tray = match number {
+            None => Tray::Open,
+            Some(n) if usize::from(n) > self.disc_count() => {
+                return Err("Disc number is outside this playlist.");
+            }
+            Some(_) if current.is_some() => {
+                return Err("Open the tray before choosing another disc.");
+            }
+            Some(0) => Tray::Empty,
+            Some(n) => {
+                self.bus.selected = n - 1;
+                Tray::Loaded
+            }
+        };
+        self.bus.devices.cd.set_tray(tray);
         self.bus.interrupts.set(4, self.bus.devices.cd.irq());
         Ok(())
     }

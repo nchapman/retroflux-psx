@@ -51,7 +51,26 @@ pub struct SerialState {
     socket2: Socket2,
     buttons: [u16; 2],
     pads: [DualShock; 2],
+    toggle: Toggle,
     written: [bool; 2],
+}
+
+// Active-high PSX button masks in Beetle's analog_toggle_combo option order.
+pub(crate) const TOGGLE_MASKS: [u16; 10] = [
+    0x0f09, 0x0c01, 0x0c08, 0x0c02, 0x0c04, 0x0301, 0x0308, 0x0302, 0x0304, 0x0006,
+];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Toggle {
+    digital_start: bool,
+    combo: u16, // Zero disables the manual switch.
+    seconds: u8,
+}
+
+impl Toggle {
+    fn clocks(self) -> u32 {
+        u32::from(self.seconds) * 33_868_800
+    }
 }
 
 #[derive(Clone, Default)]
@@ -100,7 +119,21 @@ impl FrontIo {
 
     /// Set controller types at startup; socket presence is configured separately.
     pub(crate) fn configure_dualshock(&mut self, enabled: [bool; 2]) {
-        self.serial.pads = [enabled[0], enabled[1] && self.serial.socket2.pad].map(DualShock::new);
+        self.serial.pads = [enabled[0], enabled[1] && self.serial.socket2.pad]
+            .map(|enabled| DualShock::new(enabled, self.serial.toggle.digital_start));
+    }
+
+    pub(crate) fn configure_toggle(&mut self, digital_start: bool, combo: u16, seconds: u8) {
+        self.serial.toggle = if combo == 0 {
+            Toggle::default()
+        } else {
+            Toggle {
+                digital_start,
+                combo,
+                seconds,
+            }
+        };
+        self.configure_dualshock(self.serial.pads.each_ref().map(DualShock::enabled));
     }
 
     pub(crate) fn dualshock(&self, port: usize) -> bool {
@@ -111,16 +144,16 @@ impl FrontIo {
         self.serial.pads[port].motors()
     }
 
-    /// PSX order RX, RY, LX, LY and the current analog switch level.
-    pub(crate) fn set_sticks(&mut self, port: usize, axes: [u8; 4], toggle: bool) {
-        let c = &self.serial.controller;
-        self.serial.pads[port].update(axes, toggle, c.selected() && c.slot() == port);
+    /// PSX order RX, RY, LX, LY.
+    pub(crate) fn set_sticks(&mut self, port: usize, axes: [u8; 4]) {
+        self.serial.pads[port].set_sticks(axes);
     }
 
     pub(crate) fn reset(&mut self) {
         let enabled = self.serial.pads.each_ref().map(DualShock::enabled);
         self.serial = SerialState {
             socket2: self.serial.socket2,
+            toggle: self.serial.toggle,
             ..Default::default()
         };
         self.configure_dualshock(enabled);
@@ -152,6 +185,7 @@ impl FrontIo {
     /// Rejects a different startup configuration before changing any state.
     pub fn restore_serial(&mut self, state: SerialState) -> Result<(), &'static str> {
         if self.serial.socket2 != state.socket2
+            || self.serial.toggle != state.toggle
             || self.serial.pads.each_ref().map(DualShock::enabled)
                 != state.pads.each_ref().map(DualShock::enabled)
         {
@@ -164,7 +198,15 @@ impl FrontIo {
     /// Active-high PSX order, low bit first: Select, L3, R3, Start, Up, Right,
     /// Down, Left, L2, R2, L1, R1, Triangle, Circle, Cross, Square.
     pub fn set_buttons(&mut self, buttons: u16) {
-        self.serial.buttons[0] = buttons;
+        self.update_buttons(0, buttons);
+    }
+
+    fn update_buttons(&mut self, slot: usize, buttons: u16) {
+        let s = &mut self.serial;
+        s.buttons[slot] = buttons;
+        if !s.controller.selected() || s.controller.slot() != slot {
+            s.pads[slot].check_toggle(buttons, s.toggle);
+        }
     }
 
     pub(crate) fn second_pad_connected(&self) -> bool {
@@ -173,7 +215,7 @@ impl FrontIo {
 
     pub(crate) fn set_second_buttons(&mut self, buttons: u16) {
         if self.serial.socket2.pad {
-            self.serial.buttons[1] = buttons;
+            self.update_buttons(1, buttons);
         }
     }
 
@@ -186,6 +228,16 @@ impl FrontIo {
     pub fn next_event(&self) -> Option<u32> {
         let c = &self.serial.controller;
         crate::earliest_countdown(c.divider, c.ack_delay, c.ack_left)
+    }
+
+    // Beetle's DualShock_ResetTS credits the entire frame once, not on
+    // serial accesses. DTR can drop several times between input samples.
+    pub(crate) fn finish_frame(&mut self, clocks: u32) {
+        if self.serial.toggle.combo != 0 {
+            for pad in &mut self.serial.pads {
+                pad.advance_hold(clocks);
+            }
+        }
     }
 
     /// Advance by elapsed stock CPU clocks. Synchronize before each MMIO access.
@@ -316,6 +368,7 @@ impl FrontIo {
             MODE => c.mode = value & MODE_MASK,
             CONTROL => {
                 let old_slot = c.slot();
+                let was_selected = c.selected();
                 c.control = value & CONTROL_MASK;
                 if value & 0x10 != 0 {
                     c.irq = false;
@@ -324,7 +377,10 @@ impl FrontIo {
                     *c = Controller::default();
                 }
                 if !c.selected() || old_slot != c.slot() {
-                    self.serial.pads[old_slot].release();
+                    if was_selected {
+                        self.serial.pads[old_slot]
+                            .check_toggle(self.serial.buttons[old_slot], self.serial.toggle);
+                    }
                     self.serial.port = Port::default();
                     c.ack_delay = 0;
                     c.ack_left = 0;

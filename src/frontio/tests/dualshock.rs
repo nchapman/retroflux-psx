@@ -41,8 +41,8 @@ fn mixed_pads_and_disconnected_socket_keep_their_own_protocol() {
     let mut io = pads([false, true]);
     assert!(!io.dualshock(0));
     assert!(io.dualshock(1));
-    io.set_sticks(0, [0; 4], true);
-    io.set_sticks(1, [0, 255, 77, 88], false);
+    io.set_sticks(0, [0; 4]);
+    io.set_sticks(1, [0, 255, 77, 88]);
     io.set_buttons(0x4008);
     io.set_second_buttons(0x1206);
     packet(&mut io, SELECT, 0x41, 0x42, &[], &[0xf7, 0xbf]);
@@ -66,18 +66,20 @@ fn mixed_pads_and_disconnected_socket_keep_their_own_protocol() {
 
 #[test]
 fn poll_latches_at_sync_and_switch_waits_for_dtr_release_across_restore() {
-    let mut io = pads([true, true]);
+    let mut io = toggle_pads();
+    io.set_second_buttons(0);
+    io.set_second_buttons(0x0c01);
     select(&mut io, SECOND);
     transfer(&mut io, 1, 64);
     assert_eq!(transfer(&mut io, 0x42, 64), 0x73);
-    io.set_sticks(1, [10, 20, 30, 40], true);
+    io.set_sticks(1, [10, 20, 30, 40]);
     io.set_second_buttons(0x0102);
     assert_eq!(transfer(&mut io, 0, 64), 0x5a);
-    io.set_second_buttons(0);
-    io.set_sticks(1, [128; 4], true);
+    io.set_second_buttons(0x0c01);
+    io.set_sticks(1, [128; 4]);
     io.write(DATA, 1, 0);
     io.advance(BYTE / 2);
-    let mut branch = pads([true, true]);
+    let mut branch = toggle_pads();
     branch
         .restore_serial(decode(&snapshot(&io)).unwrap())
         .unwrap();
@@ -90,11 +92,13 @@ fn poll_latches_at_sync_and_switch_waits_for_dtr_release_across_restore() {
         }
         assert_eq!(transfer(machine, 0, 0), 40);
         machine.write(CONTROL, 2, SELECT);
-        machine.set_sticks(1, [128; 4], true);
-        packet(machine, SECOND, 0x41, 0x42, &[], &[255; 2]);
+        machine.set_second_buttons(0x0c01);
+        packet(machine, SECOND, 0x41, 0x42, &[], &[0xfe, 0xf3]);
         packet(machine, SELECT, 0x73, 0x42, &[], &CENTER);
-        machine.set_sticks(1, [128; 4], false);
-        machine.set_sticks(1, [128; 4], true);
+        machine.set_second_buttons(0);
+        machine.set_second_buttons(0x0c01);
+        machine.set_second_buttons(0x0c01);
+        machine.set_second_buttons(0);
         packet(machine, SECOND, 0x73, 0x42, &[], &CENTER);
     }
     assert_eq!(snapshot(&io), snapshot(&branch));
@@ -102,7 +106,7 @@ fn poll_latches_at_sync_and_switch_waits_for_dtr_release_across_restore() {
 
 #[test]
 fn configuration_queries_mode_lock_and_reset() {
-    let mut io = pads([true, true]);
+    let mut io = toggle_pads();
     packet(&mut io, SELECT, 0x73, 0x43, &[1], &CENTER);
     for (cmd, arg, data) in [
         (0x45, 0, [1, 2, 1, 2, 1, 0]),
@@ -119,17 +123,27 @@ fn configuration_queries_mode_lock_and_reset() {
     packet(&mut io, SELECT, 0xf3, 0x45, &[], &[1, 2, 0, 2, 1, 0]);
     packet(&mut io, SELECT, 0xf3, 0x42, &[], &CENTER);
     packet(&mut io, SELECT, 0xf3, 0x43, &[0], &[0; 6]);
-    io.set_sticks(0, [128; 4], true);
-    packet(&mut io, SELECT, 0x41, 0x43, &[1], &[255; 2]);
+    io.set_buttons(0x0c01);
+    io.set_buttons(0x0c01);
+    packet(&mut io, SELECT, 0x41, 0x43, &[1], &[0xfe, 0xf3]);
     packet(&mut io, SELECT, 0xf3, 0x44, &[1, 2], &[0; 6]);
     packet(&mut io, SELECT, 0xf3, 0x43, &[0], &[0; 6]);
-    io.set_sticks(0, [128; 4], true);
-    packet(&mut io, SELECT, 0x73, 0x42, &[], &CENTER);
-    io.set_sticks(0, [128; 4], false);
-    io.set_sticks(0, [128; 4], true);
+    io.set_buttons(0x0c01);
+    packet(
+        &mut io,
+        SELECT,
+        0x73,
+        0x42,
+        &[],
+        &[0xfe, 0xf3, 128, 128, 128, 128],
+    );
+    io.set_buttons(0);
+    io.set_buttons(0x0c01);
+    io.set_buttons(0x0c01);
+    io.set_buttons(0);
     packet(&mut io, SELECT, 0x41, 0x43, &[1], &[255; 2]);
     io.reset();
-    assert_eq!(snapshot(&io), snapshot(&pads([true, true])));
+    assert_eq!(snapshot(&io), snapshot(&toggle_pads()));
 }
 
 #[test]
@@ -209,4 +223,137 @@ fn invalid_commands_stop_ack_and_incompatible_restore_is_atomic() {
     assert!(decode::<SerialState>(&bad).is_err());
     assert_eq!(transfer(&mut io, 1, 0), 0x5a);
     assert_eq!(transfer(&mut io, 0, 0), 0xff);
+}
+
+#[test]
+fn default_toggle_is_disabled_and_chord_reaches_game() {
+    let mut io = pads([true, false]);
+    crate::controller::configure_toggle(&mut io, &[]);
+    io.set_buttons(0);
+    io.set_buttons(0x0c01);
+    io.finish_frame(33_868_800);
+    io.set_buttons(0x0c01);
+    packet(
+        &mut io,
+        SELECT,
+        0x73,
+        0x42,
+        &[],
+        &[0xfe, 0xf3, 128, 128, 128, 128],
+    );
+}
+
+const MODE_KEY: &str = "retroflux_psx_analog_toggle";
+const HOLD_KEY: &str = "retroflux_psx_analog_toggle_hold";
+const COMBO_KEY: &str = "retroflux_psx_analog_toggle_combo";
+
+fn toggle_pads() -> FrontIo {
+    let mut io = pads([true, true]);
+    crate::controller::configure_toggle(&mut io, &[(MODE_KEY, "enabled-analog"), (HOLD_KEY, "0")]);
+    io
+}
+
+#[test]
+fn digital_start_hold_uses_idle_clocks_and_restores_mid_hold() {
+    let mut io = pads([true, true]);
+    crate::controller::configure_toggle(&mut io, &[(MODE_KEY, "enabled")]);
+    let startup = snapshot(&io);
+    packet(&mut io, SELECT, 0x41, 0x42, &[], &[255; 2]);
+    io.set_buttons(0x0c01);
+    io.finish_frame(33_868_799);
+    io.set_buttons(0x0c01);
+    // Beetle accounts for hold time in ResetTS at frame end. The first
+    // packet's DTR release must not change the second poll in this frame.
+    for _ in 0..2 {
+        packet(&mut io, SELECT, 0x41, 0x42, &[], &[0xfe, 0xf3]);
+    }
+    let partial = snapshot(&io);
+    assert!(
+        toggle_pads()
+            .restore_serial(decode(&partial).unwrap())
+            .is_err()
+    );
+    for _ in 0..2 {
+        io.finish_frame(1);
+        io.set_buttons(0x0c01);
+        packet(
+            &mut io,
+            SELECT,
+            0x73,
+            0x42,
+            &[],
+            &[0xfe, 0xf3, 128, 128, 128, 128],
+        );
+        io.finish_frame(u32::MAX);
+        io.set_buttons(0x0c01);
+        packet(
+            &mut io,
+            SELECT,
+            0x73,
+            0x42,
+            &[],
+            &[0xfe, 0xf3, 128, 128, 128, 128],
+        );
+        io.reset();
+        assert_eq!(snapshot(&io), startup);
+        io.restore_serial(decode(&partial).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn all_beetle_combos_are_exact_and_require_release_after_power() {
+    let combos = [
+        ("l1+l2+r1+r2+start+select", 0x0f09u16),
+        ("l1+r1+select", 0x0c01),
+        ("l1+r1+start", 0x0c08),
+        ("l1+r1+l3", 0x0c02),
+        ("l1+r1+r3", 0x0c04),
+        ("l2+r2+select", 0x0301),
+        ("l2+r2+start", 0x0308),
+        ("l2+r2+l3", 0x0302),
+        ("l2+r2+r3", 0x0304),
+        ("l3+r3", 0x0006),
+    ];
+    assert_eq!(
+        crate::controller::TOGGLE_OPTIONS[1].values,
+        combos.map(|(name, _)| name)
+    );
+    for (combo, mask) in combos {
+        let mut io = pads([true, false]);
+        crate::controller::configure_toggle(
+            &mut io,
+            &[(MODE_KEY, "enabled"), (HOLD_KEY, "5"), (COMBO_KEY, combo)],
+        );
+        for buttons in [mask, mask | 0x4000] {
+            io.set_buttons(buttons);
+            io.finish_frame(u32::MAX);
+            io.set_buttons(buttons);
+            packet(&mut io, SELECT, 0x41, 0x42, &[], &(!buttons).to_le_bytes());
+        }
+        io.set_buttons(mask);
+        io.finish_frame(5 * 33_868_800 - 1);
+        io.set_buttons(mask);
+        io.set_buttons(0);
+        packet(&mut io, SELECT, 0x41, 0x42, &[], &[255; 2]);
+        io.set_buttons(mask);
+        io.finish_frame(5 * 33_868_800);
+        io.set_buttons(mask);
+        io.set_buttons(0);
+        packet(&mut io, SELECT, 0x73, 0x42, &[], &CENTER);
+    }
+}
+
+#[test]
+fn snapshot_rejects_invalid_toggle_options_and_countdown() {
+    let mut io = pads([true, true]);
+    crate::controller::configure_toggle(&mut io, &[(MODE_KEY, "enabled")]);
+    io.set_buttons(0);
+    io.set_buttons(0x0c01);
+    let bytes = snapshot(&io);
+    // The toggle profile immediately precedes the two socket flags.
+    for (from_end, value) in [(3, 6), (3, 0), (4, 255)] {
+        let mut bad = bytes;
+        bad[SerialState::SIZE - from_end] = value;
+        assert!(decode::<SerialState>(&bad).is_err());
+    }
 }

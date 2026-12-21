@@ -11,7 +11,8 @@ change the reference pins to make an enhancement pass.
 
 - [x] Select digital or DualShock independently on both ports. Preserve the
   existing digital P1, disconnected P2 and independent memory card options.
-- [x] Support both sticks, analog switching and game-controlled mode locking.
+- [x] Support both sticks, optional timed button combinations for analog
+  switching, digital or analog startup and game-controlled mode locking.
 - [x] Route weak and strong rumble per port without requiring a capable host.
 - [x] Test two-player input, in-flight restore, reset and native/export parity.
 - [ ] Verify actual analog-dependent gameplay, two players and motor feedback
@@ -20,7 +21,10 @@ change the reference pins to make an enhancement pass.
 ## Multi-disc games
 
 - [x] Load bounded M3U playlists and expose tray and disc selection to both hosts.
-- [x] Model lid changes, no-disc responses, spin-up and disc handoff.
+- [x] Model single-disc eject, closed empty trays, no-disc responses, spin-up
+  and disc handoff. Report drive status independently of the command menu.
+- [ ] Expose standard libretro disk controls when the shared export supports
+  them. The current interface uses the `retroflux_psx_disc` core option.
 - [x] Share saves across a set. Bind states to the set, active disc and tray.
 - [x] Cross-restore an open tray and disc 2 spin-up on both hosts during boot
   with a real two-disc playlist (`PSX_M3U` in the private export test).

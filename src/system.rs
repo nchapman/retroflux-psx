@@ -1,5 +1,7 @@
 //! Stock NTSC-U power-on, CPU bus and device deadlines.
 
+#[cfg(test)]
+mod adapter_tests;
 mod devices;
 mod discs;
 mod link;
@@ -20,6 +22,8 @@ pub struct System {
     cpu: Cpu,
     bus: SystemBus,
     audio: Vec<[i16; 2]>,
+    // FrontIO_UpdateInput fills the buffer that input_update reads next frame.
+    motor_output: [[u8; 2]; 2],
 }
 
 struct SystemBus {
@@ -64,6 +68,7 @@ impl System {
                 selected: 0,
             },
             audio: Vec::new(),
+            motor_output: [[0; 2]; 2],
         }
     }
 
@@ -95,19 +100,15 @@ impl System {
     pub fn reset(&mut self) {
         self.cpu = Cpu::default();
         self.audio.clear();
+        self.motor_output = [[0; 2]; 2];
         let bus = &mut self.bus;
         bus.devices.memory.reset();
         bus.link = link::Link::default();
         bus.devices.gpu.reset();
         bus.devices.spu = Default::default();
         bus.devices.mdec = Default::default();
-        let open = bus.devices.cd.tray_open();
-        bus.devices.cd = Default::default();
+        bus.devices.cd.power();
         bus.interrupts = Default::default();
-        if open {
-            bus.devices.cd.set_tray_open(true);
-            bus.interrupts.set(4, bus.devices.cd.irq());
-        }
         bus.serial.reset();
         bus.timers = Timers::default();
         bus.timers.set_vblank(true);
@@ -159,15 +160,24 @@ impl System {
         self.run_pads([buttons, 0])
     }
 
+    pub(crate) fn motor_output(&self, port: usize) -> Option<[u8; 2]> {
+        self.bus
+            .serial
+            .dualshock(port)
+            .then(|| self.motor_output[port])
+    }
+
     pub(crate) fn controllers(&mut self) -> &mut FrontIo {
         &mut self.bus.serial
     }
 
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
+        self.motor_output = [0, 1].map(|port| self.bus.serial.motors(port));
         self.bus.serial.set_buttons(buttons[0]);
         self.bus.serial.set_second_buttons(buttons[1]);
         let start = self.bus.devices.gpu.frame_count();
-        let limit = self.cpu.cycles() + 3_000_000;
+        let frame_start = self.cpu.cycles();
+        let limit = frame_start + 3_000_000;
         while self.bus.devices.gpu.frame_count() == start {
             self.execute(true)?;
             if self.cpu.cycles() >= limit {
@@ -176,6 +186,9 @@ impl System {
         }
         // Beetle forces outstanding device work before exposing frame RAM.
         self.bus.service_dma();
+        self.bus
+            .serial
+            .finish_frame((self.cpu.cycles() - frame_start) as u32);
         self.bus.devices.gpu.rephase_draw();
         self.bus.sample_lines();
         self.audio.clear();

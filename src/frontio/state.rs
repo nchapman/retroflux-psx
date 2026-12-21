@@ -4,7 +4,7 @@ use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 impl State for SerialState {
     const SIZE: usize =
-        5 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 6 + Port::SIZE + 2 * DualShock::SIZE;
+        6 * u16::SIZE + 2 * Shift::SIZE + 3 * u32::SIZE + 8 + Port::SIZE + 2 * DualShock::SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         let c = &self.controller;
@@ -22,6 +22,9 @@ impl State for SerialState {
         w.write(&self.written)?;
         w.write(&self.port)?;
         w.write(&self.pads)?;
+        w.write(&self.toggle.digital_start)?;
+        w.write(&self.toggle.combo)?;
+        w.write(&self.toggle.seconds)?;
         w.write(&self.socket2.pad)?;
         w.write(&self.socket2.card)
     }
@@ -44,14 +47,26 @@ impl State for SerialState {
         let written: [bool; 2] = r.read()?;
         let port: Port = r.read()?;
         let pads: [DualShock; 2] = r.read()?;
+        let toggle = Toggle {
+            digital_start: r.read()?,
+            combo: r.read()?,
+            seconds: r.read()?,
+        };
         let socket2 = Socket2 {
             pad: r.read()?,
             card: r.read()?,
         };
         if !controller.valid()
+            || toggle.seconds > 5
+            || (toggle.combo == 0 && toggle != Toggle::default())
+            || (toggle.combo != 0 && !TOGGLE_MASKS.contains(&toggle.combo))
             || !port.valid_controller(&controller, socket2, &pads[controller.slot()])
             || pads.iter().enumerate().any(|(slot, pad)| {
-                pad.pending_switch() && !(controller.selected() && controller.slot() == slot)
+                !pad.valid_hold(
+                    toggle,
+                    buttons[slot],
+                    controller.selected() && controller.slot() == slot,
+                )
             })
             || (!socket2.pad && pads[1].enabled())
             || (!socket2.pad && buttons[1] != 0)
@@ -66,6 +81,7 @@ impl State for SerialState {
             controller,
             socket2,
             pads,
+            toggle,
             buttons,
             written,
             port,

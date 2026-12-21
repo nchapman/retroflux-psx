@@ -39,13 +39,18 @@ Set these options in the frontend or pass key/value pairs to the SDK at load.
 | `retroflux_psx_pad1` | `digital` | `dualshock` |
 | `retroflux_psx_pad2` | `disabled` | `enabled` (digital), `dualshock` |
 | `retroflux_psx_card2` | `disabled` | `enabled` |
+| `retroflux_psx_analog_toggle` | `disabled` | `enabled` (start digital), `enabled-analog` (start analog) |
+| `retroflux_psx_analog_toggle_combo` | `l1+r1+select` | `l1+l2+r1+r2+start+select`, `l1+r1+start`, `l1+r1+l3`, `l1+r1+r3`, `l2+r2+select`, `l2+r2+start`, `l2+r2+l3`, `l2+r2+r3`, `l3+r3` |
+| `retroflux_psx_analog_toggle_hold` | `1` | `0`–`5` seconds |
 
-Map each connected player to a joypad. DualShock starts in analog mode with
-both sticks and L3/R3. Press **L1 + R1 + Select** together, with no other
-buttons, to switch between analog and digital. Release before toggling again.
-The chord is reserved only on DualShock pads. Games can lock the mode. Reset
-returns to analog. Weak and strong rumble require host and controller support.
-Use `digital` for games that don't recognize a DualShock.
+Map each connected player to a joypad. By default DualShock starts in analog
+mode with both sticks and L3/R3, and manual switching is disabled. To enable
+switching while keeping analog startup, select `enabled-analog`. After loading,
+hold **L1 + R1 + Select** alone for one second (or your chosen combination
+and duration). Release before toggling again. The game still receives those
+buttons and can lock the mode. Reset restores the configured starting mode.
+Weak and strong rumble require host and controller support. Use `digital` for
+games that don't recognize a DualShock.
 
 ### Second memory card
 
@@ -73,8 +78,8 @@ file and may truncate, pad or overwrite it. Before changing the card option:
 3. To switch back, close the frontend, disable slot 2 and reselect the
    original save directory. Changes made in the new profile stay there.
 
-Development snapshots use version 8 and require the same pad types and card
-settings. Earlier snapshots, including version 6 from 0.2.0, are incompatible.
+Development snapshots use version 9 and require matching pad types, active
+analog toggle settings and card layout. Earlier snapshots, including version 6 from 0.2.0, are incompatible.
 Snapshot restore never restores the card contents. Save and restore the
 matching host buffer separately.
 
@@ -98,20 +103,22 @@ or its subdirectories. A single leading `/` means the playlist directory,
 not the filesystem root. No `..`, links, URLs or nested playlists. All images
 must load before boot. Use a CUE for each multi-track image.
 
-For two or more images, use the **M3U disc** core option (SDK key
-`retroflux_psx_disc`), not the frontend's disk-control menu. It defaults to
-`1`. At a swap prompt:
+Use the **Disc command** core option (SDK key `retroflux_psx_disc`), not the
+frontend's disk-control menu. It defaults to `1` and also works for a single
+image. At a swap prompt:
 
 1. Select `open` and resume so the game sees the open tray.
 2. Select the one-based disc number and resume. Allow one emulated second
-   for spin-up. Changing discs without opening first leaves the drive alone.
+   for spin-up. To close without a disc, choose `empty` instead. Changing
+   discs without opening first leaves the drive alone.
 
 The set shares one host save buffer. Keep launching the same playlist;
 opening an image directly may select a different save. Snapshots require the
 same images in the same order and restore the tray, selection and motor timer.
-The frontend menu may still show its last setting after restore. If necessary,
-cycle away and back to issue a new command. The stock replay suite does not
-exercise an in-game disc change.
+The menu shows the last **command**, not the drive state. After restore, the
+core reports a differing drive state on hosts that support messages. Select
+`status` to check the drive without moving the tray, then choose the desired
+command again. The stock replay suite does not exercise an in-game disc change.
 
 ## Playtesting and diagnosing load failures
 

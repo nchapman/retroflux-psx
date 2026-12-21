@@ -5,6 +5,7 @@ pub mod bus;
 pub mod cd;
 mod controller;
 pub mod cpu;
+mod disc_menu;
 pub mod dma;
 pub mod frontio;
 pub mod gpu;
@@ -28,6 +29,7 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 }
 
 use bus::BIOS_NAME;
+use controller::TOGGLE_OPTIONS;
 use retroflux_sdk::{
     AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
     FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
@@ -111,9 +113,7 @@ fn mode(width: u32, height: u32, clocks: u32, interlaced: bool) -> AvInfo {
 pub struct Core {
     system: System,
     av: AvInfo,
-    // UI state only. Restoring a checkpoint changes the drive, not the menu.
-    disc_setting: Option<u8>,
-    disc_notice: Option<&'static str>,
+    disc_menu: disc_menu::Menu,
 }
 
 impl Core {
@@ -133,27 +133,12 @@ impl Core {
     pub fn disc_count(&self) -> usize {
         self.system.disc_count()
     }
-
-    /// One-based image number, or `None` while the tray is open.
-    pub fn inserted_disc(&self) -> Option<u8> {
-        (!self.system.tray_open()).then(|| self.system.disc_number())
-    }
 }
 
 const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 const DISC: &str = "retroflux_psx_disc";
-
-fn disc_setting(value: &str) -> Result<Option<u8>, CoreError> {
-    match value {
-        "open" => Ok(None),
-        _ => match value.parse() {
-            Ok(number @ 1..=8) => Ok(Some(number)),
-            _ => Err("expected open or an M3U disc number from 1 to 8".into()),
-        },
-    }
-}
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
@@ -182,14 +167,26 @@ impl Emulator for Core {
             default: "disabled",
             values: &["disabled", "enabled"],
         },
+        TOGGLE_OPTIONS[0],
+        TOGGLE_OPTIONS[1],
+        TOGGLE_OPTIONS[2],
         CoreOption {
             key: DISC,
-            description: "M3U disc (open tray before changing)",
+            description: "Disc command (open tray before changing)",
             default: "1",
-            values: &["1", "open", "2", "3", "4", "5", "6", "7", "8"],
+            values: &[
+                "1", "open", "2", "3", "4", "5", "6", "7", "8", "empty", "status",
+            ],
         },
     ];
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[PAD1, PAD2, CARD2];
+    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[
+        PAD1,
+        PAD2,
+        CARD2,
+        TOGGLE_OPTIONS[0].key,
+        TOGGLE_OPTIONS[1].key,
+        TOGGLE_OPTIONS[2].key,
+    ];
     const ATOMIC_RESTORE: bool = true;
     const INFO: CoreInfo = CoreInfo {
         name: env!("CARGO_PKG_NAME"),
@@ -226,7 +223,7 @@ impl Emulator for Core {
         // The SDK keeps its negotiated mode until the next frame callback.
         // The restored GPU, not the discarded future, supplies that frame's mode.
         self.system.unserialize(bytes)?;
-        self.disc_notice = None;
+        self.disc_menu.restored(&self.system);
         Ok(())
     }
 
@@ -249,24 +246,15 @@ impl Emulator for Core {
             .iter()
             .find(|(key, _)| *key == DISC)
             .map_or("1", |(_, v)| *v);
-        let disc_setting = disc_setting(setting)?;
-        let mut disc_notice = None;
-        if let Some(number) = disc_setting {
-            system.boot_disc(number);
-            if system.disc_count() > 1 && system.disc_number() != number {
-                disc_notice = Some("Disc not in this playlist. Starting with disc 1.");
-            }
-        } else if system.disc_count() > 1 {
-            system.change_disc(None)?;
-        }
+        let disc_menu = disc_menu::Menu::boot(&mut system, setting)?;
         system
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
+        controller::configure_toggle(system.controllers(), options);
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),
-            disc_setting,
-            disc_notice,
+            disc_menu,
         })
     }
 
@@ -274,16 +262,7 @@ impl Emulator for Core {
         if key != DISC {
             return Err("unknown or startup-only PlayStation option".into());
         }
-        let setting = disc_setting(value)?;
-        // The export repeats all settings on unrelated menu updates. A stale
-        // frontend value must not undo the tray restored by a save state.
-        if setting != self.disc_setting {
-            self.disc_setting = setting;
-            // An out-of-range selection is recoverable. Returning an error from
-            // a live option would terminate the SDK session and lose progress.
-            self.disc_notice = self.system.change_disc(setting).err();
-        }
-        Ok(())
+        self.disc_menu.select(&mut self.system, value)
     }
 
     fn av_info(&self) -> AvInfo {
@@ -303,8 +282,8 @@ impl Emulator for Core {
     }
 
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
-        if let Some(message) = self.disc_notice.take() {
-            frame.message(message, 180);
+        if let Some(message) = self.disc_menu.notice.take() {
+            frame.message(&message, 180);
         }
         // The frontend may restore or edit its stable battery buffer between calls.
         frame.copy_save_ram_into(self.system.card_mut())?;
@@ -314,8 +293,10 @@ impl Emulator for Core {
         // but the crop window follows this frame's display writes.
         let (_, interlaced) = self.system.display_timing();
         let pads = controller::sample(self.system.controllers(), frame);
+        // Beetle publishes the previous input buffer before latching the
+        // controllers and running the CPU (libretro.c: retro_run).
+        controller::feedback(&self.system, frame);
         self.system.run_pads(pads)?;
-        controller::feedback(self.system.controllers(), frame);
         frame.copy_save_ram_from(self.system.card())?;
         let (pixels, width, height) = self.system.frame();
         let (clocks, _) = self.system.display_timing();

@@ -1,0 +1,97 @@
+use super::{System, discs};
+use crate::{Core, DISC, mode};
+use retroflux_sdk::Emulator;
+
+fn mounted() -> Core {
+    let mut system = discs::make([1, 2]);
+    Core {
+        disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+        system,
+        av: mode(320, 240, 2560, true),
+    }
+}
+
+#[test]
+fn startup_commands_distinguish_open_empty_and_inserted() {
+    for (value, open, inserted) in [
+        ("open", true, None),
+        ("empty", false, None),
+        ("2", false, Some(2)),
+        ("8", false, Some(1)),
+    ] {
+        let mut core = mounted();
+        core.disc_menu = crate::disc_menu::Menu::boot(&mut core.system, value).unwrap();
+        assert_eq!(core.tray_open(), open);
+        assert_eq!(core.inserted_disc(), inserted);
+        assert_eq!(core.disc_menu.notice.is_some(), value == "8");
+    }
+}
+
+#[test]
+fn restoring_does_not_suppress_a_retry_of_an_unavailable_boot_disc() {
+    let mut core = mounted();
+    core.disc_menu = crate::disc_menu::Menu::boot(&mut core.system, "8").unwrap();
+    let mut snapshot = vec![0; Core::STATE_BYTES];
+    core.serialize(&mut snapshot).unwrap();
+    core.unserialize(&snapshot).unwrap();
+    core.disc_menu.notice.take();
+    core.set_option(DISC, "8").unwrap();
+    assert!(core.disc_menu.notice.unwrap().contains("outside"));
+}
+
+#[test]
+fn repeated_failed_disc_request_is_not_silently_dropped() {
+    let mut core = mounted();
+    for _ in 0..2 {
+        core.set_option(DISC, "3").unwrap();
+        assert!(core.disc_menu.notice.take().is_some());
+        assert_eq!(core.inserted_disc(), Some(1));
+    }
+}
+
+#[test]
+fn restored_drive_reports_actual_media_and_ignores_stale_menu_until_rearmed() {
+    let mut core = mounted();
+    core.set_option(DISC, "open").unwrap();
+    let mut open = vec![0; Core::STATE_BYTES];
+    core.serialize(&mut open).unwrap();
+    core.set_option(DISC, "2").unwrap();
+    core.unserialize(&open).unwrap();
+    core.set_option(DISC, "2").unwrap();
+    assert_eq!(core.inserted_disc(), None);
+    assert!(core.disc_menu.notice.take().unwrap().contains("open"));
+    core.set_option(DISC, "status").unwrap();
+    assert!(core.disc_menu.notice.take().unwrap().contains("open"));
+    core.set_option(DISC, "2").unwrap();
+    assert_eq!(core.inserted_disc(), Some(2));
+}
+
+#[test]
+fn motor_writes_reach_host_after_the_next_input_latch() {
+    let mut core = mounted();
+    let system = &mut core.system;
+    let io = system.controllers();
+    io.configure_dualshock([true, false]);
+    const DATA: u32 = 0x1f80_1040;
+    io.write(DATA + 8, 2, 0xd);
+    io.write(DATA + 14, 2, 136);
+    io.write(DATA + 10, 2, 3);
+    // A guest poll requesting the legacy weak motor during frame N.
+    for byte in [1, 0x42, 0, 0x40, 1, 0, 0, 0, 0] {
+        io.write(DATA, 1, byte);
+        io.advance(1200);
+        io.read(DATA, 1);
+    }
+    io.write(DATA + 10, 2, 0);
+    assert_eq!(io.motors(0), [255, 0]);
+    // N+1 publishes the previous input buffer, then latches the new request.
+    assert_eq!(system.motor_output(0), Some([0, 0]));
+    system.run_frame(0).unwrap();
+    assert_eq!(system.motor_output(0), Some([255, 0]));
+    let mut snapshot = vec![0; System::STATE_BYTES];
+    system.serialize(&mut snapshot).unwrap();
+    system.reset();
+    assert_eq!(system.motor_output(0), Some([0, 0]));
+    system.unserialize(&snapshot).unwrap();
+    assert_eq!(system.motor_output(0), Some([255, 0]));
+}

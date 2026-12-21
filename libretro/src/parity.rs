@@ -69,13 +69,15 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
             }
             sys::RETRO_ENVIRONMENT_GET_VARIABLE if controllers::ACTIVE.get() => {
                 let var = &mut *data.cast::<sys::retro_variable>();
-                match std::ffi::CStr::from_ptr(var.key).to_bytes() {
-                    b"retroflux_psx_pad1" | b"retroflux_psx_pad2" => {
-                        var.value = c"dualshock".as_ptr();
-                        true
-                    }
-                    _ => false,
+                var.value = match std::ffi::CStr::from_ptr(var.key).to_bytes() {
+                    b"retroflux_psx_pad1" | b"retroflux_psx_pad2" => c"dualshock",
+                    b"retroflux_psx_analog_toggle" => c"enabled",
+                    b"retroflux_psx_analog_toggle_combo" => c"l3+r3",
+                    b"retroflux_psx_analog_toggle_hold" => c"0",
+                    _ => return false,
                 }
+                .as_ptr();
+                true
             }
             sys::RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE if controllers::ACTIVE.get() => {
                 (*data.cast::<sys::retro_rumble_interface>()).set_rumble_state =
@@ -369,9 +371,9 @@ fn recorded_branches(
     Ok(())
 }
 
-fn playlist(path: &Path, bios: &[u8]) -> Result<(), CoreError> {
-    struct LoadedPlaylist;
-    impl Drop for LoadedPlaylist {
+fn drive_controls(path: &Path, bios: &[u8], second: bool) -> Result<(), CoreError> {
+    struct LoadedDrive;
+    impl Drop for LoadedDrive {
         fn drop(&mut self) {
             DISC.set(None);
             // SAFETY: owner thread, outside the synchronous export calls.
@@ -379,7 +381,7 @@ fn playlist(path: &Path, bios: &[u8]) -> Result<(), CoreError> {
         }
     }
     let mut host = load(path, bios)?;
-    let _loaded = LoadedPlaylist;
+    let _loaded = LoadedDrive;
     let initial = capture(&mut host)?;
     let mut card = initial.card.clone();
     card[8192] ^= 1;
@@ -391,19 +393,26 @@ fn playlist(path: &Path, bios: &[u8]) -> Result<(), CoreError> {
     };
     change(&mut host, c"open")?;
     let open = step(&mut host, 1)?;
-    let empty = step(&mut host, 2)?;
-    change(&mut host, c"2")?;
-    let inserted = step(&mut host, 3)?;
-    let spinning = step(&mut host, 4)?;
+    let still_open = step(&mut host, 2)?;
+    change(&mut host, c"empty")?;
+    let empty = step(&mut host, 3)?;
+    let still_empty = step(&mut host, 4)?;
+    change(&mut host, c"open")?;
+    step(&mut host, 5)?;
+    change(&mut host, if second { c"2" } else { c"1" })?;
+    let inserted = step(&mut host, 6)?;
+    let spinning = step(&mut host, 7)?;
     host.reset()?;
     // SAFETY: both sessions are loaded and no frame is in progress.
     unsafe { retro_reset() };
     let reset = capture(&mut host)?;
-    assert!(reset.native != initial.native && reset.card == card);
-    // The frontend keeps reporting disc 2 even after restoring the open tray.
-    replay(&mut host, 1, &open, &[empty])?;
-    replay(&mut host, 3, &inserted, &[spinning])?;
-    for n in 5..=75 {
+    assert_eq!(reset.native != initial.native, second);
+    assert!(reset.card == card);
+    // The frontend keeps reporting a disc even after restoring an empty drive.
+    replay(&mut host, 1, &open, &[still_open])?;
+    replay(&mut host, 3, &empty, &[still_empty])?;
+    replay(&mut host, 6, &inserted, &[spinning])?;
+    for n in 8..=78 {
         advance(&mut host, n, 0)?;
         OUTPUT.take();
     }
@@ -481,8 +490,9 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         // SAFETY: all snapshots are owned; the first game is no longer running.
         unsafe { retro_unload_game() };
         controllers::check(&path, &bios)?;
+        drive_controls(&path, &bios, false)?;
         if let Some(list) = std::env::var_os("PSX_M3U") {
-            playlist(Path::new(&list), &bios)?;
+            drive_controls(Path::new(&list), &bios, true)?;
         }
         if let Some(recording) = std::env::var_os("PSX_RECORDING") {
             let mut gameplay = load(&path, &bios)?;

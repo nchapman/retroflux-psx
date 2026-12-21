@@ -3,14 +3,21 @@
 //! (merged dualshock.cpp, lines 1892–2971, 0e58788ab10521f18a96c5b0a956589044a7c6c1).
 
 use super::Phase;
+use crate::frontio::Toggle;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    WaitForRelease,
+    Ready,
+    Remaining(u32),
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::frontio) struct DualShock {
     enabled: bool,
     axes: [u8; 4],
-    toggle: bool,
-    previous: bool,
+    hold: Hold,
     analog: bool,
     locked: bool,
     config: bool,
@@ -22,18 +29,17 @@ pub(in crate::frontio) struct DualShock {
 
 impl Default for DualShock {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(false, false)
     }
 }
 
 impl DualShock {
-    pub(in crate::frontio) fn new(enabled: bool) -> Self {
+    pub(in crate::frontio) fn new(enabled: bool, digital_start: bool) -> Self {
         Self {
             enabled,
             axes: [128; 4],
-            toggle: false,
-            previous: false,
-            analog: enabled,
+            hold: Hold::WaitForRelease,
+            analog: enabled && !digital_start,
             locked: false,
             config: false,
             negotiated: false,
@@ -46,26 +52,56 @@ impl DualShock {
         self.enabled
     }
 
-    pub(in crate::frontio) fn update(&mut self, axes: [u8; 4], toggle: bool, selected: bool) {
+    pub(in crate::frontio) fn set_sticks(&mut self, axes: [u8; 4]) {
         if self.enabled {
             self.axes = axes;
-            self.toggle = toggle;
-            if !selected {
-                self.release();
+        }
+    }
+
+    pub(in crate::frontio) fn advance_hold(&mut self, clocks: u32) {
+        if let Hold::Remaining(left) = &mut self.hold {
+            *left = left.saturating_sub(clocks);
+        }
+    }
+
+    // Evaluate only on input sampling with DTR low, or on its falling edge.
+    // Even zero delay needs a second check; a locked attempt is consumed.
+    pub(in crate::frontio) fn check_toggle(&mut self, buttons: u16, toggle: Toggle) {
+        if !self.enabled || toggle.combo == 0 {
+            return;
+        }
+        if buttons != toggle.combo {
+            self.hold = Hold::Ready;
+        } else {
+            match self.hold {
+                Hold::Ready => self.hold = Hold::Remaining(toggle.clocks()),
+                Hold::Remaining(0) => {
+                    self.hold = Hold::WaitForRelease;
+                    if !self.locked {
+                        self.analog = !self.analog;
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    // While DTR is asserted even updating the previous switch level is suspended.
-    pub(in crate::frontio) fn release(&mut self) {
-        if self.toggle && !self.previous && !self.locked {
-            self.analog = !self.analog;
+    pub(in crate::frontio) fn valid_hold(
+        &self,
+        toggle: Toggle,
+        buttons: u16,
+        selected: bool,
+    ) -> bool {
+        if !self.enabled || toggle.combo == 0 {
+            return self.hold == Hold::WaitForRelease;
         }
-        self.previous = self.toggle;
-    }
-
-    pub(in crate::frontio) fn pending_switch(&self) -> bool {
-        self.previous != self.toggle
+        match self.hold {
+            Hold::WaitForRelease => true,
+            Hold::Ready => selected || buttons != toggle.combo,
+            Hold::Remaining(left) => {
+                left <= toggle.clocks() && (selected || buttons == toggle.combo)
+            }
+        }
     }
 
     pub(super) fn id(&self) -> u8 {
@@ -223,13 +259,16 @@ impl DualShock {
 }
 
 impl State for DualShock {
-    const SIZE: usize = 7 + 4 + 6 + 2;
+    const SIZE: usize = 5 + 4 + i32::SIZE + 6 + 2;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.enabled)?;
         w.write(&self.axes)?;
-        w.write(&self.toggle)?;
-        w.write(&self.previous)?;
+        w.write(&match self.hold {
+            Hold::WaitForRelease => -2,
+            Hold::Ready => -1,
+            Hold::Remaining(left) => left as i32,
+        })?;
         w.write(&self.analog)?;
         w.write(&self.locked)?;
         w.write(&self.config)?;
@@ -243,8 +282,11 @@ impl State for DualShock {
         let pad = Self {
             enabled: r.read()?,
             axes: r.read()?,
-            toggle: r.read()?,
-            previous: r.read()?,
+            hold: match r.read::<i32>()? {
+                -2 => Hold::WaitForRelease,
+                -1 => Hold::Ready,
+                left => Hold::Remaining(left as u32),
+            },
             analog: r.read()?,
             locked: r.read()?,
             config: r.read()?,

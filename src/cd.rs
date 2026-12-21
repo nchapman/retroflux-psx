@@ -149,6 +149,13 @@ impl Data {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tray {
+    Loaded,
+    Open,
+    Empty,
+}
+
 /// Controller registers, sequencer, optics, decoder and audio history.
 #[derive(Clone)]
 pub struct Drive {
@@ -160,7 +167,7 @@ pub struct Drive {
     mask: u8,
     inhibit: u32,
     pending: Option<(u8, Response)>,
-    tray_open: bool,
+    tray: Tray,
     startup_in: u32,
     changed: bool,
     mode: u8,
@@ -199,7 +206,7 @@ impl Default for Drive {
             mask: 0,
             inhibit: 0,
             pending: None,
-            tray_open: false,
+            tray: Tray::Loaded,
             startup_in: 0,
             changed: true,
             mode: 0x20,
@@ -236,19 +243,26 @@ impl Default for Drive {
 }
 
 impl Drive {
-    pub(crate) fn tray_open(&self) -> bool {
-        self.tray_open
+    pub(crate) fn tray(&self) -> Tray {
+        self.tray
+    }
+
+    pub(crate) fn power(&mut self) {
+        *self = Self {
+            tray: self.tray,
+            ..Self::default()
+        };
     }
 
     /// Apply a lid edge at the current clock. Beetle's DMForceStop cancels
     /// queued sector reports, not the latched IRQ, DMA bytes or decoded audio.
-    pub(crate) fn set_tray_open(&mut self, open: bool) {
-        if open == self.tray_open {
+    pub(crate) fn set_tray(&mut self, tray: Tray) {
+        if tray == self.tray {
             return;
         }
-        self.tray_open = open;
+        self.tray = tray;
         self.header = None;
-        if open {
+        if tray != Tray::Loaded {
             if !matches!(self.motion, Motion::Paused | Motion::Stopped)
                 || self.command.phase == Phase::Second
             {
@@ -258,7 +272,7 @@ impl Drive {
                 self.command.delay = 0;
             }
             // DMForceStop leaves an earlier insertion timer running. It
-            // may still set the motor bit, but cannot make an open tray ready.
+            // may still set the motor bit, but cannot make absent media ready.
             self.sector_in = 0;
             self.motion = Motion::Stopped;
             self.failed = true;
@@ -271,7 +285,7 @@ impl Drive {
     }
 
     fn disc_ready(&self) -> bool {
-        !self.tray_open && self.startup_in == 0
+        self.tray == Tray::Loaded && self.startup_in == 0
     }
 
     /// Level of the CD interrupt output (I_STAT bit 2 source).
@@ -420,7 +434,7 @@ impl Drive {
                     let mut reset = Self {
                         jitter: self.jitter,
                         logical: self.logical,
-                        tray_open: self.tray_open,
+                        tray: self.tray,
                         startup_in: self.startup_in,
                         ..Self::default()
                     };
@@ -455,7 +469,7 @@ impl Drive {
             Motion::Paused | Motion::Standby => 2,
             _ => 0x42,
         };
-        state | (u8::from(self.tray_open || changed) << 4)
+        state | (u8::from(self.tray != Tray::Loaded || changed) << 4)
     }
 
     fn respond(&mut self, irq: u8, bytes: &[u8]) {
