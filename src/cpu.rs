@@ -55,7 +55,10 @@ struct Load {
 }
 
 /// Power-on state includes the branch and load pipelines, HI/LO and I-cache.
+// Keep the delay flag next to the PCs, not beyond the 8 KiB cache.
+// Only field order matters here; snapshots use the explicit state codec.
 #[derive(Clone)]
+#[repr(C)]
 pub struct Cpu {
     pc: u32,
     next: u32,

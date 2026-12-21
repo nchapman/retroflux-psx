@@ -263,15 +263,19 @@ impl Gpu {
         if cycles == 0 {
             return;
         }
-        // Most scheduler steps end before either GPU event. Compare in
-        // GPU clocks instead of converting the phase deadline back to CPU time.
+        // Up to the first draw service, compare scan phase in GPU clocks.
+        // A coincident scan edge still goes through the event loop.
         let s = &mut self.scan;
-        if cycles < u64::from(s.grid) {
+        if cycles <= u64::from(s.grid) {
             let step = cycles as u32;
             let ticks = s.fraction + step * CLOCK_RATIO;
             if ticks >> 16 < s.remaining {
                 s.tick(self.display.mode, step, ticks);
                 s.remaining -= ticks >> 16;
+                if s.grid == 0 {
+                    s.grid = 128;
+                    self.service_draw();
+                }
                 return;
             }
         }
