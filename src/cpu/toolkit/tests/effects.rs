@@ -36,6 +36,46 @@ fn branches_use_live_operands_before_load_writeback() {
 }
 
 #[test]
+fn blez_and_bgtz_ignore_rt_and_preserve_the_decision_on_a_slot_fault() {
+    // BLEZ/BGTZ r1,+32767 with the unused rt field set to r31. Only r1
+    // is consumed, and its delayed replacement must not decide the branch.
+    for (word, positive) in [(0x183f_7fff, false), (0x1c3f_7fff, true)] {
+        for value in [i32::MIN, -1, 0, 1, i32::MAX] {
+            let mut cpu = Cpu {
+                load: Some(pending(1)),
+                ..Cpu::default()
+            };
+            cpu.gpr[1] = value as u32;
+            cpu.overlap[31] = 3;
+            cpu.cop0[SR] |= 0x39;
+            let slot = step(cpu, word);
+            let taken = (value > 0) == positive;
+            let target = if taken { 0xbfc2_0000 } else { 0xbfc0_0008 };
+            assert_eq!(
+                (slot.delay_taken, slot.next, slot.reg(1), slot.overlap[31]),
+                (Some(taken), target, 0xfeed_face, 3),
+                "{word:08x} r1={value} (taken, next, r1, r31 overlap)"
+            );
+
+            // Reserved primary 63 supplies CE=3. Push both user/interrupt
+            // mode pairs and retain the branch context even when not taken.
+            let fault = step(slot, 0xffff_ffff);
+            let cause = if taken { 0xf000_0028 } else { 0xb000_0028 };
+            assert_eq!(
+                (
+                    fault.cop0(CAUSE),
+                    fault.cop0(14),
+                    fault.cop0(6),
+                    fault.cop0(SR)
+                ),
+                (cause, 0xbfc0_0000, target, 0x0060_0024),
+                "{word:08x} r1={value} slot=ffffffff (Cause, EPC, TAR, SR)"
+            );
+        }
+    }
+}
+
+#[test]
 fn memory_latches_address_and_data_before_load_writeback() {
     // LW/SW r2,-4(r1): RAM alias, scratchpad, timer, SPU, and a bad address.
     for word in [0x8c22_fffc, 0xac22_fffc] {
@@ -87,8 +127,17 @@ fn memory_latches_address_and_data_before_load_writeback() {
                 {
                     assert_eq!(cpu.reg(load.reg), load.value);
                 }
-                assert_eq!(bus.events, events);
-                assert_eq!(cpu.cycles(), cycles);
+                let pending = load.map(|load| load.reg);
+                assert_eq!(
+                    bus.events, events,
+                    "{word:08x} address={address:08x} pending={pending:?}"
+                );
+                assert_eq!(
+                    cpu.cycles(),
+                    cycles,
+                    "{word:08x} address={address:08x} pending={pending:?} events={:?}",
+                    bus.events
+                );
             }
         }
     }

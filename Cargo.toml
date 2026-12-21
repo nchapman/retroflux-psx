@@ -3,14 +3,14 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "b26a31f7bd36b71938ed270d4660a6421c6f9228" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "725bad65acd6e0ce2454fca0114cef5c3a0dceaf" }
 
 [workspace.package]
 version = "0.1.0"

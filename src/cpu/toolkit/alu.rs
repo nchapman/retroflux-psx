@@ -8,8 +8,8 @@ pub(super) fn add<W: Word>(a: W, b: W) -> (W, W::Flag) {
     a.overflowing_signed_add(b)
 }
 
-pub(super) fn sub(a: u32, b: u32) -> (u32, bool) {
-    let diff = a.sub_flags(b, false, 0);
+pub(super) fn sub<W: Word<Bits = u32> + Clone>(a: W, b: W) -> (W, W::Flag) {
+    let diff = a.sub_flags(b, false.into(), 0);
     (diff.value, diff.overflow)
 }
 

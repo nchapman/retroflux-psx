@@ -26,7 +26,7 @@ checkpoint with its original card.
 
 ## Building locally
 
-**The SDK and Lab pin `b26a31f` is unpublished.** It is a local commit in the sibling
+**The SDK and Lab pin `725bad6` is unpublished.** It is a local commit in the sibling
 `../retroflux` checkout. Cargo uses a Git dependency, not a relative path:
 it must already have the revision cached or be configured to fetch it from
 that checkout. A fresh fetch from the public URL alone is insufficient.

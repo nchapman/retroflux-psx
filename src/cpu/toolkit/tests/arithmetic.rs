@@ -1,38 +1,51 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::{CAUSE, Cpu, effects::pending, step};
+use retroflux_cpu::operand_cases;
+
+pub(super) const OPERANDS: [i32; 8] = [i32::MIN, -32768, -1, 0, 1, 3, 32767, i32::MAX];
 
 #[test]
 fn signed_traps_and_wrapping_results_agree_with_wide_arithmetic() {
-    let values = [i32::MIN, -32768, -1, 0, 1, 32767, i32::MAX];
-    for lhs in values {
-        for rhs in values {
-            let sum = i64::from(lhs) + i64::from(rhs);
-            let diff = i64::from(lhs) - i64::from(rhs);
-            let mut cpu = Cpu {
-                load: Some(pending(3)),
-                ..Cpu::default()
-            };
-            cpu.gpr[1] = lhs as u32;
-            cpu.gpr[2] = rhs as u32;
-            for (word, wide, trapping) in [
-                (0x0022_1820, sum, true),
-                (0x0022_1821, sum, false),
-                (0x0022_1822, diff, true),
-                (0x0022_1823, diff, false),
-                (0x2023_0000 | rhs as u16 as u32, sum, true),
-                (0x2423_0000 | rhs as u16 as u32, sum, false),
-            ] {
-                if word >> 26 != 0 && i16::try_from(rhs).is_err() {
-                    continue;
-                }
-                let result = step(cpu.clone(), word);
-                let trap = trapping && i32::try_from(wide).is_err();
-                let expected = if trap { 0xfeed_face } else { wide as u32 };
-                assert_eq!(result.reg(3), expected, "{word:08x} lhs={lhs} rhs={rhs}");
-                assert_eq!(result.cop0(CAUSE), if trap { 48 } else { 0 });
-                assert_eq!(result.cycles(), 5);
-                assert!(result.load.is_none());
+    for (lhs, rhs, load) in operand_cases(OPERANDS, [None, Some(pending(3))]) {
+        let sum = i64::from(lhs) + i64::from(rhs);
+        let diff = i64::from(lhs) - i64::from(rhs);
+        let mut cpu = Cpu {
+            load,
+            ..Cpu::default()
+        };
+        cpu.gpr[1] = lhs as u32;
+        cpu.gpr[2] = rhs as u32;
+        cpu.gpr[3] = 0xdead_beef;
+        for (word, wide, trapping) in [
+            (0x0022_1820, sum, true),
+            (0x0022_1821, sum, false),
+            (0x0022_1822, diff, true),
+            (0x0022_1823, diff, false),
+            (0x2023_0000 | rhs as u16 as u32, sum, true),
+            (0x2423_0000 | rhs as u16 as u32, sum, false),
+        ] {
+            if word >> 26 != 0 && i16::try_from(rhs).is_err() {
+                continue;
             }
+            let result = step(cpu.clone(), word);
+            let trap = trapping && i32::try_from(wide).is_err();
+            let prior = if load.is_some() {
+                0xfeed_face
+            } else {
+                0xdead_beef
+            };
+            let expected = if trap { prior } else { wide as u32 };
+            assert_eq!(
+                (
+                    result.reg(3),
+                    result.cop0(CAUSE),
+                    result.cycles(),
+                    result.load.is_some()
+                ),
+                (expected, if trap { 48 } else { 0 }, 5, false),
+                "{word:08x} lhs={lhs} rhs={rhs} pending={} (r3, Cause, cycles, load)",
+                load.is_some()
+            );
         }
     }
 }
