@@ -178,7 +178,7 @@ impl System {
             self.cpu
                 .set_dma_cycle_steal(port.bus.dma.cycle_steal(&port.bus.devices));
             self.cpu.set_irq(port.bus.interrupts.pending());
-            // A device transaction can change the next deadline or IRQ level.
+            // Writes and consuming reads can change the next deadline or IRQ level.
             // Only the poll proof may cross an unchanged CD bank selection.
             if batch && !port.bus.timers.dot_clock_active() {
                 #[cfg(feature = "profile")]
@@ -388,9 +388,21 @@ impl Bus for CpuPort<'_> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
         self.accessed = true;
-        self.scheduled = 0;
         if self.result.is_ok() {
-            self.result = self.bus.advance((cycle - self.now) as u32);
+            let elapsed = (cycle - self.now) as u32;
+            // A dispatch strictly before the next edge is still inside the
+            // proven CPU window. Keep the remainder until we know the register.
+            self.result = if elapsed < self.scheduled {
+                self.scheduled -= elapsed;
+                if elapsed == 0 {
+                    Ok(())
+                } else {
+                    self.bus.advance_step(elapsed)
+                }
+            } else {
+                self.scheduled = 0;
+                self.bus.advance(elapsed)
+            };
             self.now = cycle;
         }
     }
@@ -403,6 +415,16 @@ impl Bus for CpuPort<'_> {
         // Fetches and normal data reads never need the device decoder.
         if !(0x1f80_1000..0x1fc0_0000).contains(&address) {
             return self.bus.devices.memory.read(address, width);
+        }
+        // Beetle 0e58788 DMA_ReadGame and the status arm of GPU_ReadGame
+        // only observe state. Sample after synchronization (drawing credit
+        // can change), but keep issuing up to the original event boundary.
+        if self.accessed
+            && self.scheduled != 0
+            && matches!(address, 0x1f80_1080..=0x1f80_10ff | 0x1f80_1814..=0x1f80_1817)
+        {
+            self.accessed = false;
+            return self.bus.read(address, width);
         }
         // A fetch from a device need not have called synchronize().
         self.scheduled = 0;
@@ -423,6 +445,7 @@ impl Bus for CpuPort<'_> {
             if address < 0x1f80_1000 {
                 self.bus.devices.memory.write(address, width, value);
             } else {
+                self.scheduled = 0;
                 self.bus.write(address, width, value);
             }
         }
@@ -847,6 +870,34 @@ mod tests {
         }
         assert_eq!(machine.cpu.reg(9) >> 31, 0);
         assert_eq!(machine.bus.devices.gpu.status() >> 31, 1);
+    }
+
+    #[test]
+    fn passive_status_batches_match_single_issue_across_irq_edges() {
+        // Alternate GPUSTAT and DMA channel control in an uncached loop.
+        let program = [0x3c08_1f80, 0x8d09_1814, 0x8d0a_10a8, 0x1000_fffd, 0];
+        let new = || System::from_memory(Memory::with_program(&program));
+        let mut batch = new();
+        let mut single = new();
+        for machine in [&mut batch, &mut single] {
+            machine.bus.timers.write(0x1f80_1108, 181);
+            machine.bus.timers.write(0x1f80_1104, 0x58);
+            machine.bus.write(0x1f80_1074, 4, 1 << 4);
+        }
+        let mut actual = vec![0; System::STATE_BYTES];
+        let mut expected = actual.clone();
+        for i in 0..20 {
+            batch.execute(true).unwrap();
+            if i == 0 {
+                assert!(batch.cpu.cycles() >= 181);
+            }
+            while single.cpu.cycles() < batch.cpu.cycles() {
+                single.step().unwrap();
+            }
+            batch.serialize(&mut actual).unwrap();
+            single.serialize(&mut expected).unwrap();
+            assert!(actual == expected);
+        }
     }
 
     #[test]
