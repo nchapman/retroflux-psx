@@ -21,6 +21,8 @@ use std::io;
 pub struct System {
     cpu: Cpu,
     bus: SystemBus,
+    // Only standalone run_frame callers retain audio for later inspection.
+    // The SDK borrows the SPU batch directly and never allocates this buffer.
     audio: Vec<[i16; 2]>,
     // FrontIO_UpdateInput fills the buffer that input_update reads next frame.
     motor_output: [[u8; 2]; 2],
@@ -157,7 +159,9 @@ impl System {
     /// # Errors
     /// Propagates host media failures and a stalled raster.
     pub fn run_frame(&mut self, buttons: u16) -> io::Result<()> {
-        self.run_pads([buttons, 0])
+        self.run_pads([buttons, 0])?;
+        self.bus.devices.spu.drain_frame(&mut self.audio);
+        Ok(())
     }
 
     pub(crate) fn motor_output(&self, port: usize) -> Option<[u8; 2]> {
@@ -169,6 +173,10 @@ impl System {
 
     pub(crate) fn controllers(&mut self) -> &mut FrontIo {
         &mut self.bus.serial
+    }
+
+    pub(crate) fn drain_audio<T>(&mut self, write: impl FnOnce(&[[i16; 2]]) -> T) -> T {
+        self.bus.devices.spu.drain_batch(write)
     }
 
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
@@ -191,8 +199,6 @@ impl System {
             .finish_frame((self.cpu.cycles() - frame_start) as u32);
         self.bus.devices.gpu.rephase_draw();
         self.bus.sample_lines();
-        self.audio.clear();
-        self.audio.extend(self.bus.devices.spu.drain_samples());
         Ok(())
     }
 

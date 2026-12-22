@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! CD-DA and XA decoder and post-resampling volume matrix.
 use super::state::{check, padding};
+use crate::saturate_pcm;
 use retroflux_state::{Reader, Result, State, Writer};
 
 // First four phases of Beetle's CDADPCMImpulse (cdc.c); phases 4..6
@@ -23,10 +24,6 @@ const FIR: [[i16; 25]; 4] = [
         -402, 179, -74, 31, -5, -2, 3, -1,
     ],
 ];
-
-fn clip(value: i32) -> i16 {
-    value.clamp(-32768, 32767) as i16
-}
 
 #[derive(Clone)]
 pub(super) struct Audio {
@@ -130,7 +127,7 @@ impl Audio {
                 let weight = kernel[if self.phase <= 3 { i } else { 24 - i }];
                 acc = acc.wrapping_add(i32::from(weight) * i32::from(sample[ch]));
             }
-            clip(acc >> 15)
+            saturate_pcm(acc >> 15)
         });
         self.phase += self.rate;
         if self.phase >= 7 {
@@ -160,7 +157,7 @@ impl Audio {
         std::array::from_fn(|ch| {
             let l = i32::from(left) * i32::from(self.volume[0][ch]);
             let r = i32::from(right) * i32::from(self.volume[1][ch]);
-            clip((l >> 7) + (r >> 7))
+            saturate_pcm((l >> 7) + (r >> 7))
         })
     }
 }
@@ -174,7 +171,7 @@ fn adpcm(bits: u8, control: u8, history: &mut [i32; 2]) -> i16 {
         _ => (0, 0),
     };
     let value = (i32::from(bits as i8) << 8) >> (control & 15);
-    let sample = clip(value + ((history[0] * a) >> 6) + ((history[1] * b) >> 6));
+    let sample = saturate_pcm(value + ((history[0] * a) >> 6) + ((history[1] * b) >> 6));
     *history = [i32::from(sample), history[0]];
     sample
 }

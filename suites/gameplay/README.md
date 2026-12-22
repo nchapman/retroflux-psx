@@ -12,7 +12,7 @@ not parity with this emulator.
 
 ## Required Lab and reference
 
-The project launcher builds [Lab `659bffd`](https://github.com/nchapman/retroflux/commit/659bffdfd91c15d1c83331dccd193cabdfdc173e)
+The project launcher builds [Lab `b6e28c7`](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032)
 with multiplayer analog recording, rumble comparison and support for Beetle's
 controller list. Every **stock acceptance** case connects a digital P1 and
 disconnects P2. Keep `single_pad` enabled for those suites.
@@ -63,7 +63,7 @@ mise run lab -- --local retroflux.local.toml suite run --suite dualshock
 
 ### Recording another pilot
 
-Use the [two-controller workflow](https://github.com/nchapman/retroflux/blob/659bffdfd91c15d1c83331dccd193cabdfdc173e/docs/playtest.md#two-controllers)
+Use the [two-controller workflow](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/playtest.md#two-controllers)
 with the same BIOS and all `reference_options` from `presets/ntsc.json`.
 Use `--player model` with an approved endpoint and `--preview replay` if a
 checkpoint diverges. Pass `--reference-controller 1=517 --reference-controller
@@ -143,7 +143,7 @@ mise run lab -- --local retroflux.local.toml suite inspect --trial "$TRIAL"
 Watch the replay and record the observed event and frame. Retry menu-only
 runs in a fresh trial. Freeze only after review, then replay offline on the
 reference. Freezing does not promote a trial; follow the
-[project workflow](https://github.com/nchapman/retroflux/blob/659bffdfd91c15d1c83331dccd193cabdfdc173e/docs/projects.md#prepare-a-new-trial)
+[project workflow](https://github.com/nchapman/retroflux/blob/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032/docs/projects.md#prepare-a-new-trial)
 to install and pin the reviewed inputs.
 
 ## Verify

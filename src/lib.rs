@@ -18,6 +18,12 @@ pub mod spu;
 pub mod system;
 pub mod timers;
 
+/// SPU and CD arithmetic already applies each stage's fixed-point shifts.
+#[inline]
+fn saturate_pcm(value: i32) -> i16 {
+    retroflux_dsp::floor_pcm::<0>(value)
+}
+
 /// Earliest device countdown. Map disabled counters (zero) to the largest
 /// value before taking the minimum; overflow on restoration means all are off.
 #[inline]
@@ -132,6 +138,20 @@ impl Core {
     /// Number of images available without reloading the console.
     pub fn disc_count(&self) -> usize {
         self.system.disc_count()
+    }
+
+    fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
+        frame.copy_save_ram_from(self.system.card())?;
+        let (pixels, width, height) = self.system.frame();
+        let (clocks, _) = self.system.display_timing();
+        let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
+        if next != self.av {
+            if !frame.configure(next) {
+                return Err("host rejected PlayStation display mode".into());
+            }
+            self.av = next;
+        }
+        frame.present_xrgb8888(pixels, next.geometry.width, next.geometry.height, width)
     }
 }
 
@@ -297,24 +317,17 @@ impl Emulator for Core {
         // controllers and running the CPU (libretro.c: retro_run).
         controller::feedback(&self.system, frame);
         self.system.run_pads(pads)?;
-        frame.copy_save_ram_from(self.system.card())?;
-        let (pixels, width, height) = self.system.frame();
-        let (clocks, _) = self.system.display_timing();
-        let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
-        if next != self.av {
-            if !frame.configure(next) {
-                return Err("host rejected PlayStation display mode".into());
-            }
-            self.av = next;
-        }
-        frame.present_xrgb8888(pixels, next.geometry.width, next.geometry.height, width)?;
-        frame.write_audio_pairs(self.system.audio())?;
+        // Consume the completed batch even if the host rejects the display.
+        let video = self.present(frame, interlaced);
         #[cfg(feature = "profile")]
-        profile::record(
-            self.system.cpu().cycles() - start,
-            self.system.audio().len(),
-        );
-        Ok(Step::Continue)
+        let cycles = self.system.cpu().cycles() - start;
+        self.system.drain_audio(|pairs| {
+            video?;
+            frame.write_audio_pairs(pairs)?;
+            #[cfg(feature = "profile")]
+            profile::record(cycles, pairs.len());
+            Ok(Step::Continue)
+        })
     }
 
     fn reset(&mut self) {

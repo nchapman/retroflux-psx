@@ -159,9 +159,9 @@ export does not forward detailed core validation errors.
 
 ## Building locally
 
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/5f0edbb64e400f819bf04ff0456f3364cce81fd8)
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032)
 from GitHub. The [Lab wrapper](tools/lab.sh) separately builds and caches
-[Lab with multiplayer analog and rumble support](https://github.com/nchapman/retroflux/commit/659bffdfd91c15d1c83331dccd193cabdfdc173e)
+[Lab with multiplayer analog and rumble support](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032)
 on first use unless `RETROFLUX_LAB` selects a trusted executable.
 
 With that SDK available, install mise and a C compiler/linker (on Linux also

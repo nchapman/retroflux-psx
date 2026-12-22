@@ -1,4 +1,5 @@
 use super::{CYCLES_PER_SAMPLE, MAX_PENDING, Noise, RAM_MASK, Ram, Reverb, Spu, Sweep, Voice};
+use retroflux_dsp::StereoQueue;
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const RAM_BYTES: usize = (RAM_MASK + 1) * u16::SIZE;
@@ -37,14 +38,8 @@ impl State for Spu {
         w.write(&self.noise.bits)?;
         self.reverb.encode(w)?;
         w.write(&self.elapsed)?;
-        if self.output.len() > MAX_PENDING {
-            return Err(Error::new(
-                w.position(),
-                Kind::Invariant("SPU output overflow"),
-            ));
-        }
         w.write(&(self.output.len() as u16))?;
-        for pair in &self.output {
+        for pair in self.output.iter() {
             w.write(pair)?;
         }
         w.bytes(
@@ -119,9 +114,9 @@ impl State for Spu {
                 Kind::Invariant("invalid SPU clock or sample count"),
             ));
         }
-        let mut output = Vec::with_capacity(count);
+        let mut output = StereoQueue::default();
         for _ in 0..count {
-            output.push(r.read()?);
+            output.try_push(r.read()?);
         }
         if r.bytes((MAX_PENDING - count) * SAMPLE_BYTES)?
             .iter()

@@ -95,3 +95,25 @@ fn motor_writes_reach_host_after_the_next_input_latch() {
     system.unserialize(&snapshot).unwrap();
     assert_eq!(system.motor_output(0), Some([255, 0]));
 }
+
+#[test]
+fn borrowed_audio_matches_standalone_even_after_rejected_submission() {
+    let mut standalone = discs::make([1]);
+    let mut direct = discs::make([1]);
+    for rejected in [true, false] {
+        standalone.run_frame(0).unwrap();
+        direct.run_pads([0, 0]).unwrap();
+        let result = direct.drain_audio(|pairs| {
+            assert!(!pairs.is_empty());
+            assert_eq!(pairs, standalone.audio());
+            if rejected { Err("short write") } else { Ok(()) }
+        });
+        assert_eq!(result.is_err(), rejected);
+        assert_eq!(direct.audio.capacity(), 0);
+        let mut expected = vec![0; System::STATE_BYTES];
+        let mut actual = vec![0; System::STATE_BYTES];
+        standalone.serialize(&mut expected).unwrap();
+        direct.serialize(&mut actual).unwrap();
+        assert!(actual == expected);
+    }
+}

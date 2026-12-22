@@ -102,7 +102,7 @@ run = [
     "RUSTDOCFLAGS='-D warnings -D missing-docs' cargo doc --locked --workspace --all-features --no-deps",
     { task = "build" },
     { task = "test" },
-    "cargo test --locked --example cpu_bench",
+    "cargo test --locked --example cpu_bench --example spu_bench",
     "cargo test --locked --example preflight",
     "cargo test --locked --example expand_card",
     "cargo test --locked --example profile",

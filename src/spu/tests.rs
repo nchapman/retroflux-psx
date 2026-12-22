@@ -379,11 +379,32 @@ fn state_resumes_voice_ram_irq_pending_keys_and_fractional_clock() {
 }
 
 #[test]
+fn pending_pcm_uses_little_endian_pairs_and_zero_padding() {
+    let mut s = looping_voice();
+    s.advance(6 * TICK);
+    drop(s.drain_samples());
+    s.advance(2 * TICK);
+    let bytes = snapshot(&s);
+    let tail = &bytes[bytes.len() - 4096 * 4 - 2..];
+    assert_eq!(
+        &tail[..10],
+        &[2, 0, 0x65, 4, 0x33, 2, 0x7e, 0x16, 0x3f, 0x0b]
+    );
+    assert!(tail[10..].iter().all(|&byte| byte == 0));
+    let mut restored: Spu = retroflux_state::decode(&bytes).unwrap();
+    assert_eq!(restored.drain_samples().next(), Some([1125, 563]));
+    assert_eq!(restored.drain_samples().next(), None);
+}
+
+#[test]
 fn state_bounds_pending_samples_without_stopping_capture() {
-    let mut s = Spu::default();
+    let mut s = looping_voice();
     s.advance(4096 * TICK);
+    let expected = s.output.clone();
+    s.write(ADDRESS, 0);
     s.advance_with_cd(TICK, || [123, 456]);
     let mut branch: Spu = retroflux_state::decode(&snapshot(&s)).unwrap();
+    assert_eq!(branch.output, expected);
     assert_eq!(branch.drain_samples().count(), 4096);
     assert_eq!(branch.read(PORT), 123);
     branch.advance(TICK);
@@ -435,4 +456,16 @@ fn profile_distinguishes_frozen_voices_and_full_decoders() {
     assert_eq!(counts[Counter::SpuReleasedSteps as usize].1, 3 * 24);
     assert_eq!(counts[Counter::SpuInterpolations as usize].1, 24);
     assert_eq!(counts[Counter::SpuAdpcmWords as usize].1, 3 * 24);
+}
+
+#[test]
+fn dry_mix_saturates_before_master_gain_and_headroom() {
+    let mut s = Spu::default();
+    s.write(CONTROL, 0xc001);
+    for offset in [0x1b0, 0x1b2, 0x1b8, 0x1ba] {
+        s.write(BASE + offset, 0x8000); // -1.0 CD and current master gains
+    }
+    // Negating MIN clips to MAX before the second negation.
+    s.advance_with_cd(TICK, || [i16::MIN, i16::MAX]);
+    assert_eq!(s.drain_samples().next(), Some([-24575, 24575]));
 }
