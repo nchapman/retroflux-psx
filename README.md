@@ -1,172 +1,65 @@
-# retroflux-psx
+# Retroflux PSX
 
-[Download v0.2.1](https://github.com/nchapman/retroflux-psx/releases/tag/v0.2.1) · Technical preview (requires your own BIOS)
+A Sony PlayStation emulator for Retroflux and libretro, ported from Beetle PSX to Rust.
 
-**Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
-and [libretro export](libretro/) run the same [PlayStation machine](src/system.rs).
-The export matched the pinned software reference on all 20 [frozen gameplay
-routes](suites/gameplay/README.md#frozen-coverage): 114,720 frames of video,
-audio, AV metadata, system RAM and save RAM. This covers the recorded inputs
-and settings, not every game or hardware configuration.
+[Releases](https://github.com/nchapman/retroflux-psx/releases) · Technical preview · [Build and test](#build-and-test) · [Verification](#verification)
 
-The default acceptance target is single-disc NTSC-U with full BIOS boot,
-an interpreter, stock clocks and disc speed, 1× software rendering, a digital
-pad on port 1, port 2 disconnected and one memory card in slot 1. DualShock
-and player 2, along with multi-disc playlists, are opt-in playtest features
-on the development branch. Other regions and fast boot are out of scope. See [architecture](PLAN.md) and
-[acceptance requirements](ROADMAP.md).
+## Quick start
 
-Loading requires both:
+1. Download the [v0.2.1 ZIP](https://github.com/nchapman/retroflux-psx/releases/tag/v0.2.1) for your frontend's OS and CPU.
+   Verify it against `SHA256SUMS`. In RetroArch, extract the library to **Cores** and `retroflux_psx_libretro.info`
+   to **Core Info**.
+2. Put your US BIOS `scph5501.bin` directly in the frontend's **System**
+   directory. The core checks the exact name, size (512 KiB) and BLAKE3 digest.
+3. Choose **Load Core** and select the PSX library, then **Load Content** and open
+   your single-disc NTSC-U game. Prefer a self-contained CHD v5 (raw Mode 2
+   and audio tracks). You can also open a raw single-track MODE2/2352 `.bin`
+   or, on macOS and Linux, a [`.cue` with sibling BINs](#playtesting-and-diagnosing-load-failures).
 
-- A full path to a self-contained CHD v5 CD image (raw Mode 2 and audio
-  tracks), a raw single-track MODE2/2352 `.bin`, or, on macOS and Linux,
-  a `.cue` with sibling BIN files or an `.m3u` playlist of supported images.
-  No byte-backed or no-content launch.
-- The pinned US `scph5501.bin` (512 KiB, checked by name, size and BLAKE3).
-  Supply it separately to the SDK or in the libretro system directory.
+Expect a full BIOS boot with a digital pad on port 1 and one memory card.
+Other regions and fast boot aren't supported. The core needs a full file
+path; it can't launch from bytes or without content. Native SDK hosts supply
+firmware separately.
 
-By default the core exposes 2 MiB of system RAM and 128 KiB of card save RAM.
-Machine states are separate from host-managed card data. Restore both to
-replay a checkpoint with its original card.
+**v0.2.1** also offers a [second digital pad](#controllers-and-second-card-playtesting-only)
+and a [second card](#second-memory-card). **Build `main`** for DualShock,
+rumble and [multi-disc playlists](#multi-disc-games-playtesting-only).
 
 ## Controllers and second card (playtesting only)
 
-Set these options in the frontend or pass key/value pairs to the SDK at load.
-**Close and reload the content** after a change. Reset retains the pad types.
-
-| Startup key | Default | Other values |
-| --- | --- | --- |
-| `retroflux_psx_pad1` | `digital` | `dualshock` |
-| `retroflux_psx_pad2` | `disabled` | `enabled` (digital), `dualshock` |
-| `retroflux_psx_card2` | `disabled` | `enabled` |
-| `retroflux_psx_analog_toggle` | `disabled` | `enabled` (start digital), `enabled-analog` (start analog) |
-| `retroflux_psx_analog_toggle_combo` | `l1+r1+select` | `l1+l2+r1+r2+start+select`, `l1+r1+start`, `l1+r1+l3`, `l1+r1+r3`, `l2+r2+select`, `l2+r2+start`, `l2+r2+l3`, `l2+r2+r3`, `l3+r3` |
-| `retroflux_psx_analog_toggle_hold` | `1` | `0`–`5` seconds |
-
-Map each connected player to a joypad. By default DualShock starts in analog
-mode with both sticks and L3/R3, and manual switching is disabled. To enable
-switching while keeping analog startup, select `enabled-analog`. After loading,
-hold **L1 + R1 + Select** alone for one second (or your chosen combination
-and duration). Release before toggling again. The game still receives those
-buttons and can lock the mode. Reset restores the configured starting mode.
-Weak and strong rumble require host and controller support. Use `digital` for
-games that don't recognize a DualShock.
+Set pad types before loading a game. On `main`, DualShock starts in analog
+mode and rumble requires host support. See [controller settings](docs/playtesting.md#controllers-and-second-card-playtesting-only)
+for both ports, analog switching and startup options.
 
 ### Second memory card
 
-Controller selection doesn't change the save format. Enabling
-`retroflux_psx_card2` connects slot 2 independently of the pad. Save RAM
-becomes exactly 262144 bytes: two raw 131072-byte cards in slot order.
-New sessions initialize both formatted; reset preserves their contents.
-
-**Never point both layouts at the same save file.** The frontend owns the
-file and may truncate, pad or overwrite it. Before changing the card option:
-
-1. Close the frontend, back up the original raw save, and select a separate
-   save directory/profile for two cards. If you cannot isolate saves, keep
-   slot 2 disabled. Disable automatic state loading for the new profile.
-2. Start fresh there, or migrate a copy **before** launching with slot 2:
-
-   ```sh
-   cargo run --locked --example expand_card -- "$BACKUP_128K" "$NEW_PATH_256K"
-   ```
-
-   Use the exact new filename your frontend expects. The tool requires an
-   uncompressed 131072-byte input, copies it unchanged into slot 1, appends
-   an empty formatted slot 2 and refuses to replace any existing destination.
-   It checks size, not filesystem integrity. The core never converts files.
-3. To switch back, close the frontend, disable slot 2 and reselect the
-   original save directory. Changes made in the new profile stay there.
-
-Development snapshots use version 9 and require matching pad types, active
-analog toggle settings and card layout. Earlier snapshots, including version 6 from 0.2.0, are incompatible.
-Snapshot restore never restores the card contents. Save and restore the
-matching host buffer separately.
-
-The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/mednafen/psx/frontio.c#L896-L915):
-with DTR asserted, control bit `0x2000` selects the second socket. Switching
-sockets cancels the old ACK and any uncommitted sector write. Neither
-socket 2 nor DualShock is part of the stock acceptance claim. A separate
-[R4 split-screen replay](suites/gameplay/README.md#two-dualshock-compatibility)
-matched Beetle for 6,753 frames with two DualShocks, including both ports'
-weak and strong motor commands. It does not test a second memory card.
+**Back up your save and use a separate save directory before enabling slot 2.**
+Two cards double the raw save size from 128 to 256 KiB. Follow the
+[card migration instructions](docs/playtesting.md#second-memory-card) to preserve slot 1.
+Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with `main`.
 
 ## Multi-disc games (playtesting only)
 
-On macOS and Linux, open the **playlist**, not an individual disc. Use a
-UTF-8 `.m3u` (≤128 KiB) listing 1–8 images in order, one per line:
-
-```text
-Disc 1.chd
-Disc 2.chd
-```
-
-Blank lines and `#` comments are ignored. Use files in the playlist directory
-or its subdirectories. A single leading `/` means the playlist directory,
-not the filesystem root. No `..`, links, URLs or nested playlists. All images
-must load before boot. Use a CUE for each multi-track image.
-
-Use the **Disc command** core option (SDK key `retroflux_psx_disc`), not the
-frontend's disk-control menu. It defaults to `1` and also works for a single
-image. At a swap prompt:
-
-1. Select `open` and resume so the game sees the open tray.
-2. Select the one-based disc number and resume. Allow one emulated second
-   for spin-up. To close without a disc, choose `empty` instead. Changing
-   discs without opening first leaves the drive alone.
-
-The set shares one host save buffer. Keep launching the same playlist;
-opening an image directly may select a different save. Snapshots require the
-same images in the same order and restore the tray, selection and motor timer.
-The menu shows the last **command**, not the drive state. After restore, the
-core reports a differing drive state on hosts that support messages. Select
-`status` to check the drive without moving the tray, then choose the desired
-command again. A separate [Final Fantasy VII probe](docs/quality.md#final-fantasy-vii-probe)
-matched Beetle through an in-game disc change. It is not part of stock acceptance.
+On `main` for macOS and Linux, launch the `.m3u` playlist, not an individual
+image. Use the **Disc command** core option to open the tray and select the
+next disc. See [playlist format and disc swaps](docs/playtesting.md#multi-disc-games-playtesting-only).
 
 ## Playtesting and diagnosing load failures
 
-For multi-track discs **open the CUE, not track 1**. A standalone BIN has
-no track table. BIN/CUE is playtest support, not part of the CHD replay
-claim above. Use a UTF-8 sheet (≤128 KiB) with consecutive tracks 01–99,
-`FILE "name.bin" BINARY`, `TRACK 01 MODE2/2352`, and `INDEX 01 00:00:00`.
-Subsequent tracks can also be AUDIO (little-endian CD-DA). Each file starts
-at offset zero and contains whole 2352-byte sectors. Later tracks may have
-either a stored INDEX 00 or a virtual PREGAP. No compressed audio, cooked
-sectors, additional indexes or POSTGAP. The disc including gaps must fit
-100 minutes.
+For multi-track BINs, open the CUE, not track 1. Keep the CUE and all its
+BINs in one directory. The [disc and firmware guide](docs/playtesting.md#playtesting-and-diagnosing-load-failures)
+covers supported layouts and a preflight command that diagnoses load errors
+without running a frame.
 
-Keep the sheet and all its BINs in one directory as regular files, not
-links. Use plain filenames, not absolute paths or subdirectories. The
-pinned SDK passes a file handle only; the core verifies its directory via
-`F_GETPATH` on macOS or `/proc/self/fd` on Linux. If unavailable, use CHD.
-Do not edit mounted files. Snapshots bind to both the sheet and every BIN;
-the SDK recording ID alone covers only the selected file.
+<a id="building-locally"></a>
 
-If the frontend reports `machine or firmware validation failed`, use the
-same SDK load path without running a frame:
+## Build and test
 
-```sh
-cargo run --locked --example preflight -- "$DISC" "$SYSTEM_DIRECTORY"
-```
-
-Point the second argument at the **directory**, not the BIOS. Put the
-regular file `scph5501.bin` directly inside (exact lowercase, 524288 bytes).
-A BLAKE3 mismatch means the dump is not the pinned US revision; renaming a
-different BIOS won't fix it. For CUE errors, check the reported directive
-or track, filename spelling and sector alignment. The pinned libretro
-export does not forward detailed core validation errors.
-
-## Building locally
-
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032)
-from GitHub. The [Lab wrapper](tools/lab.sh) separately builds and caches
-[Lab with multiplayer analog and rumble support](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032)
-on first use unless `RETROFLUX_LAB` selects a trusted executable.
-
-With that SDK available, install mise and a C compiler/linker (on Linux also
-install `pkg-config`, `libasound2-dev` and `libudev-dev`). Review `mise.toml`
-before trusting it. The following needs no BIOS, disc or reference core:
+From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
+Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
+Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032).
+These steps need no BIOS, disc or reference core:
 
 ```sh
 mise trust
@@ -175,9 +68,16 @@ mise run check
 mise run build:export
 ```
 
-Generate RetroArch metadata from the trusted release library (use `.so` on
-Linux). Lab executes native code in-process to read the exported name,
-version, extensions and full-path flag. This does not boot a game.
+`check` verifies formatting, runs Clippy, builds docs and code, and runs
+the public tests. `build:export` writes the library to `target/release/`.
+The native [SDK adapter](src/lib.rs) and [libretro export](libretro/) run the
+same [PlayStation machine](src/system.rs).
+
+To generate RetroArch metadata for your build, use the macOS path below
+or substitute `.so` on Linux. The [Lab wrapper](tools/lab.sh) builds and
+caches Lab at the SDK revision unless `RETROFLUX_LAB` selects a trusted
+executable. Lab loads native code in-process to read the library's name,
+version, extensions and full-path flag. It doesn't boot a game.
 
 ```sh
 core=target/release/libretroflux_psx_libretro.dylib
@@ -192,24 +92,20 @@ and interrupt check. The machine owns pending loads, branch delay slots,
 coprocessor access, memory timing and exception retirement. Frame execution
 does not require recording or a compiler.
 
-Run `mise run test:cpu` for the release CPU tests. To measure standalone
-interpreter throughput without a BIOS or disc:
-
-```sh
-cargo build --locked --release --example cpu_bench
-./target/release/examples/cpu_bench
-```
-
-The example prints one SDK `bench::Report` JSON line for
-`psx/cpu/integer-load-branch`. Each of the 120 `frames` is **94,208 CPU
-instructions**, not a video frame. After one untimed warmup window, the
-cached loop mixes integer operations, RAM loads and stores, load dependencies
-and alternating branch outcomes with useful delay slots. The timed run and
-a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
-cycle count, general registers and data word. Hashing is outside the timed
-windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
+Run `mise run test:cpu` for the release CPU tests or the [standalone CPU
+benchmark](docs/quality.md#standalone-cpu-benchmark) for interpreter
+throughput without a BIOS or disc.
 
 ## Verification
+
+The export matched the pinned Beetle PSX software reference on all 20
+[frozen gameplay routes](suites/gameplay/README.md#frozen-coverage): 114,720
+frames of video, audio, AV metadata, system RAM (2 MiB) and save RAM. This
+covers those single-disc US CHDs and recorded inputs, not every game or
+configuration. The [stock profile](ROADMAP.md#frozen-configuration) uses the
+interpreter, stock clocks and disc speed, 1× software rendering, a digital
+pad on port 1, port 2 disconnected and one card. See [architecture](PLAN.md)
+and [acceptance requirements](ROADMAP.md#stock-acceptance-contract).
 
 See [quality checks](docs/quality.md) for opt-in BIOS tests, native/export
 cross-restore, boot benchmarks and profiling. Lab's standalone `conformance`
@@ -218,10 +114,10 @@ required BIOS. Metadata generation is not a conformance test.
 
 `mise run doctor:public` checks public plans and pins. For private replay,
 follow the [gameplay guide](suites/gameplay/README.md). Review every path in
-your untracked `retroflux.local.toml` against the example before authorizing
-native code. After `build:export`, `mise run doctor` checks local readiness;
-`mise run verify` rebuilds and replays the acceptance suites. Only a full
-comparison on every required channel can establish gameplay parity.
+your untracked `retroflux.local.toml` against the [example](retroflux.local.example.toml)
+before authorizing native code. After `build:export`, `mise run doctor` checks
+local readiness; `mise run verify` rebuilds and replays the acceptance suites.
+Only a full comparison on every required channel can establish gameplay parity.
 
 Keep firmware, disc images, saves, recordings, binaries, captures, local
 paths and credentials private. No firmware or games are supplied.
@@ -231,4 +127,5 @@ paths and credentials private. No firmware or games are supplied.
 The emulator port is **GPL-2.0-or-later**. See [COPYING](COPYING) and
 [NOTICE-Beetle](NOTICE-Beetle) for the license and pinned upstream provenance.
 [NOTICE-Retroflux](NOTICE-Retroflux) covers the original starter material
-separately.
+separately. See [profiling tool licensing](docs/quality.md#profiling-frozen-gameplay)
+for the Python tools.

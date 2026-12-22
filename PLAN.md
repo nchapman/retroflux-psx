@@ -20,23 +20,25 @@ SDK / libretro: options, media and firmware acquisition, host I/O
          ├─ serial pad/card     └─ CD controller + decoder + MDEC data paths
 ```
 
-Follow Game Boy's `src/machine.rs` / `src/sdk.rs` split. One instance owns
-all mutable hardware. Adapters do not run clocks, pace the disc, reset the
-machine between frames or maintain shadow RAM. Make bus transactions and
-lines explicit. Prefer concrete device state and narrow methods over a global
-mutable context, shared locks or a generic graph of callbacks. Neither a
-CPU instruction nor a DMA transfer may bypass a device's register semantics.
+The [SDK adapter](src/lib.rs) owns one [machine](src/system.rs) per instance.
+The machine owns all mutable hardware. Adapters do not run clocks, pace the
+disc, reset the machine between frames or maintain shadow RAM. Make bus
+transactions and lines explicit. Prefer concrete device state and narrow
+methods over a global mutable context, shared locks or a generic graph of
+callbacks. Neither a CPU instruction nor a DMA transfer may bypass a device's
+register semantics.
 
 ### Separate media from the drive
 
-The host verifies and opens a self-contained CHD. Native and full-path export
-loads should converge on a bounded read-only sector interface exposing track
-layout, absolute positions, sector type, data and audio. The backend owns
-file access, decompression and expendable hunk caches. It must not decide
-when bytes arrive. A warm cache, a slow read and a reopened file must produce
-the same guest timeline for identical media. Reject missing tracks, parent
-dependencies, unsupported layouts and short reads explicitly. No path-based
-identity, whole-disc copy per restore or synthetic zero sectors on I/O error.
+The native adapter and libretro export use the same full-path loader for
+[disc images and playlists](README.md#quick-start). The [media backend](src/media.rs)
+provides bounded read-only access to track layout, absolute positions, sector
+type, data and audio. It owns file access, decompression and expendable
+hunk caches. It must not decide when bytes arrive. A warm cache, a slow read
+and a reopened file must produce the same guest timeline for identical media.
+Reject missing tracks, parent dependencies, unsupported layouts and short
+reads explicitly. No path-based identity, whole-disc copy per restore or
+synthetic zero sectors on I/O error.
 
 The emulated drive owns location, seek, command and response queues,
 interrupt acknowledgement, sector deadlines, data FIFO, XA history and CD-DA
@@ -44,15 +46,14 @@ position. Model CPU and DMA reads from the same FIFO. Separate a guest-visible
 disc error from a host failure to supply the pinned bytes. Keep BIOS and disc
 immutable; bind snapshots to both identities, not file handles. A host media
 API change belongs in the shared SDK, not a private second emulator in the
-export. Preserve byte-backed cartridge loading for existing cores.
+export.
 
-**SDK gap:** neither the starter SDK nor the recording Lab revision provides
-this complete path. Opt in to full-path delivery per core, stream the same
-whole-image identity through both adapters and supply firmware separately.
-Native workload v1 cannot carry firmware; `bench:suite` is not a PSX parity
-runner. Use an adapter integration test supplying the same verified media,
-BIOS and recorded pad samples directly until workloads can express both.
-Never benchmark a BIOS-free substitute as the acceptance workload.
+The SDK supplies firmware separately and identifies the selected file.
+For CUE and M3U, the machine also binds snapshots to the referenced media.
+Native workload v1 cannot carry firmware. Use the [adapter integration
+tests](docs/quality.md#opt-in-bios-tests) with the same verified media, BIOS
+and recorded inputs. Lab's [paired libretro benchmark](docs/quality.md#comparing-gameplay-against-beetle)
+supports firmware but does not replace full acceptance replay.
 
 ## One timeline, multiple producers
 

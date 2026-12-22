@@ -1,9 +1,10 @@
 # Gameplay verification
 
-Start with one mode and a single route. Use an approved player and a trusted
-reference binary. Capture an observable event from power-on, watch the replay,
-then inspect and freeze it. A reference self-match proves reproducibility,
-not parity with this emulator.
+To [verify the port](#verify), replay the frozen suites offline. No new
+recordings are needed. For a new pilot, start with one mode and a single
+route. Use an approved player and a trusted reference binary. Capture an
+observable event from power-on, watch the replay, then inspect and freeze it.
+A reference self-match proves reproducibility, not parity with this emulator.
 
 - `presets/`: source plans for new trials, never generation over approved files.
 - `acceptance/`: portable plans and SHA-256 pin manifests for release gates.
@@ -22,7 +23,7 @@ The macOS ARM64 reference is **Beetle PSX**, not PSX HW, from the
 It reports version 0.9.44.1 [0e58788](https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1).
 The directory is mutable; verify the extracted library against `retroflux.toml`.
 Build flags are not independently known. Retain upstream licensing and notices;
-no core, BIOS or game data is distributed with this project.
+the Beetle reference binary, BIOS and game data are not distributed here.
 
 ## Frozen coverage
 
@@ -95,19 +96,20 @@ card. The pilot does not prove card writes survive a restart.
 
 ## Disc path checks for future recordings
 
-Pilot: **Crash Bandicoot (US)**, from full BIOS boot to movement
-and a jump under player control in the opening level. The intro, title
-screen and attract mode do not count. Target 20 distinct US single-disc
-games; include later cases with streamed audio, movies and card writes.
+Use the [Crash pilot](#reviewed-pilot) as the minimum for new stock routes:
+reach player-controlled gameplay from full BIOS boot. The intro, title screen
+and attract mode do not count. Include streamed audio, movies and card writes
+across the suite.
 
 1. Prefer a self-contained CHD with no parent. Check the reference build
    actually accepts it. Reject playlists and multi-disc sets. A CUE digest
    alone does not identify BIN track data; do not substitute it.
 2. Prove a disc larger than 256 MiB can reach both the native candidate
-   and its export. At SDK `b7f3b5d`, the export requests in-memory content
-   and the Retroflux loader caps that path at 256 MiB. A full-path reference
-   load alone cannot validate the candidate. Use a synthetic large file to
-   test bounded reads, content identity, truncation and reopen after reset.
+   and its export. At SDK `b7f3b5d`, the export requested in-memory content
+   and hit the loader's 256 MiB limit. Both adapters now request full paths.
+   A full-path reference load alone cannot validate the candidate. Use a
+   synthetic large file to test bounded reads, content identity, truncation
+   and reopen after reset.
 3. Pin the exact US BIOS filename, length and digest in the suite. Check
    the expected boot sequence and confirm a missing or incorrect BIOS
    blocks the run rather than selecting another firmware or HLE.
@@ -148,12 +150,9 @@ to install and pin the reviewed inputs.
 
 ## Verify
 
-Implementation agents use frozen inputs, **not generation**. The release
-target is 20 NTSC-U single-disc games. Expected acceptance suite IDs: `ntsc` and
-`ntsc-wipeout`.
-Check `mise run lab -- suite list` and `mise run doctor:public`. An empty
-project or missing manifest means the handoff is incomplete. Do not turn
-a pilot into a passing release gate by itself.
+Check `mise run lab -- suite list` and `mise run doctor:public` without
+private assets. Acceptance requires both `ntsc` and `ntsc-wipeout`, not
+just the pilot. The `dualshock` suite is a separate compatibility check.
 
 For each suite, obtain the matching private bundle from the recording owner:
 

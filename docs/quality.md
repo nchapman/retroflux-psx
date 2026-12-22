@@ -3,9 +3,9 @@
 The [SDK adapter](../src/lib.rs) handles media, firmware and host callbacks.
 The [libretro export](../libretro/src/lib.rs) wraps that adapter. Both use
 [System](../src/system.rs) for console execution, device scheduling and
-machine states. The [CHD reader](../src/media.rs) supplies sectors; the
-[CD controller](../src/cd.rs) handles guest-visible timing. See the
-[local SDK prerequisite](../README.md#building-locally) before building.
+machine states. The [media backend](../src/media.rs) supplies sectors; the
+[CD controller](../src/cd.rs) handles guest-visible timing. Start with the
+[ROM-free build and tests](../README.md#build-and-test).
 
 ## Disc handoff
 
@@ -95,6 +95,15 @@ logical alias and instruction PC. DMA writes report the RAM address without
 a CPU PC. The watch observes committed bytes, including unchanged stores;
 it is not part of the saved machine or the normal export.
 
+## Release packaging
+
+Before tagging a build with playlist support, update the [release workflow](../.github/workflows/release.yml)
+to a recipe that accepts `chd|cue|bin|m3u` on macOS and Linux. The
+[pinned validator at `6587dda`](https://github.com/nchapman/retroflux/blob/6587dda99d49635d94a24705efed0de3517c6450/tools/release_build.py#L137-L143)
+expects only `chd|cue|bin` there. Keep Windows and Android at `chd|bin`;
+check both the native export and generated `.info` on each target. This
+mismatch does not affect the published v0.2.1 builds.
+
 ## Public checks
 
 Start with `mise run check`. The two lint reviews, `mise run lint:strict`
@@ -179,6 +188,24 @@ into the base, builds separate release binaries and alternates trial order.
 Frame counts and digests must agree. A negative median paired change means
 less elapsed time. This checks repeatability, not hardware accuracy. The probe
 accepts no `--workload`; the native workload v1 format cannot supply the BIOS.
+
+## Standalone CPU benchmark
+
+To measure interpreter throughput without a BIOS or disc:
+
+```sh
+cargo build --locked --release --example cpu_bench
+./target/release/examples/cpu_bench
+```
+
+The example prints one `retroflux_test_host::bench::Report` JSON line for
+`psx/cpu/integer-load-branch`. Each of the 120 `frames` is **94,208 CPU
+instructions**, not a video frame. After one untimed warmup window, the
+cached loop mixes integer operations, RAM loads and stores, load dependencies
+and alternating branch outcomes with useful delay slots. The timed run and
+a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
+cycle count, general registers and data word. Hashing is outside the timed
+windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
 
 ## Checking CPU code generation
 
