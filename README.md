@@ -1,6 +1,6 @@
 # retroflux-psx
 
-[Source v0.2.0](https://github.com/nchapman/retroflux-psx/tree/v0.2.0) · Technical preview (build from source)
+[Download v0.2.1](https://github.com/nchapman/retroflux-psx/releases/tag/v0.2.1) · Technical preview (requires your own BIOS)
 
 **Rust port of Beetle PSX.** The native [Retroflux SDK adapter](src/lib.rs)
 and [libretro export](libretro/) run the same [PlayStation machine](src/system.rs).
