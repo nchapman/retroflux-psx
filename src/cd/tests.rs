@@ -671,3 +671,23 @@ fn profile_excludes_empty_audio_and_rejected_sectors() {
     assert_eq!(counts[Counter::CdXaSectors as usize].1, 1);
     assert_eq!(counts[Counter::CdAudioSamples as usize].1, 2);
 }
+
+#[test]
+fn cdda_matrix_saturates_after_shifting_each_channel() {
+    let mut audio = super::audio::Audio::default();
+    audio.volume = [[128, 64], [128, 64]];
+    let mut raw = [0; 2352];
+    for (pair, [l, r]) in
+        raw.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([[i16::MAX, 1], [i16::MIN, -1], [-1, 1]])
+    {
+        pair[..2].copy_from_slice(&l.to_le_bytes());
+        pair[2..].copy_from_slice(&r.to_le_bytes());
+    }
+    audio.cdda(&raw, false);
+    assert_eq!(audio.sample(), [i16::MAX, 16383]);
+    assert_eq!(audio.sample(), [i16::MIN, -16385]);
+    assert_eq!(audio.sample(), [0, -1]);
+}

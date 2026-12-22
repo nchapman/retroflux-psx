@@ -18,6 +18,12 @@ pub mod spu;
 pub mod system;
 pub mod timers;
 
+/// SPU and CD arithmetic already applies each stage's fixed-point shifts.
+#[inline]
+fn saturate_pcm(value: i32) -> i16 {
+    retroflux_dsp::floor_pcm::<0>(value)
+}
+
 /// Earliest device countdown. Map disabled counters (zero) to the largest
 /// value before taking the minimum; overflow on restoration means all are off.
 #[inline]

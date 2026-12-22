@@ -457,3 +457,15 @@ fn profile_distinguishes_frozen_voices_and_full_decoders() {
     assert_eq!(counts[Counter::SpuInterpolations as usize].1, 24);
     assert_eq!(counts[Counter::SpuAdpcmWords as usize].1, 3 * 24);
 }
+
+#[test]
+fn dry_mix_saturates_before_master_gain_and_headroom() {
+    let mut s = Spu::default();
+    s.write(CONTROL, 0xc001);
+    for offset in [0x1b0, 0x1b2, 0x1b8, 0x1ba] {
+        s.write(BASE + offset, 0x8000); // -1.0 CD and current master gains
+    }
+    // Negating MIN clips to MAX before the second negation.
+    s.advance_with_cd(TICK, || [i16::MIN, i16::MAX]);
+    assert_eq!(s.drain_samples().next(), Some([-24575, 24575]));
+}

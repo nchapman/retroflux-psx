@@ -15,6 +15,7 @@ mod state;
 mod tests;
 mod voice;
 
+use crate::saturate_pcm as sat;
 use envelope::Sweep;
 use retroflux_dsp::StereoQueue;
 use reverb::Reverb;
@@ -24,10 +25,6 @@ use voice::Voice;
 pub const CYCLES_PER_SAMPLE: u32 = 768;
 const MAX_PENDING: usize = 4096;
 const RAM_MASK: usize = 0x3ffff; // RAM addresses here are halfwords.
-
-fn sat(x: i32) -> i16 {
-    x.clamp(-32768, 32767) as i16
-}
 
 #[derive(Clone)]
 struct Ram {
