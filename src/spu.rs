@@ -16,6 +16,7 @@ mod tests;
 mod voice;
 
 use envelope::Sweep;
+use retroflux_dsp::StereoQueue;
 use reverb::Reverb;
 use voice::Voice;
 
@@ -102,7 +103,7 @@ pub struct Spu {
     noise: Noise,
     reverb: Reverb,
     elapsed: u32,
-    output: Vec<[i16; 2]>,
+    output: StereoQueue<MAX_PENDING>,
 }
 
 impl Spu {
@@ -225,7 +226,15 @@ impl Spu {
     /// Drain completed stereo frames in chronological order. Drain once per
     /// video frame; only the first 4096 pairs between drains are retained.
     pub fn drain_samples(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
-        self.output.drain(..)
+        self.output.drain(self.output.len())
+    }
+
+    /// Replace the previous frame with all pending pairs in chronological order.
+    /// Reuse the destination's capacity. An empty drain clears the destination.
+    pub fn drain_frame(&mut self, frame: &mut Vec<[i16; 2]>) {
+        frame.clear();
+        self.output
+            .drain_batch(|pairs| frame.extend_from_slice(pairs));
     }
 
     fn mask(&self, index: usize) -> u32 {
@@ -270,9 +279,7 @@ impl Spu {
         }
         // The machine drains once per frame. Keep clocking hardware even if a
         // standalone caller fails to drain before the snapshot buffer fills.
-        if self.output.len() < MAX_PENDING {
-            self.output.push(pair);
-        }
+        self.output.try_push(pair);
     }
 
     fn mix_voices(&mut self, control: u16) -> ([i32; 2], [i32; 2]) {

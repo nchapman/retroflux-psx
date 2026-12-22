@@ -191,8 +191,7 @@ impl System {
             .finish_frame((self.cpu.cycles() - frame_start) as u32);
         self.bus.devices.gpu.rephase_draw();
         self.bus.sample_lines();
-        self.audio.clear();
-        self.audio.extend(self.bus.devices.spu.drain_samples());
+        self.bus.devices.spu.drain_frame(&mut self.audio);
         Ok(())
     }
 

@@ -3,6 +3,8 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
+# Keep the playback-independent DSP experiment isolated from SDK and Lab updates.
+retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "5f9709a5c42fd46c57b67782867b6c9a080a287b" }
 retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "5f0edbb64e400f819bf04ff0456f3364cce81fd8" }
 retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "5f0edbb64e400f819bf04ff0456f3364cce81fd8" }
 retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "5f0edbb64e400f819bf04ff0456f3364cce81fd8" }
@@ -34,6 +36,7 @@ profile = []
 
 [dependencies]
 retroflux-cpu.workspace = true
+retroflux-dsp.workspace = true
 blake3 = "1"
 chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true
