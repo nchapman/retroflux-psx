@@ -334,6 +334,7 @@ fn recorded_branches(
     host: &mut TestHost<Core>,
     path: &Path,
     recording: &Path,
+    open_after: Option<usize>,
 ) -> Result<(), CoreError> {
     let mut inputs = retroflux_recording::Replay::open(recording)?;
     let disc = std::fs::File::open(path)?;
@@ -341,16 +342,56 @@ fn recorded_branches(
     inputs.check_controllers(true)?;
     let frames = usize::try_from(inputs.remaining_frames())?;
     let mut n = 0;
-    // The first branch is during disc boot; exercise the middle and end of
-    // the frozen route too, with exact continuation state in both directions.
     if frames < 2000 {
         return Err("expected a full gameplay recording".into());
     }
-    for at in [921, frames / 2, frames - 4] {
+    let checkpoints = if let Some(open) = open_after {
+        if !(5..=frames - 200).contains(&open) {
+            return Err("need five frames before eject and 200 frames for tray and spin-up".into());
+        }
+        // Apply each command after its four-frame replay, never mid-branch.
+        let close = open + 120;
+        vec![
+            (open - 4, Some(c"open")),
+            (close - 4, Some(c"2")),
+            (close + 1, None), // still spinning up
+            (close + 70, None),
+            (frames - 4, None),
+        ]
+    } else {
+        vec![(921, None), (frames / 2, None), (frames - 4, None)]
+    };
+    // Adapter agreement alone cannot distinguish a real handoff from both
+    // adapters sitting at the same prompt. Check the watched Beetle route.
+    let mut reference = open_after
+        .map(|_| std::fs::File::open(recording.with_extension("ram.b3")))
+        .transpose()?;
+    if let Some(file) = &reference {
+        assert_eq!(
+            file.metadata()?.len(),
+            frames as u64 * 32,
+            "RAM trace length"
+        );
+    }
+    let mut next = |host: &mut TestHost<Core>, frame| -> Result<(), CoreError> {
+        let [lo, hi, ..] = inputs.read_frame()?;
+        advance(host, frame, u16::from_le_bytes([lo, hi]))?;
+        if let Some(file) = &mut reference {
+            let mut expected = [0; 32];
+            std::io::Read::read_exact(file, &mut expected)?;
+            let actual = blake3::hash(host.session().system_ram());
+            assert_eq!(
+                actual,
+                blake3::Hash::from(expected),
+                "Beetle RAM frame {frame}"
+            );
+        }
+        Ok(())
+    };
+    for (at, command) in checkpoints {
         while n < at {
             n += 1;
-            let [lo, hi, ..] = inputs.read_frame()?;
-            advance(host, n, u16::from_le_bytes([lo, hi]))?;
+            next(host, n)?;
             if n < at {
                 OUTPUT.take();
             }
@@ -359,38 +400,43 @@ fn recorded_branches(
         let mut future = Vec::new();
         for _ in 0..4 {
             n += 1;
-            let [lo, hi, ..] = inputs.read_frame()?;
-            advance(host, n, u16::from_le_bytes([lo, hi]))?;
+            next(host, n)?;
             future.push(capture(host)?);
         }
         for _ in 0..2 {
             replay(host, at, &origin, &future)?;
+        }
+        if let Some(value) = command {
+            change(host, value)?;
         }
     }
     assert_eq!(inputs.remaining_frames(), 0);
     Ok(())
 }
 
-fn drive_controls(path: &Path, bios: &[u8], second: bool) -> Result<(), CoreError> {
-    struct LoadedDrive;
-    impl Drop for LoadedDrive {
-        fn drop(&mut self) {
-            DISC.set(None);
-            // SAFETY: owner thread, outside the synchronous export calls.
-            unsafe { retro_unload_game() };
-        }
+fn change(host: &mut TestHost<Core>, value: &'static std::ffi::CStr) -> Result<(), CoreError> {
+    host.session()
+        .set_option("retroflux_psx_disc", value.to_str().unwrap())?;
+    DISC.set(Some(value));
+    Ok(())
+}
+
+struct LoadedDrive;
+impl Drop for LoadedDrive {
+    fn drop(&mut self) {
+        DISC.set(None);
+        // SAFETY: owner thread, outside the synchronous export calls.
+        unsafe { retro_unload_game() };
     }
+}
+
+fn drive_controls(path: &Path, bios: &[u8], second: bool) -> Result<(), CoreError> {
     let mut host = load(path, bios)?;
     let _loaded = LoadedDrive;
     let initial = capture(&mut host)?;
     let mut card = initial.card.clone();
     card[8192] ^= 1;
     set_card(&mut host, &card)?;
-    let change = |host: &mut TestHost<Core>, value: &'static std::ffi::CStr| {
-        DISC.set(Some(value));
-        host.session()
-            .set_option("retroflux_psx_disc", value.to_str().unwrap())
-    };
     change(&mut host, c"open")?;
     let open = step(&mut host, 1)?;
     let still_open = step(&mut host, 2)?;
@@ -491,12 +537,20 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         unsafe { retro_unload_game() };
         controllers::check(&path, &bios)?;
         drive_controls(&path, &bios, false)?;
-        if let Some(list) = std::env::var_os("PSX_M3U") {
-            drive_controls(Path::new(&list), &bios, true)?;
+        let playlist = std::env::var_os("PSX_M3U").map(PathBuf::from);
+        if let Some(path) = playlist.as_deref() {
+            drive_controls(path, &bios, true)?;
+        }
+        if let Some(recording) = std::env::var_os("PSX_HANDOFF_RECORDING") {
+            let list = playlist.as_deref().ok_or("set PSX_M3U for the handoff")?;
+            let open = std::env::var("PSX_OPEN_AFTER")?.parse()?;
+            let mut game = load(list, &bios)?;
+            let _loaded = LoadedDrive;
+            recorded_branches(&mut game, list, Path::new(&recording), Some(open))?;
         }
         if let Some(recording) = std::env::var_os("PSX_RECORDING") {
             let mut gameplay = load(&path, &bios)?;
-            recorded_branches(&mut gameplay, &path, Path::new(&recording))?;
+            recorded_branches(&mut gameplay, &path, Path::new(&recording), None)?;
             // SAFETY: no borrowed export state survives the replay.
             unsafe { retro_unload_game() };
         }

@@ -7,6 +7,68 @@ machine states. The [CHD reader](../src/media.rs) supplies sectors; the
 [CD controller](../src/cd.rs) handles guest-visible timing. See the
 [local SDK prerequisite](../README.md#building-locally) before building.
 
+## Disc handoff
+
+On macOS or Linux, keep `PSX_CHD` and `PSX_BIOS` set as in the
+[opt-in BIOS tests](#opt-in-bios-tests). Set `PSX_M3U` to the absolute path
+of a supported playlist with at least two entries. The export test exercises
+tray control during boot. To also replay an in-game handoff, set:
+
+- `PSX_HANDOFF_RECORDING`: a single-pad `.rfr` recorded against that playlist.
+  The recording identifies the M3U bytes, not its members. Verify the disc
+  hashes separately and keep the playlist order intact. Next to `route.rfr`
+  supply `route.ram.b3`: one raw 32-byte BLAKE3 digest of the reference's
+  full 2 MiB system RAM after each frame, starting with frame 1. No header.
+  Record these with a reference host that performs the same disc commands,
+  after watching the handoff and checking reference repeatability. Ordinary
+  Lab recordings do not contain tray events or produce this sidecar.
+- `PSX_OPEN_AFTER`: number of frames to complete before opening the tray at
+  the prompt. The test selects the second playlist entry 120 frames later.
+  Use a recording of at least 2,000 frames with at least 200 after eject.
+
+```sh
+cargo test --release --locked -p retroflux-psx-libretro -- --ignored
+```
+
+The test cross-loads native and export states before eject, with the tray
+open, during spin-up, after spin-up and near the end. Each branch replays
+four frames twice. It also compares system RAM on every forward step with
+Beetle so that a stalled or mistimed swap cannot pass on adapter agreement
+alone. Keep both files private.
+
+### Final Fantasy VII probe
+
+Use the US release in **disc 2, disc 1** order. Starting New Game from
+physical disc 2 requests disc 1 without a save. Use the [NTSC preset](../suites/gameplay/presets/ntsc.json),
+`--single-pad` and explicitly disable all four `beetle_psx_patch_scus94163_`
+options (`fastio`, `fps`, `opt`, `xram`). These are reference options for
+this probe only. Beetle `0e58788` maps both discs to the same patch set.
+With Fast I/O enabled, `scus94163_xram_writes` changes system RAM at
+`0x115bc` on frame 893. Leaving P2 connected also changes the guest's
+controller poll. Neither configuration represents the stock machine.
+
+For the separate reference comparison, use Beetle's disk interface to eject,
+then select zero-based index 1 and close the tray. On the candidate send
+`retroflux_psx_disc=open` and then `2` at the same boundaries. This needs
+a host probe: the regular Lab suite runner does not schedule disc events.
+
+In the watched run, the game displayed “Please insert DISC 1” at frame
+5,100. We opened the tray after that frame and closed it after 5,220.
+By 5,820 the opening star field was visible. Two reference runs and the
+candidate matched on video, audio, AV, system RAM and save RAM through
+all 5,820 frames. The offline test below reuses the reference RAM trace
+and compares both adapters. Delaying eject by 100 frames as a negative
+control failed the RAM check at frame 5,101.
+
+With the private bundle installed and `PSX_CHD` and `PSX_BIOS` set:
+
+```sh
+shasum -a 256 -c suites/gameplay/probes/ff7-handoff.sha256 &&
+PSX_M3U="$PWD/.retroflux/handoff/set.m3u" \
+PSX_HANDOFF_RECORDING="$PWD/.retroflux/handoff/swap.rfr" \
+PSX_OPEN_AFTER=5100 cargo test --release --locked -p retroflux-psx-libretro -- --ignored
+```
+
 ## Stock Wipeout replay
 
 Run the dedicated [acceptance case](../suites/gameplay/README.md#frozen-coverage)
@@ -84,7 +146,8 @@ video, stereo output and AV on each step, then branches twice at frame 921
 (during a CD DMA transfer on the Crash pilot), halfway through the recording
 and four frames before the end. Each branch compares four steps of output,
 full continuation state and card bytes with uninterrupted execution.
-Neither test compares against Beetle PSX.
+Neither test compares against Beetle PSX. For multi-disc replay, see
+[Disc handoff](#disc-handoff).
 
 The lower-level [system tests](../src/system.rs) instead read the BIOS from
 `firmware/scph5501.bin` in the workspace, **not** `PSX_BIOS`. The RAM test

@@ -121,7 +121,8 @@ same images in the same order and restore the tray, selection and motor timer.
 The menu shows the last **command**, not the drive state. After restore, the
 core reports a differing drive state on hosts that support messages. Select
 `status` to check the drive without moving the tray, then choose the desired
-command again. The stock replay suite does not exercise an in-game disc change.
+command again. A separate [Final Fantasy VII probe](docs/quality.md#final-fantasy-vii-probe)
+matched Beetle through an in-game disc change. It is not part of stock acceptance.
 
 ## Playtesting and diagnosing load failures
 
