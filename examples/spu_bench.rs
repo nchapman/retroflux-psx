@@ -14,7 +14,7 @@ fn cd_windows_match_the_pre_dsp_digest() {
     main();
 }
 
-fn main() {
+fn windows(mut submit: impl FnMut(&mut Spu, Instant)) {
     let mut spu = Spu::default();
     // Set master and asymmetric CD gains, unmute and route CD to dry mix.
     for (offset, value) in [
@@ -27,22 +27,34 @@ fn main() {
         spu.write(0x1f80_1c00 + offset, value);
     }
     let mut level = 1_i16;
-    let mut frame = Vec::with_capacity(PAIRS);
-    let mut times = [0_u128; WINDOWS];
-    let mut hash = blake3::Hasher::new();
-    for elapsed in &mut times {
+    for _ in 0..WINDOWS {
         let start = Instant::now();
         spu.advance_with_cd(PAIRS as u32 * CYCLES_PER_SAMPLE, || {
             level = level.wrapping_add(673);
             [level, level.rotate_left(5)]
         });
-        spu.drain_frame(&mut frame);
-        *elapsed = start.elapsed().as_nanos();
-        assert_eq!(frame.len(), PAIRS);
-        for sample in frame.iter().flatten() {
-            hash.update(&sample.to_le_bytes());
-        }
+        submit(&mut spu, start);
     }
+}
+
+fn main() {
+    let mut times = Vec::with_capacity(WINDOWS);
+    windows(|spu, start| {
+        spu.drain_batch(|pairs| {
+            std::hint::black_box(pairs);
+        });
+        times.push(start.elapsed().as_nanos());
+    });
+    // Verify the same workload separately so hashing isn't timed as submission.
+    let mut hash = blake3::Hasher::new();
+    windows(|spu, _| {
+        spu.drain_batch(|pairs| {
+            assert_eq!(pairs.len(), PAIRS);
+            for sample in pairs.iter().flatten() {
+                hash.update(&sample.to_le_bytes());
+            }
+        });
+    });
     times.sort_unstable();
     let elapsed_ns: u128 = times.iter().sum();
     let digest = hash.finalize().to_string();

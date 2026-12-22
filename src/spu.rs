@@ -229,12 +229,17 @@ impl Spu {
         self.output.drain(self.output.len())
     }
 
+    /// Submit all pending pairs in order as one borrowed batch, even if empty.
+    /// A failed submission consumes the batch too.
+    pub fn drain_batch<T>(&mut self, write: impl FnOnce(&[[i16; 2]]) -> T) -> T {
+        self.output.drain_batch(write)
+    }
+
     /// Replace the previous frame with all pending pairs in chronological order.
     /// Reuse the destination's capacity. An empty drain clears the destination.
     pub fn drain_frame(&mut self, frame: &mut Vec<[i16; 2]>) {
         frame.clear();
-        self.output
-            .drain_batch(|pairs| frame.extend_from_slice(pairs));
+        self.drain_batch(|pairs| frame.extend_from_slice(pairs));
     }
 
     fn mask(&self, index: usize) -> u32 {
