@@ -217,21 +217,35 @@ fn draw(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local
     }
 }
 
-// Native x and y in VRAM, offset in `screen`, and scaled width.
+// Native x and y in VRAM, offset in `out`, and scaled width.
 @group(1) @binding(0) var<storage, read> lines: array<vec4u>;
-@group(1) @binding(1) var<storage, read_write> screen: array<u32>;
+@group(1) @binding(1) var<storage, read_write> out: array<u32>;
 
-// Row y of all lines' scaled rows, 64 columns to a workgroup.
-@compute @workgroup_size(64)
-fn scan(@builtin(global_invocation_id) id: vec3u) {
+// Where a pixel of a line is on the surface and in `out`. Row y counts all
+// lines' scaled rows.
+fn line_pixel(id: vec2u) -> vec2u {
     let line = lines[id.y >> SHIFT];
-    if id.x >= line.w {
-        return;
-    }
     let sub = id.y & ((1u << SHIFT) - 1u);
     let stride = 1024u << SHIFT;
     let x = ((line.x << SHIFT) + id.x) & (stride - 1u);
-    let p = surface[((line.y << SHIFT) + sub) * stride + x];
-    screen[line.z + sub * line.w + id.x] =
-        ((p & 31u) << 19u) | ((p & 0x3e0u) << 6u) | ((p & 0x7c00u) >> 7u);
+    return vec2u(((line.y << SHIFT) + sub) * stride + x, line.z + sub * line.w + id.x);
+}
+
+// Convert displayed lines.
+@compute @workgroup_size(64)
+fn scan(@builtin(global_invocation_id) id: vec3u) {
+    if id.x < lines[id.y >> SHIFT].w {
+        let at = line_pixel(id.xy);
+        let p = surface[at.x];
+        out[at.y] = ((p & 31u) << 19u) | ((p & 0x3e0u) << 6u) | ((p & 0x7c00u) >> 7u);
+    }
+}
+
+// Keep lines that are about to be copied.
+@compute @workgroup_size(64)
+fn keep(@builtin(global_invocation_id) id: vec3u) {
+    if id.x < lines[id.y >> SHIFT].w {
+        let at = line_pixel(id.xy);
+        out[at.y] = surface[at.x];
+    }
 }

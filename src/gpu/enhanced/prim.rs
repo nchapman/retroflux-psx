@@ -72,10 +72,6 @@ pub(in crate::gpu) struct Texture {
     pub raw: bool,
     pub perspective: Option<Perspective>,
     /// First and last U, then V, that any pixel can sample.
-    #[cfg_attr(
-        not(feature = "hardware"),
-        expect(dead_code, reason = "only the GPU uploads textures")
-    )]
     pub reach: [[i32; 2]; 2],
 }
 

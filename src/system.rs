@@ -1309,9 +1309,9 @@ mod tests {
             (Geometry::Precise, [21, 11]),
             (Geometry::Perspective, [21, 11]),
         ] {
-            let (system, state) = run(settings(geometry));
+            let (mut system, state) = run(settings(geometry));
             assert!(state == stock, "{geometry:?}");
-            let gpu = &system.bus.devices.gpu;
+            let gpu = &mut system.bus.devices.gpu;
             let [x, y] = corner;
             assert_eq!(gpu.scaled(x, y), 0x7fff, "{geometry:?}");
             assert_eq!(gpu.scaled(x - 1, y), 0, "{geometry:?}");

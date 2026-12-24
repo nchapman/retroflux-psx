@@ -44,7 +44,7 @@ These core options need a reload, and stock graphics are the default. They
 change only the picture: game logic, sound, saves and save states stay those
 of the console.
 
-- **Internal resolution** draws at 2× or 4×.
+- **Internal resolution** draws at 2× or 4×, on up to four extra threads.
 - **Geometry correction** steadies wobbling polygons (`vertices`) and also
   straightens warped textures (`textures`). It works at 1× too.
 - **Deinterlacing** is on for enhanced pictures. It shows 480i games as whole

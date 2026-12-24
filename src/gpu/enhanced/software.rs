@@ -1,4 +1,5 @@
 //! CPU renderer for resolved draws, and the reference for every other one.
+//! Several can share the work, each drawing its own rows; see lanes.rs.
 //!
 //! Pixels are drawn in vectors of eight at multiples of eight columns. Lanes
 //! outside a primitive hold texel zero, which is transparent.
@@ -7,17 +8,23 @@ use super::prim::{Attribute, Perspective, Prim, TILE, Texture};
 use super::{Copy, Rect};
 use bytemuck::cast;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use wide::{f32x8, i16x8, i32x8, u16x8, u32x8};
 
 const LANES: usize = 8;
+/// Native rows in a row that share an owner. Fewer would spread work more
+/// evenly, but split more draws.
+const BAND: usize = 8;
 
 // Constant vectors are made in `const` blocks. Otherwise Apple targets fill
 // them at run time through a library call.
-/// VRAM at `1 << shift` subpixels per native pixel on each axis.
-#[derive(Clone)]
+/// VRAM at `1 << shift` subpixels per native pixel on each axis, or an equal
+/// share of its rows.
 pub(in crate::gpu) struct Software {
-    pub shift: u32,
-    pub pixels: Vec<u16>,
+    shift: u32,
+    index: usize,
+    count: usize,
+    pixels: Vec<u16>,
     dither: [DitherRow; 4],
 }
 
@@ -40,17 +47,17 @@ fn dither_row(shift: u32, y: usize) -> DitherRow {
 
 /// What textures read: native VRAM before the draw and the latched palette.
 #[derive(Clone, Copy)]
-pub(in crate::gpu) struct Source<'a> {
-    pub vram: &'a [u16],
+pub(in crate::gpu) struct Texels<'a> {
+    pub vram: &'a [AtomicU16],
     pub palette: &'a [u16; 256],
 }
 
-impl Source<'_> {
+impl Texels<'_> {
     #[inline(always)]
-    fn texels<const DEPTH: u32>(self, t: &Texture, [u, v]: [u32x8; 2]) -> u16x8 {
+    fn fetch<const DEPTH: u32>(self, t: &Texture, [u, v]: [u32x8; 2]) -> u16x8 {
         // One page of VRAM bounds every read.
         const WORDS: usize = 1024 * 512;
-        let vram: &[u16; WORDS] = self.vram.first_chunk().unwrap();
+        let vram: &[AtomicU16; WORDS] = self.vram.first_chunk().unwrap();
         let window = |value: u32x8, bits: u32| {
             let mask = (bits & 31) << 3;
             (value & u32x8::splat(255 & !mask)) | u32x8::splat((bits >> 7) & mask)
@@ -61,7 +68,7 @@ impl Source<'_> {
         let at = ((v << 10_u32) | (x & const { u32x8::splat(1023) })).to_array();
         let u = u.to_array();
         u16x8::from_array(std::array::from_fn(|i| {
-            let word = vram[at[i] as usize % WORDS];
+            let word = vram[at[i] as usize % WORDS].load(Relaxed);
             match DEPTH {
                 0 => self.palette[usize::from(word >> ((u[i] & 3) * 4) & 15)],
                 1 => self.palette[usize::from(word >> ((u[i] & 1) * 8) & 255)],
@@ -251,75 +258,120 @@ fn write(paint: Paint, dst: &mut [u16; LANES], texels: u16x8, mut pixels: u16x8)
     *dst = keep.select(back, pixels).to_array();
 }
 
+fn write_copy(target: &mut [u16], source: &[u16], copy: &Copy) {
+    for (target, &pixel) in target.iter_mut().zip(source) {
+        if *target & copy.check == 0 {
+            *target = pixel | copy.force;
+        }
+    }
+}
+
 impl Software {
-    pub fn new(shift: u32) -> Self {
+    /// The share of VRAM that belongs to one of `count` owners.
+    pub fn new(shift: u32, index: usize, count: usize) -> Self {
+        let bands = (512 / BAND).div_ceil(count);
         Self {
             shift,
-            pixels: vec![0; (1024 * 512) << (2 * shift)],
+            index,
+            count,
+            pixels: vec![0; (1024 * BAND * bands) << (2 * shift)],
             dither: std::array::from_fn(|y| dither_row(shift, y)),
         }
     }
 
-    /// One scaled row of VRAM.
-    pub fn row(&self, y: usize) -> &[u16] {
-        let stride = 1024 << self.shift;
-        &self.pixels[y * stride..][..stride]
+    /// Which of `count` owners has a native row.
+    pub fn owner(row: usize, count: usize) -> usize {
+        row / BAND % count
     }
 
-    fn row_mut(&mut self, y: usize) -> &mut [u16] {
-        let stride = 1024 << self.shift;
-        &mut self.pixels[y * stride..][..stride]
+    pub fn owns(&self, row: usize) -> bool {
+        Self::owner(row, self.count) == self.index
+    }
+
+    /// Position of a native row that is present here.
+    fn at(&self, row: usize) -> usize {
+        let local = row / BAND / self.count * BAND + row % BAND;
+        (local * 1024) << (2 * self.shift)
+    }
+
+    /// All scaled pixels of a native row, one scaled row after another.
+    pub fn native_row(&self, row: usize) -> &[u16] {
+        &self.pixels[self.at(row)..][..1024 << (2 * self.shift)]
+    }
+
+    fn native_row_mut(&mut self, row: usize) -> &mut [u16] {
+        let at = self.at(row);
+        &mut self.pixels[at..][..1024 << (2 * self.shift)]
     }
 
     /// Replace a rectangle with replicated native pixels.
-    pub fn seed(&mut self, vram: &[u16], [x, y, w, h]: Rect) {
+    pub fn seed(&mut self, vram: &[AtomicU16], [x, y, w, h]: Rect) {
         let shift = self.shift;
         let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
         let stride = 1024 << shift;
+        let columns = x << shift..(x + w) << shift;
         for native in y..y + h {
-            let first = native << shift;
-            let row = &mut self.row_mut(first)[x << shift..][..w << shift];
+            if !self.owns(native) {
+                continue;
+            }
             let source = &vram[native * 1024 + x..][..w];
-            for (block, &pixel) in row.chunks_exact_mut(1 << shift).zip(source) {
-                block.fill(pixel);
+            let rows = self.native_row_mut(native);
+            let first = rows[columns.clone()].chunks_exact_mut(1 << shift);
+            for (block, pixel) in first.zip(source) {
+                block.fill(pixel.load(Relaxed));
             }
-            let start = first * stride + (x << shift);
             for sub in 1..1 << shift {
-                self.pixels
-                    .copy_within(start..start + (w << shift), start + sub * stride);
+                rows.copy_within(columns.clone(), sub * stride + columns.start);
             }
         }
     }
 
-    /// Move a rectangle whose source and destination do not interfere.
-    pub fn copy(&mut self, copy: Copy) {
+    fn copied_rows(&self, copy: &Copy) -> impl Iterator<Item = [usize; 2]> + use<> {
+        let (index, count) = (self.index, self.count);
+        let [from, to] = [copy.from[1], copy.to[1]];
+        (0..copy.size[1])
+            .map(move |y| [from + y, to + y].map(|row| row as usize & 511))
+            .filter(move |&[_, to]| Self::owner(to, count) == index)
+    }
+
+    /// Read what a copy writes to the rows that are present here.
+    pub fn fetch<'a>(&self, copy: &Copy, row: impl Fn(usize) -> &'a [u16], pixels: &mut Vec<u16>) {
+        let stride = 1024 << self.shift;
+        let start = (copy.from[0] as usize & 1023) << self.shift;
+        let width = (copy.size[0] as usize) << self.shift;
+        pixels.clear();
+        for [from, _] in self.copied_rows(copy) {
+            for source in row(from).chunks_exact(stride) {
+                let tail = &source[start..];
+                let first = width.min(tail.len());
+                pixels.extend_from_slice(&tail[..first]);
+                pixels.extend_from_slice(&source[..width - first]);
+            }
+        }
+    }
+
+    /// Write what [`Self::fetch`] has read.
+    pub fn store(&mut self, copy: &Copy, pixels: &[u16]) {
         let shift = self.shift;
-        let Copy {
-            from,
-            to,
-            size: [w, h],
-            force,
-            check,
-        } = copy;
-        let mut row = vec![0; (w as usize) << shift];
-        let columns = (1024 << shift) - 1;
-        let rows = (512 << shift) - 1;
-        for y in 0..(h as usize) << shift {
-            let source = self.row((((from[1] as usize) << shift) + y) & rows);
-            for (x, pixel) in row.iter_mut().enumerate() {
-                *pixel = source[(((from[0] as usize) << shift) + x) & columns];
-            }
-            let target = self.row_mut((((to[1] as usize) << shift) + y) & rows);
-            for (x, &pixel) in row.iter().enumerate() {
-                let dst = &mut target[(((to[0] as usize) << shift) + x) & columns];
-                if *dst & check == 0 {
-                    *dst = pixel | force;
-                }
+        let stride = 1024 << shift;
+        let start = (copy.to[0] as usize & 1023) << shift;
+        let width = (copy.size[0] as usize) << shift;
+        let first = width.min(stride - start);
+        let mut pixels = pixels.chunks_exact(width);
+        for [_, to] in self.copied_rows(copy) {
+            for (target, source) in self
+                .native_row_mut(to)
+                .chunks_exact_mut(stride)
+                .zip(&mut pixels)
+            {
+                let (left, right) = source.split_at(first);
+                write_copy(&mut target[start..], left, copy);
+                write_copy(target, right, copy);
             }
         }
     }
 
-    pub fn draw(&mut self, prim: &Prim, source: Source<'_>) {
+    pub fn draw(&mut self, prim: &Prim, source: Texels<'_>) {
         let Some(texture) = &prim.texture else {
             return self.shaded(prim);
         };
@@ -330,7 +382,7 @@ impl Software {
         }
     }
 
-    fn textured<const DEPTH: u32>(&mut self, prim: &Prim, t: &Texture, source: Source<'_>) {
+    fn textured<const DEPTH: u32>(&mut self, prim: &Prim, t: &Texture, source: Texels<'_>) {
         // Neutral light leaves texels as they are.
         let neutral = !prim.paint.dither && prim.flat() == Some([128; 3]);
         if t.raw || neutral {
@@ -344,13 +396,13 @@ impl Software {
         &mut self,
         prim: &Prim,
         t: &Texture,
-        source: Source<'_>,
+        source: Texels<'_>,
     ) {
         if let Some(p) = &t.perspective {
             let mut uv = Corrected::new(p);
             self.rows(prim, |line, row, xs| {
                 uv.row(line.y);
-                line.textured::<RAW>(row, xs, |x| source.texels::<DEPTH>(t, uv.block(x)));
+                line.textured::<RAW>(row, xs, |x| source.fetch::<DEPTH>(t, uv.block(x)));
             });
         } else {
             let shift = if prim.native_uv { self.shift } else { 0 };
@@ -358,7 +410,7 @@ impl Software {
             self.rows(prim, |line, row, xs| {
                 uv.iter_mut().for_each(|ramp| ramp.row(line.y));
                 line.textured::<RAW>(row, xs, |x| {
-                    source.texels::<DEPTH>(t, [uv[0].block(x), uv[1].block(x)])
+                    source.fetch::<DEPTH>(t, [uv[0].block(x), uv[1].block(x)])
                 });
             });
         }
@@ -391,17 +443,25 @@ impl Software {
     fn rows(&mut self, prim: &Prim, mut draw: impl FnMut(&Line, &mut [u16], Range<i32>)) {
         let shift = self.shift;
         let stride = 1024 << shift;
+        let bands = [prim.bounds[1], prim.bounds[3] - 1].map(|y| (y >> shift) as usize / BAND);
+        if !(bands[0]..=bands[1])
+            .take(self.count)
+            .any(|band| self.owns(band * BAND))
+        {
+            return;
+        }
         let mut line = Line::new(prim, shift);
         for (y, [start, end]) in prim.rows() {
             let native = y >> shift;
-            if start >= end || prim.skip == Some(native as u32 & 1) {
+            if start >= end || prim.skip == Some(native as u32 & 1) || !self.owns(native as usize) {
                 continue;
             }
             line.row(y);
             if prim.paint.dither {
                 line.dither = &self.dither[native as usize & 3];
             }
-            let row = &mut self.pixels[y as usize * stride..][..stride];
+            let at = self.at(native as usize) + (y as usize & ((1 << shift) - 1)) * stride;
+            let row = &mut self.pixels[at..][..stride];
             draw(&line, row, start..end);
         }
     }

@@ -114,7 +114,9 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
 - [`software.rs`](src/gpu/enhanced/software.rs) and
   [`hardware.rs`](src/gpu/enhanced/hardware.rs) draw the same
   [primitives](src/gpu/enhanced/prim.rs) in integer math and must agree on
-  every pixel. The GPU one collects a frame, bins it into tiles and runs a
+  every pixel. [`lanes.rs`](src/gpu/enhanced/lanes.rs) spreads the software one
+  over up to four threads, each with its own rows, while the console continues.
+  The number of threads never changes a pixel. The GPU one collects a frame, bins it into tiles and runs a
   compute shader. Emulated state never waits for it; only the finished
   picture is read back. A GPU error switches to software for good.
 

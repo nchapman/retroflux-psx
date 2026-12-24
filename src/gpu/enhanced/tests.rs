@@ -54,16 +54,17 @@ fn video_scale_follows_the_resolution_through_reset_and_restore() {
     }
 }
 
-fn scaled(gpu: &Gpu, x: usize, y: usize) -> u16 {
+fn scaled(gpu: &mut Gpu, x: usize, y: usize) -> u16 {
     gpu.scaled(x, y)
 }
 
 /// The console's picture survives as the top-left subpixel of every pixel.
-fn assert_contains_native(gpu: &Gpu, context: &str) {
+fn assert_contains_native(gpu: &mut Gpu, context: &str) {
     let shift = gpu.enhanced.as_ref().unwrap().shift();
-    let surface = gpu.enhanced.as_ref().unwrap().software();
+    let surface = gpu.enhanced.as_mut().unwrap().pixels();
     for (y, native) in gpu.vram.as_chunks::<1024>().0.iter().enumerate() {
-        let row = surface.row(y << shift).iter().step_by(1 << shift);
+        let row = &surface[y << (10 + 2 * shift)..][..1024 << shift];
+        let row = row.iter().step_by(1 << shift);
         let differs = row.zip(native).position(|(a, b)| a != b);
         assert_eq!(differs, None, "{context}: first column of row {y}");
     }
@@ -172,7 +173,7 @@ fn every_scale_contains_the_native_picture_exactly() {
             for _ in 0..40 {
                 random_command(&mut r, &mut gpu);
             }
-            assert_contains_native(&gpu, &format!("scale {}, round {round}", 1 << shift));
+            assert_contains_native(&mut gpu, &format!("scale {}, round {round}", 1 << shift));
         }
     }
 }
@@ -204,7 +205,7 @@ fn diagonal_edges_gain_subpixels() {
     let mut gpu = enhanced(2);
     send(&mut gpu, &[0xe400_0000 | 1023 | (511 << 10)]);
     send(&mut gpu, &[0x20ff_ffff, 0, 8, 8 << 16]);
-    let width = |y: usize| (0..64).filter(|&x| scaled(&gpu, x, y) != 0).count();
+    let width = |y: usize| (0..64).filter(|&x| scaled(&mut gpu, x, y) != 0).count();
     assert_eq!(
         (0..32).map(width).collect::<Vec<_>>(),
         (0..32).map(|y| 32 - y).collect::<Vec<_>>()
@@ -245,14 +246,14 @@ fn unscaled_sprites_keep_whole_texels_however_they_are_drawn() {
             for x in 0..64 {
                 let native = gpu.vram[(y / 4) * 1024 + x / 4];
                 assert_ne!(native, 0);
-                assert_eq!(scaled(&gpu, x, y), native, "({x}, {y})");
+                assert_eq!(scaled(&mut gpu, x, y), native, "({x}, {y})");
             }
         }
     }
 }
 
 /// Every pixel's block repeats its native pixel.
-fn assert_replicates_native(gpu: &Gpu, context: &str) {
+fn assert_replicates_native(gpu: &mut Gpu, context: &str) {
     let shift = gpu.enhanced.as_ref().unwrap().shift();
     for y in 0..512 << shift {
         for x in 0..1024 << shift {
@@ -287,7 +288,7 @@ fn fills_rectangles_and_lines_keep_the_shape_of_native_pixels() {
         send(&mut gpu, &[0x5000_00ff, 0x0064_0064, 0x00ff_8000, end]);
         send(&mut gpu, &[0x5220_ff00, end, 0x00ff_0040, 0x0064_0064]);
     }
-    assert_replicates_native(&gpu, "axis-aligned draws");
+    assert_replicates_native(&mut gpu, "axis-aligned draws");
 }
 
 #[test]
@@ -301,10 +302,8 @@ fn scaled_pixels_match_the_reviewed_reference() {
             random_command(&mut r, &mut gpu);
         }
         let mut hash = blake3::Hasher::new();
-        for y in 0..512 << shift {
-            let row = gpu.enhanced.as_ref().unwrap().software().row(y);
-            let bytes: Vec<_> = row.iter().flat_map(|p| p.to_le_bytes()).collect();
-            hash.update(&bytes);
+        for pixel in gpu.enhanced.as_mut().unwrap().pixels() {
+            hash.update(&pixel.to_le_bytes());
         }
         assert_eq!(&hash.finalize().to_hex()[..16], expected);
     }
@@ -319,11 +318,11 @@ fn overwritten_textures_are_sampled_fresh() {
     send(&mut gpu, &sprite);
     send(&mut gpu, &[0x0200_ff00, 640, 0x0010_0010]);
     send(&mut gpu, &sprite);
-    assert_eq!((gpu.vram[0], scaled(&gpu, 0, 0)), (0x001f, 0x03e0));
+    assert_eq!((gpu.vram[0], scaled(&mut gpu, 0, 0)), (0x001f, 0x03e0));
     // Once the program invalidates the cache, both agree.
     send(&mut gpu, &[0x0100_0000]);
     send(&mut gpu, &sprite);
-    assert_eq!((gpu.vram[0], scaled(&gpu, 0, 0)), (0x03e0, 0x03e0));
+    assert_eq!((gpu.vram[0], scaled(&mut gpu, 0, 0)), (0x03e0, 0x03e0));
 }
 
 #[test]
@@ -337,18 +336,18 @@ fn copies_carry_detail_unless_they_overlap_themselves() {
     );
     for y in 0..16 {
         for x in 0..16 {
-            let copy = scaled(&gpu, (2040 + x) & 2047, (1016 + y) & 1023);
-            assert_eq!(copy, scaled(&gpu, 128 + x, y));
+            let copy = scaled(&mut gpu, (2040 + x) & 2047, (1016 + y) & 1023);
+            assert_eq!(copy, scaled(&mut gpu, 128 + x, y));
         }
     }
     // Reading ahead of the writes, up or left, cannot lose detail either.
-    let before = scaled(&gpu, 128, 1);
-    assert_ne!(scaled(&gpu, 143, 0), scaled(&gpu, 143, 1));
+    let before = scaled(&mut gpu, 128, 1);
+    assert_ne!(scaled(&mut gpu, 143, 0), scaled(&mut gpu, 143, 1));
     send(&mut gpu, &[0x8000_0000, 64, 63, 8 | (8 << 16)]);
-    assert_eq!(scaled(&gpu, 126, 1), before);
-    assert_ne!(scaled(&gpu, 141, 0), scaled(&gpu, 141, 1));
+    assert_eq!(scaled(&mut gpu, 126, 1), before);
+    assert_ne!(scaled(&mut gpu, 141, 0), scaled(&mut gpu, 141, 1));
     send(&mut gpu, &[0x8000_0000, 63, 64, 8 | (8 << 16)]);
-    assert_contains_native(&gpu, "overlap");
+    assert_contains_native(&mut gpu, "overlap");
 }
 
 fn present(gpu: &mut Gpu) {
@@ -371,6 +370,63 @@ fn assert_frame_contains_native(gpu: &Gpu, shift: u32) {
                 "({x}, {y})"
             );
         }
+    }
+}
+
+fn upload(r: &mut Random, gpu: &mut Gpu, pixels: u32) {
+    let (x, y) = (r.below(1024), r.below(512));
+    send(gpu, &[0xa000_0000, x | (y << 16), 32 | (pixels / 32) << 16]);
+    (0..pixels / 2).for_each(|_| send(gpu, &[r.next()]));
+}
+
+#[test]
+fn any_number_of_threads_draws_the_same_picture() {
+    let picture = |threads: usize| {
+        let mut gpu = Gpu::default();
+        gpu.enhance_picture(Settings {
+            shift: 1,
+            geometry: Geometry::Perspective,
+            deinterlace: true,
+            ..Settings::default()
+        });
+        gpu.enhanced.as_mut().unwrap().set_threads(threads);
+        let mut r = Random(2024);
+        fill_noise(&mut r, &mut gpu);
+        let mut frames = blake3::Hasher::new();
+        for mode in [1, 0x27, 0x11, 0x21, 0x27, 0x40] {
+            gpu.write(GP1, 0x0300_0000);
+            gpu.write(GP1, 0x0800_0000 | mode);
+            for _ in 0..3 {
+                gpu.write(GP1, 0x0500_0000 | r.below(1024) | (r.below(512) << 10));
+                for i in 0..40 {
+                    // Overlapping copies, draws into textures and uploads.
+                    random_command_within(&mut r, &mut gpu, 1023);
+                    if i % 4 == 0 {
+                        upload(&mut r, &mut gpu, 32 * 32);
+                    }
+                    gpu.advance(u64::from(r.below(8000)));
+                }
+                // Show one that is not finished, and then finish it.
+                let sent = r.below(64 * 200);
+                send(
+                    &mut gpu,
+                    &[0xa000_0000, r.below(512 << 16), 200 << 16 | 128],
+                );
+                (0..sent).for_each(|_| send(&mut gpu, &[r.next()]));
+                present(&mut gpu);
+                (sent..64 * 200).for_each(|_| send(&mut gpu, &[r.next()]));
+                let (pixels, width, height) = gpu.enhanced_frame();
+                assert_eq!(pixels.len(), width * height);
+                for pixel in pixels {
+                    frames.update(&pixel.to_le_bytes());
+                }
+            }
+        }
+        (gpu.enhanced.as_mut().unwrap().pixels(), frames.finalize())
+    };
+    let expected = picture(0);
+    for threads in [1, 2, 3, 8] {
+        assert!(picture(threads) == expected, "{threads} threads");
     }
 }
 
@@ -529,7 +585,7 @@ fn unfinished_uploads_are_displayed_and_survive_an_abort() {
     present(&mut gpu);
     assert_frame_contains_native(&gpu, 1);
     gpu.write(GP1, 0x0100_0000);
-    assert_contains_native(&gpu, "abort");
+    assert_contains_native(&mut gpu, "abort");
 }
 
 #[test]
@@ -548,12 +604,12 @@ fn restore_and_reset_rebuild_the_picture_from_the_console() {
     gpu.adopt(decode(&saved).unwrap());
     assert!(bytes(&gpu) == saved);
     assert!(gpu.frame().0 == frame);
-    assert_contains_native(&gpu, "restored");
+    assert_contains_native(&mut gpu, "restored");
     assert_frame_contains_native(&gpu, 1);
     present(&mut gpu);
     assert_frame_contains_native(&gpu, 1);
     gpu.reset();
-    assert_contains_native(&gpu, "reset");
+    assert_contains_native(&mut gpu, "reset");
     assert_frame_contains_native(&gpu, 1);
 }
 
@@ -585,9 +641,9 @@ fn precise_corners_move_edges_by_subpixels() {
     }
     let left = 4 * 110 + 2;
     let top = 4 * 60 + 1;
-    assert_eq!(scaled(&gpu, left, top), 0x7fff);
-    assert_eq!(scaled(&gpu, left - 1, top), 0);
-    assert_eq!(scaled(&gpu, left, top - 1), 0);
+    assert_eq!(scaled(&mut gpu, left, top), 0x7fff);
+    assert_eq!(scaled(&mut gpu, left - 1, top), 0);
+    assert_eq!(scaled(&mut gpu, left, top - 1), 0);
     assert_eq!(gpu.vram[60 * 1024 + 110], 0x7fff);
 }
 
@@ -600,10 +656,13 @@ fn both_halves_of_a_quad_share_their_precise_edge() {
     }
     for y in 42..361 {
         for x in 42..363 {
-            assert_eq!(scaled(&gpu, x, y), 0x7fff, "({x}, {y})");
+            assert_eq!(scaled(&mut gpu, x, y), 0x7fff, "({x}, {y})");
         }
     }
-    assert_eq!([scaled(&gpu, 41, 100), scaled(&gpu, 363, 100)], [0; 2]);
+    assert_eq!(
+        [scaled(&mut gpu, 41, 100), scaled(&mut gpu, 363, 100)],
+        [0; 2]
+    );
 }
 
 /// Texel halfway along the top of a triangle whose right corner is 4 times
@@ -613,6 +672,8 @@ fn halfway(geometry: Geometry, far: f64) -> u16 {
     for (i, texel) in gpu.vram.iter_mut().enumerate() {
         *texel = (i % 1024).saturating_sub(640) as u16;
     }
+    let enhanced = gpu.enhanced.as_mut().unwrap();
+    enhanced.touch([0, 0, 1024, 512]);
     send(&mut gpu, &[0x2580_8080]);
     send_vertex(&mut gpu, 0., 0., 100.);
     send(&mut gpu, &[0]);
@@ -620,7 +681,7 @@ fn halfway(geometry: Geometry, far: f64) -> u16 {
     send(&mut gpu, &[0x010a_0000 | 128]);
     send_vertex(&mut gpu, 0., 128., 100.);
     send(&mut gpu, &[0]);
-    scaled(&gpu, 128, 0)
+    scaled(&mut gpu, 128, 0)
 }
 
 #[test]
@@ -653,8 +714,8 @@ fn restored_commands_do_not_inherit_precise_corners() {
         },
     ));
     send(&mut gpu, &[0x000a_0032, 0x0032_000a]);
-    assert_contains_native(&gpu, "restored command");
-    assert_eq!(scaled(&gpu, 20, 20), 0x7fff);
+    assert_contains_native(&mut gpu, "restored command");
+    assert_eq!(scaled(&mut gpu, 20, 20), 0x7fff);
 }
 
 #[test]
@@ -674,8 +735,8 @@ fn a_restored_quad_finishes_with_the_corners_of_its_first_half() {
         },
     ));
     send(&mut gpu, &[0x0032_0032]);
-    assert_contains_native(&gpu, "restored quad");
-    assert_eq!(scaled(&gpu, 80, 80), 0x7fff);
+    assert_contains_native(&mut gpu, "restored quad");
+    assert_eq!(scaled(&mut gpu, 80, 80), 0x7fff);
 }
 
 #[test]
@@ -863,6 +924,44 @@ mod hardware {
 
     #[test]
     #[ignore = "requires a physical GPU"]
+    fn both_renderers_make_the_largest_copies() {
+        for shift in 1..=3 {
+            let mut gpus = pair(shift, Geometry::Console);
+            run(&mut gpus, 9, |r, gpu| {
+                fill_noise(r, gpu);
+                // More rows than one batch holds, from one half to the other.
+                for i in 0..5 {
+                    send(
+                        gpu,
+                        &[
+                            0x8000_0000,
+                            0x0007_0009 + i,
+                            0x0107_0000 + 16 * i,
+                            0x0100_0010,
+                        ],
+                    );
+                }
+                for i in 0..3 {
+                    send(
+                        gpu,
+                        &[0x8000_0000, 0x0007_0009 + i, 0x0107_0203, 0x0100_0000],
+                    );
+                }
+            });
+            assert_same_surface(&mut gpus, "copies of one half");
+            run(&mut gpus, 10, |_, gpu| {
+                // Everything onto itself, which only sets the mask.
+                send(
+                    gpu,
+                    &[0xe600_0001, 0x8000_0000, 0x0007_0009, 0x0007_0009, 0],
+                );
+            });
+            assert_same_surface(&mut gpus, "a copy of everything");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
     fn both_renderers_present_the_same_frames() {
         for shift in 1..=3 {
             // 320x240, 640x480i, 368x240 and 24-bit video.
@@ -926,11 +1025,11 @@ mod hardware {
             present(&mut gpu);
             assert!(!gpu.hardware_rendering());
             assert_eq!(gpu.enhanced.as_ref().unwrap().shift(), after);
-            assert_contains_native(&gpu, "handed over");
+            assert_contains_native(&mut gpu, "handed over");
             assert_frame_contains_native(&gpu, after);
             random_command(&mut r, &mut gpu);
             present(&mut gpu);
-            assert_contains_native(&gpu, "continued");
+            assert_contains_native(&mut gpu, "continued");
             assert_frame_contains_native(&gpu, after);
         }
     }

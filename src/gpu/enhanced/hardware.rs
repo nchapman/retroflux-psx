@@ -5,8 +5,9 @@
 //! overwrite: a texture whose native VRAM has changed, or scaled pixels that
 //! are to be copied or displayed. The console never waits for any of this;
 //! only the finished picture is read back, once per presented frame.
-use super::prim::{Prim, TILE, Texture};
-use super::{Copy, Rect, Source, unwrap};
+use super::cells::{Cells, texture_cells};
+use super::prim::{Prim, TILE};
+use super::{Copy, Rect, Source, Woven, unwrap};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -24,40 +25,6 @@ const SCREEN_PIXELS: usize = 700 * 512;
 const MAX_LINES: usize = 512;
 const NONE: u32 = u32::MAX;
 const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 16x16 blocks of native VRAM, a bit per column in each row.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Cells([u64; 32]);
-
-impl Cells {
-    const ALL: Self = Self([u64::MAX; 32]);
-
-    fn new(rect: Rect) -> Self {
-        let mut cells = Self::default();
-        for [x, y, w, h] in unwrap(rect) {
-            let columns = (x + w - 1) / 16 - x / 16 + 1;
-            let mask = (u64::MAX >> (64 - columns)) << (x / 16);
-            for row in &mut cells.0[(y / 16) as usize..=((y + h - 1) / 16) as usize] {
-                *row |= mask;
-            }
-        }
-        cells
-    }
-
-    fn and(self, other: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
-    }
-
-    fn overlaps(self, other: Self) -> bool {
-        self.and(other) != Self::default()
-    }
-
-    fn insert(&mut self, other: Self) {
-        for (row, more) in self.0.iter_mut().zip(other.0) {
-            *row |= more;
-        }
-    }
-}
 
 // Keep in step with hardware.wgsl.
 mod kind {
@@ -179,16 +146,7 @@ fn encode(prim: &Prim, palette: u32) -> Record {
     r
 }
 
-// Every block of native VRAM that a texture can sample.
-fn texture_cells(t: &Texture) -> Cells {
-    let [[u0, u1], [v0, v1]] = t.reach;
-    let words = 2 - t.depth();
-    let (x0, x1) = (u0 >> words, u1 >> words);
-    let page = [(t.mode & 15) as i32 * 64, (t.mode & 16) as i32 * 16];
-    Cells::new([page[0] + x0, page[1] + v0, x1 - x0 + 1, v1 - v0 + 1])
-}
-
-/// Work for one submission: snapshots and scanout of the surface as it is,
+/// Work for one submission: copies and scanout of the surface as it is,
 /// then draws on top.
 struct Batch {
     prims: Vec<Record>,
@@ -206,8 +164,8 @@ struct Batch {
     /// console draws the other.
     reads: Cells,
     writes: [Cells; 2],
-    /// Surface offset, scratch offset and length of rows that copies read.
-    snapshots: Vec<[u64; 3]>,
+    /// Lines that copies read: native x and y, scratch offset, scaled width.
+    kept: Vec<[u32; 4]>,
     scratch: usize,
     lines: Vec<[u32; 4]>,
 }
@@ -224,14 +182,14 @@ impl Batch {
             palette: 0..0,
             reads: Cells::default(),
             writes: Default::default(),
-            snapshots: Vec::new(),
+            kept: Vec::new(),
             scratch: 0,
             lines: Vec::new(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.prims.is_empty() && self.snapshots.is_empty() && self.lines.is_empty()
+        self.prims.is_empty() && self.kept.is_empty() && self.lines.is_empty()
     }
 
     fn clear(&mut self) {
@@ -245,7 +203,7 @@ impl Batch {
         self.palette = 0..0;
         self.reads = Cells::default();
         self.writes = Default::default();
-        self.snapshots.clear();
+        self.kept.clear();
         self.scratch = 0;
         self.lines.clear();
     }
@@ -424,6 +382,7 @@ impl Hardware {
         if self.batch.writes.iter().any(|w| w.overlaps(cells))
             || self.batch.prims.len() + 4 > MAX_PRIMS
             || self.batch.links.len() > MAX_LINKS / 2
+            || self.batch.kept.len() + h as usize > MAX_LINES
             || self.batch.scratch + area > self.gpu.scratch_pixels()
         {
             self.flush();
@@ -434,18 +393,14 @@ impl Hardware {
         let stride = (w as usize) << shift;
         let wrap = |axis: usize, v: i32| v & [1023, 511][axis];
         let [fx, fy] = [0, 1].map(|i| wrap(i, copy.from[i]));
-        for [x, y, pw, ph] in unwrap(source) {
-            // Where this piece starts within the rectangle.
-            let (dx, dy) = ((x - fx) & 1023, (y - fy) & 511);
-            for row in 0..(ph as usize) << shift {
-                let from =
-                    ((((y as usize) << shift) + row) << (10 + shift)) + ((x as usize) << shift);
-                let to =
-                    base + (((dy as usize) << shift) + row) * stride + ((dx as usize) << shift);
-                self.batch
-                    .snapshots
-                    .push([from, to, (pw as usize) << shift].map(|v| 4 * v as u64));
-            }
+        for row in 0..h {
+            let to = base + ((row as usize) << shift) * stride;
+            self.batch.kept.push([
+                fx as u32,
+                wrap(1, fy + row) as u32,
+                to as u32,
+                stride as u32,
+            ]);
         }
         let flags = kind::COPY | mask_flags(copy.force, copy.check);
         let [tx, ty] = [0, 1].map(|i| wrap(i, copy.to[i]));
@@ -464,13 +419,7 @@ impl Hardware {
     }
 
     /// Display a line's visible columns from the surface as it is now.
-    pub fn scan(
-        &mut self,
-        y: usize,
-        columns: Range<usize>,
-        [vx, vy]: [usize; 2],
-        woven: &mut [u32],
-    ) {
+    pub fn scan(&mut self, y: usize, columns: Range<usize>, [vx, vy]: [usize; 2], woven: &Woven) {
         let shift = self.shift;
         let width = columns.len() << shift;
         let area = width << shift;
@@ -511,7 +460,7 @@ impl Hardware {
     }
 
     /// Wait for all displayed lines and put them where they belong.
-    pub fn collect(&mut self, woven: &mut [u32]) {
+    pub fn collect(&mut self, woven: &Woven) {
         self.flush();
         let words = std::mem::take(&mut self.screen);
         let shift = self.shift;
@@ -525,8 +474,8 @@ impl Hardware {
             gpu.read([&gpu.screen, &gpu.staging], words, |pixels| {
                 for p in &pending {
                     let width = p.columns.len();
-                    for sub in 0..1 << shift {
-                        let row = &mut woven[((p.y << shift) + sub) * stride..][..stride];
+                    let mut rows = woven.row(p.y);
+                    for (sub, row) in rows.chunks_exact_mut(stride).enumerate() {
                         row[p.columns.clone()]
                             .copy_from_slice(&pixels[p.offset + sub * width..][..width]);
                         row[..p.cleared].fill(0);
@@ -652,11 +601,43 @@ fn limits(shift: u32) -> wgpu::Limits {
     }
 }
 
+/// Copies lines out of the surface.
+struct Reader {
+    pipeline: wgpu::ComputePipeline,
+    lines: wgpu::Buffer,
+    groups: [wgpu::BindGroup; 2],
+}
+
+impl Reader {
+    fn new(
+        device: &wgpu::Device,
+        pipeline: wgpu::ComputePipeline,
+        surface: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+    ) -> Self {
+        let lines = storage(device, MAX_LINES * 4, Usage::COPY_DST);
+        let groups = [
+            bind(device, &pipeline, 0, &[surface]),
+            bind(device, &pipeline, 1, &[&lines, out]),
+        ];
+        Self {
+            pipeline,
+            lines,
+            groups,
+        }
+    }
+
+    fn redirect(&mut self, device: &wgpu::Device, out: &wgpu::Buffer) {
+        self.groups[1] = bind(device, &self.pipeline, 1, &[&self.lines, out]);
+    }
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     draw: wgpu::ComputePipeline,
-    scan: wgpu::ComputePipeline,
+    scan: Reader,
+    keep: Reader,
     surface: wgpu::Buffer,
     vram: wgpu::Buffer,
     prims: wgpu::Buffer,
@@ -664,12 +645,10 @@ struct Gpu {
     tiles: wgpu::Buffer,
     palettes: wgpu::Buffer,
     scratch: wgpu::Buffer,
-    lines: wgpu::Buffer,
     screen: wgpu::Buffer,
     /// Where the CPU reads `screen`.
     staging: wgpu::Buffer,
     draw_group: wgpu::BindGroup,
-    scan_groups: [wgpu::BindGroup; 2],
     /// The first error. Nothing after it can be trusted.
     failed: Arc<OnceLock<String>>,
 }
@@ -770,6 +749,7 @@ impl Gpu {
         let module = device.create_shader_module(wgpu::include_wgsl!("hardware.wgsl"));
         let draw = pipeline(&device, &module, "draw", shift);
         let scan = pipeline(&device, &module, "scan", shift);
+        let keep = pipeline(&device, &module, "keep", shift);
 
         let pixels = |native: usize| native << (2 * shift);
         let surface = storage(&device, pixels(1024 * 512), Usage::COPY_SRC);
@@ -782,16 +762,13 @@ impl Gpu {
         let links = storage(&device, MAX_LINKS * size_of::<Link>() / 4, Usage::COPY_DST);
         let tiles = storage(&device, pixels(1024), Usage::COPY_DST);
         let palettes = storage(&device, MAX_PALETTE_WORDS, Usage::COPY_DST);
-        let scratch = storage(&device, pixels(128 * 128), Usage::COPY_DST);
-        let lines = storage(&device, MAX_LINES * 4, Usage::COPY_DST);
+        let scratch = storage(&device, pixels(128 * 128), Usage::empty());
         let screen = storage(&device, pixels(SCREEN_PIXELS), Usage::COPY_SRC);
         let staging = staging(&device, pixels(SCREEN_PIXELS));
         let inputs = [&surface, &vram, &prims, &links, &tiles, &palettes, &scratch];
         let draw_group = bind(&device, &draw, 0, &inputs);
-        let scan_groups = [
-            bind(&device, &scan, 0, &[&surface]),
-            bind(&device, &scan, 1, &[&lines, &screen]),
-        ];
+        let scan = Reader::new(&device, scan, &surface, &screen);
+        let keep = Reader::new(&device, keep, &surface, &scratch);
         // Creation errors arrive no later than this.
         device.poll(wgpu::PollType::Poll)?;
         if let Some(error) = failed.get() {
@@ -802,6 +779,7 @@ impl Gpu {
             queue,
             draw,
             scan,
+            keep,
             surface,
             vram,
             prims,
@@ -809,11 +787,9 @@ impl Gpu {
             tiles,
             palettes,
             scratch,
-            lines,
             screen,
             staging,
             draw_group,
-            scan_groups,
             failed,
         })
     }
@@ -831,7 +807,8 @@ impl Gpu {
         if pixels <= self.scratch_pixels() {
             return;
         }
-        self.scratch = storage(&self.device, pixels.next_power_of_two(), Usage::COPY_DST);
+        self.scratch = storage(&self.device, pixels.next_power_of_two(), Usage::empty());
+        self.keep.redirect(&self.device, &self.scratch);
         let inputs = [
             &self.surface,
             &self.vram,
@@ -851,17 +828,16 @@ impl Gpu {
 
     fn submit(&self, batch: &Batch, shift: u32) -> Outcome<()> {
         let mut commands = self.device.create_command_encoder(&Default::default());
-        for &[from, to, bytes] in &batch.snapshots {
-            commands.copy_buffer_to_buffer(&self.surface, from, &self.scratch, to, bytes);
-        }
         let write = |buffer, bytes| self.queue.write_buffer(buffer, 0, bytes);
         let mut pass = commands.begin_compute_pass(&Default::default());
-        if let Some(width) = batch.lines.iter().map(|line| line[3]).max() {
-            write(&self.lines, bytemuck::cast_slice(&batch.lines));
-            pass.set_pipeline(&self.scan);
-            pass.set_bind_group(0, &self.scan_groups[0], &[]);
-            pass.set_bind_group(1, &self.scan_groups[1], &[]);
-            pass.dispatch_workgroups(width.div_ceil(64), (batch.lines.len() as u32) << shift, 1);
+        for (reader, lines) in [(&self.keep, &batch.kept), (&self.scan, &batch.lines)] {
+            if let Some(width) = lines.iter().map(|line| line[3]).max() {
+                write(&reader.lines, bytemuck::cast_slice(lines));
+                pass.set_pipeline(&reader.pipeline);
+                pass.set_bind_group(0, &reader.groups[0], &[]);
+                pass.set_bind_group(1, &reader.groups[1], &[]);
+                pass.dispatch_workgroups(width.div_ceil(64), (lines.len() as u32) << shift, 1);
+            }
         }
         if !batch.tiles.is_empty() {
             write(&self.prims, bytemuck::cast_slice(&batch.prims));

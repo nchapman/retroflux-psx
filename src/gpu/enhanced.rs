@@ -16,8 +16,10 @@
 //! Policies for scaling 2D, dithering and deinterlacing follow Beetle PSX
 //! 0e58788 (gpu_polygon.c, gpu_uv_phase.h, gpu.c, gpu_common.h, gpu_update.h),
 //! GPL-2.0-or-later; see NOTICE-Beetle.
+mod cells;
 #[cfg(feature = "hardware")]
 mod hardware;
+mod lanes;
 pub(super) mod prim;
 mod software;
 #[cfg(test)]
@@ -25,14 +27,21 @@ mod tests;
 mod vertices;
 
 use super::display::{MAX_ROWS, STRIDE};
+use lanes::Lanes;
 use prim::Prim;
-use software::Software;
-pub(super) use software::Source;
 use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
 pub(super) use vertices::Vertices;
 
 /// Left, top, width, height in native pixels, without wrapping.
 type Rect = [i32; 4];
+
+/// What textures read: native VRAM before the draw and the latched palette.
+#[derive(Clone, Copy)]
+pub(super) struct Source<'a> {
+    pub vram: &'a [u16],
+    pub palette: &'a [u16; 256],
+}
 
 /// GP0(80) between rectangles that may wrap around VRAM.
 #[derive(Clone, Copy)]
@@ -94,17 +103,20 @@ pub(crate) const MAX_SOFTWARE_SHIFT: u32 = 2;
 
 /// Scaled VRAM and whoever draws it.
 enum Surface {
-    Software(Box<Software>),
+    Software(Box<Lanes>),
     #[cfg(feature = "hardware")]
     Hardware(Box<hardware::Hardware>),
 }
 
 impl Surface {
-    fn new(shift: u32, hardware: bool) -> Self {
+    /// Also returns where it shows lines.
+    fn new(shift: u32, hardware: bool) -> (Self, Woven) {
         #[cfg(feature = "hardware")]
         if hardware {
             match hardware::Hardware::new(shift) {
-                Ok(renderer) => return Self::Hardware(Box::new(renderer)),
+                Ok(renderer) => {
+                    return (Self::Hardware(Box::new(renderer)), Woven::new(shift));
+                }
                 Err(e) => eprintln!("PSX: drawing in software, without the GPU: {e}"),
             }
         }
@@ -113,7 +125,9 @@ impl Surface {
         } else {
             shift
         };
-        Self::Software(Box::new(Software::new(shift)))
+        let woven = Woven::new(shift);
+        let lanes = Lanes::new(shift, &woven, lanes::default_threads());
+        (Self::Software(Box::new(lanes)), woven)
     }
 
     fn shift(&self) -> u32 {
@@ -148,6 +162,71 @@ pub(super) enum LineSource {
     Video,
 }
 
+/// Rows of the display's surface, which keeps what a field does not replace.
+/// Whoever draws can also write them.
+#[derive(Clone)]
+struct Woven {
+    shift: u32,
+    rows: Arc<[Mutex<Vec<u32>>]>,
+}
+
+impl Woven {
+    fn new(shift: u32) -> Self {
+        let row = || Mutex::new(vec![0; STRIDE << (2 * shift)]);
+        Self {
+            shift,
+            rows: std::iter::repeat_with(row).take(MAX_ROWS).collect(),
+        }
+    }
+
+    /// Scaled rows of a native one.
+    fn row(&self, y: usize) -> MutexGuard<'_, Vec<u32>> {
+        self.rows[y].lock().unwrap()
+    }
+
+    fn clear(&self, rows: usize, columns: usize) {
+        for y in 0..rows {
+            for row in self.row(y).chunks_exact_mut(STRIDE << self.shift) {
+                row[..columns << self.shift].fill(0);
+            }
+        }
+    }
+
+    /// Display a line. `vram` has the scaled rows that it shows, if they are
+    /// at hand. `native` has the line's own pixels.
+    fn show(&self, line: &Line, vram: Option<&[u16]>, native: &[u32]) {
+        let shift = self.shift;
+        let visible = line.visible.start << shift..line.visible.end << shift;
+        let mut rows = self.row(line.y);
+        for (sub, row) in rows.chunks_exact_mut(STRIDE << shift).enumerate() {
+            let row = &mut row[..line.width << shift];
+            row[..visible.start].fill(0);
+            row[visible.end..].fill(0);
+            let row = &mut row[visible.clone()];
+            match line.source {
+                LineSource::Blank => row.fill(0),
+                LineSource::Vram { x, .. } => {
+                    let Some(vram) = vram else { continue };
+                    let source = &vram[(sub << shift) * 1024..][..1024 << shift];
+                    let tail = &source[x << shift..];
+                    let (first, wrapped) = row.split_at_mut(tail.len().min(row.len()));
+                    for (out, input) in [(first, tail), (wrapped, source)] {
+                        for (pixel, &word) in out.iter_mut().zip(input) {
+                            *pixel = rgb888(word);
+                        }
+                    }
+                }
+                LineSource::Video => {
+                    let native = &native[line.visible.clone()];
+                    for (block, &pixel) in row.chunks_exact_mut(1 << shift).zip(native) {
+                        block.fill(pixel);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Enhanced {
     pub geometry: Geometry,
     pub deinterlace: bool,
@@ -156,7 +235,7 @@ pub(super) struct Enhanced {
     // Lines of both fields to read when the frame is complete.
     deferred: Vec<Line>,
     // Mirrors of the display's woven surface and its last presentation.
-    woven: Vec<u32>,
+    woven: Woven,
     published: Vec<u32>,
     published_width: usize,
 }
@@ -178,16 +257,14 @@ fn unwrap([x, y, w, h]: Rect) -> impl Iterator<Item = Rect> {
 
 impl Enhanced {
     pub fn new(settings: Settings) -> Self {
-        let surface = Surface::new(settings.shift, settings.hardware);
-        // May be less than requested.
-        let shift = surface.shift();
+        let (surface, woven) = Surface::new(settings.shift, settings.hardware);
         Self {
             geometry: settings.geometry,
             deinterlace: settings.deinterlace,
             vertices: Vertices::new(settings.geometry, 0),
             surface,
             deferred: Vec::new(),
-            woven: vec![0; (STRIDE * MAX_ROWS) << (2 * shift)],
+            woven,
             published: Vec::new(),
             published_width: 0,
         }
@@ -217,13 +294,18 @@ impl Enhanced {
         let reason = self.failure().unwrap_or("unknown error");
         eprintln!("PSX: continuing in software, because the GPU failed: {reason}");
         let shift = self.shift().min(MAX_SOFTWARE_SHIFT);
-        self.surface = Surface::Software(Box::new(Software::new(shift)));
+        self.woven = Woven::new(shift);
+        self.surface = Surface::Software(Box::new(Lanes::new(
+            shift,
+            &self.woven,
+            lanes::default_threads(),
+        )));
     }
 
     /// The console is about to change native pixels, or has.
     pub fn touch(&mut self, rect: Rect) {
         match &mut self.surface {
-            Surface::Software(_) => _ = rect,
+            Surface::Software(s) => s.touch(rect),
             #[cfg(feature = "hardware")]
             Surface::Hardware(h) => h.touch(rect),
         }
@@ -286,9 +368,13 @@ impl Enhanced {
         }
         self.deferred.clear();
         self.seed(vram, [0, 0, 1024, 512]);
+        self.finish();
         let shift = self.shift();
-        self.woven.clear();
-        magnify(woven, STRIDE, shift, &mut self.woven);
+        for (y, row) in woven.as_chunks::<STRIDE>().0.iter().enumerate() {
+            let mut rows = self.woven.row(y);
+            rows.clear();
+            magnify(row, STRIDE, shift, &mut rows);
+        }
         let (pixels, width) = published;
         self.published.clear();
         magnify(pixels, width, shift, &mut self.published);
@@ -338,79 +424,54 @@ impl Enhanced {
     }
 
     fn show(&mut self, line: &Line, native: &[u32]) {
-        let shift = self.shift();
-        let stride = STRIDE << shift;
-        let visible = line.visible.start << shift..line.visible.end << shift;
-        #[cfg(feature = "hardware")]
-        if let Surface::Hardware(h) = &mut self.surface {
-            match line.source {
-                LineSource::Vram { x, y } => {
-                    h.scan(line.y, line.visible.clone(), [x, y], &mut self.woven);
-                }
-                _ => h.supersede(line.y),
-            }
-        }
-        for sub in 0..1 << shift {
-            let row = &mut self.woven[((line.y << shift) + sub) * stride..][..line.width << shift];
-            row[..visible.start].fill(0);
-            row[visible.end..].fill(0);
-            let row = &mut row[visible.clone()];
-            match line.source {
-                LineSource::Blank => row.fill(0),
-                LineSource::Vram { x, y } => {
-                    // A GPU delivers the line by the next presentation.
-                    #[cfg_attr(
-                        not(feature = "hardware"),
-                        expect(irrefutable_let_patterns, reason = "the only surface")
-                    )]
-                    let Surface::Software(surface) = &self.surface else {
-                        continue;
-                    };
-                    let source = surface.row((y << shift) + sub);
-                    let tail = &source[x << shift..];
-                    let (first, wrapped) = row.split_at_mut(tail.len().min(row.len()));
-                    for (out, input) in [(first, tail), (wrapped, source)] {
-                        for (pixel, &word) in out.iter_mut().zip(input) {
-                            *pixel = rgb888(word);
-                        }
+        match &mut self.surface {
+            Surface::Software(s) => s.show(line, native),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => {
+                match line.source {
+                    LineSource::Vram { x, y } => {
+                        h.scan(line.y, line.visible.clone(), [x, y], &self.woven);
                     }
+                    _ => h.supersede(line.y),
                 }
-                LineSource::Video => {
-                    let native = &native[line.visible.clone()];
-                    for (block, &pixel) in row.chunks_exact_mut(1 << shift).zip(native) {
-                        block.fill(pixel);
-                    }
-                }
+                // The GPU delivers the line by the next presentation.
+                self.woven.show(line, None, native);
             }
         }
     }
 
     /// Mirror the columns that the display clears at the top of a field.
     pub fn clear(&mut self, rows: usize, columns: usize) {
-        let shift = self.shift();
-        let stride = STRIDE << shift;
-        for row in self.woven.chunks_exact_mut(stride).take(rows << shift) {
-            row[..columns << shift].fill(0);
+        match &mut self.surface {
+            Surface::Software(s) => s.clear(rows, columns),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => {
+                self.woven.clear(rows, columns);
+                h.clear(rows, columns);
+            }
         }
-        #[cfg(feature = "hardware")]
-        if let Surface::Hardware(h) = &mut self.surface {
-            h.clear(rows, columns);
+    }
+
+    /// Wait until the woven rows are up to date.
+    fn finish(&mut self) {
+        match &mut self.surface {
+            Surface::Software(s) => s.finish(),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.collect(&self.woven),
         }
     }
 
     pub fn publish(&mut self, x: usize, width: usize, height: usize) {
-        let shift = self.shift();
-        let stride = STRIDE << shift;
         self.vertices.next_frame();
-        #[cfg(feature = "hardware")]
-        if let Surface::Hardware(h) = &mut self.surface {
-            h.collect(&mut self.woven);
-        }
+        self.finish();
+        let shift = self.shift();
         self.published_width = width << shift;
         self.published.clear();
-        for row in self.woven.chunks_exact(stride).take(height << shift) {
-            self.published
-                .extend_from_slice(&row[x << shift..(x + width) << shift]);
+        for y in 0..height {
+            for row in self.woven.row(y).chunks_exact(STRIDE << shift) {
+                self.published
+                    .extend_from_slice(&row[x << shift..(x + width) << shift]);
+            }
         }
     }
 
@@ -442,25 +503,30 @@ impl Enhanced {
         }
     }
 
-    #[cfg(feature = "hardware")]
+    /// Everything drawn so far.
     pub fn pixels(&mut self) -> Vec<u16> {
         match &mut self.surface {
-            Surface::Software(s) => s.pixels.clone(),
+            Surface::Software(s) => s.pixels(),
             #[cfg(feature = "hardware")]
             Surface::Hardware(h) => h.pixels(),
         }
     }
 
-    pub fn pixel(&self, x: usize, y: usize) -> u16 {
-        self.software().row(y)[x]
-    }
-
-    fn software(&self) -> &Software {
+    pub fn pixel(&mut self, x: usize, y: usize) -> u16 {
+        self.finish();
+        let shift = self.shift();
+        let sub = y & ((1 << shift) - 1);
         match &self.surface {
-            Surface::Software(s) => s,
+            Surface::Software(s) => s.native_row(y >> shift)[((sub * 1024) << shift) + x],
             #[cfg(feature = "hardware")]
             Surface::Hardware(_) => panic!("read all pixels at once"),
         }
+    }
+
+    /// Draw on this many threads, or on the caller's.
+    pub fn set_threads(&mut self, threads: usize) {
+        let shift = self.shift();
+        self.surface = Surface::Software(Box::new(Lanes::new(shift, &self.woven, threads)));
     }
 }
 

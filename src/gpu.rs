@@ -103,8 +103,8 @@ impl Gpu {
     }
 
     #[cfg(test)]
-    pub(crate) fn scaled(&self, x: usize, y: usize) -> u16 {
-        self.enhanced.as_ref().unwrap().pixel(x, y)
+    pub(crate) fn scaled(&mut self, x: usize, y: usize) -> u16 {
+        self.enhanced.as_mut().unwrap().pixel(x, y)
     }
 
     /// Enhanced picture dimensions relative to the console's.
