@@ -10,8 +10,8 @@
 //! The approach is PGXP's, by iCatButler (2016), as maintained in Beetle PSX
 //! 0e58788 `pgxp/`; GPL-2.0-or-later, see NOTICE-Beetle. The copies followed
 //! are those of its "memory only" mode, without its cache of positions, and
-//! from its "memory + CPU" mode the moves between registers and the shifts
-//! that make room for flags.
+//! from its "memory + CPU" mode the moves between registers and the shifts and
+//! masks that make room for flags.
 
 /// Unrounded screen position and view depth.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,6 +26,9 @@ pub struct Precise {
 
 // A coordinate that was not copied along with the other one.
 const MISSING: f32 = f32::INFINITY;
+
+// The bits of a packed vertex that the GPU reads.
+const POSITION: u32 = 0x07ff_07ff;
 
 /// A vertex as it left the GTE, or a lone coordinate in the low half of a
 /// word. Zero depth marks an empty tag.
@@ -90,6 +93,18 @@ impl Tag {
     fn unshifted(self, by: u32) -> Self {
         if u32::from(self.shift) == by {
             Self { shift: 0, ..self }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// After bits that the GPU ignores have changed.
+    fn flagged(self, word: u32) -> Self {
+        if self.shift == 0 {
+            Self {
+                packed: word,
+                ..self
+            }
         } else {
             Self::default()
         }
@@ -176,6 +191,10 @@ pub enum Move {
     StoreOther(u32),
     /// Move from CPU register `.0` to `.1`.
     Copy(Source, usize),
+    /// AND of two CPU registers into a third.
+    And(Source, Source, usize),
+    /// OR of two CPU registers into a third.
+    Or(Source, Source, usize),
     /// SLL of CPU register `.0` into `.1` by `.2` bits.
     ShiftLeft(Source, usize, u32),
     /// SRA of CPU register `.0` into `.1` by `.2` bits.
@@ -262,6 +281,10 @@ impl Tracker {
                 self.set(to, Tag::default());
                 None
             }
+            Move::And(a, b, to) | Move::Or(a, b, to) if !self.holds(a) && !self.holds(b) => {
+                self.set(to, Tag::default());
+                None
+            }
             _ => self.follow_vertex(step),
         }
     }
@@ -284,6 +307,14 @@ impl Tracker {
                 self.store(address, self.memory(address).with_half(high, from, value));
             }
             Move::Copy(from, to) => self.set(to, self.register(from)),
+            Move::And(a, b, to) => {
+                let keeps = |mask: Source| mask.value & POSITION == POSITION;
+                self.set(to, self.masked(a, b, keeps, a.value & b.value));
+            }
+            Move::Or(a, b, to) => {
+                let keeps = |mask: Source| mask.value & POSITION == 0;
+                self.set(to, self.masked(a, b, keeps, a.value | b.value));
+            }
             Move::ShiftLeft(from, to, by) => {
                 self.set(to, self.register(from).shifted(by, from.value));
             }
@@ -313,6 +344,28 @@ impl Tracker {
     #[inline]
     fn tagged(&self, address: u32) -> bool {
         slot(address).is_some_and(|i| self.tagged[i / 64] >> (i % 64) & 1 != 0)
+    }
+
+    // Programs keep flags in the bits of a vertex that the GPU ignores. A mask
+    // that `keeps` the others leaves it the same vertex.
+    fn masked(&self, a: Source, b: Source, keeps: impl Fn(Source) -> bool, word: u32) -> Tag {
+        // Below a shifted vertex, there is room for any flags.
+        for tag in [self.register(a), self.register(b)] {
+            if tag.shift != 0 && tag.matches(word) {
+                return tag;
+            }
+        }
+        let from = match (keeps(a), keeps(b)) {
+            (_, true) if self.holds(a) => a,
+            (true, _) => b,
+            _ => return Tag::default(),
+        };
+        let tag = self.register(from);
+        if from.value == word {
+            tag
+        } else {
+            tag.flagged(word)
+        }
     }
 
     /// Whether the source could have a tag.
@@ -514,6 +567,58 @@ mod tests {
         assert_eq!(back((word << 5) + 32, 5), None);
         // Bits that fell off the top are gone for good.
         assert_eq!(tag.shifted(15, word), Tag::default());
+    }
+
+    #[test]
+    fn a_shifted_vertex_survives_flags_from_a_register() {
+        let shifted = WORD << 5;
+        let mut tracker = Tracker::default();
+        tracker.project(tag());
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.follow(Move::ShiftLeft(cpu(8, WORD), 8, 5));
+        tracker.follow(Move::Or(cpu(8, shifted), cpu(9, 0x13), 8));
+        tracker.follow(Move::And(cpu(9, !0x12), cpu(8, shifted | 0x13), 10));
+        let mut stored = |register, value, word| {
+            tracker.follow(Move::ShiftRight(cpu(register, value), 11, 5));
+            let tag = tracker.follow(Move::Store(cpu(11, word), GP0)).unwrap();
+            tag.vertex(word)
+        };
+        assert_eq!(stored(8, shifted | 0x13, WORD), tag().vertex(WORD));
+        assert_eq!(stored(10, shifted | 1, WORD), tag().vertex(WORD));
+        // Flags that reach into the vertex change it.
+        tracker.follow(Move::Or(cpu(8, shifted | 0x13), cpu(9, 0x20), 8));
+        let word = WORD | 1;
+        tracker.follow(Move::ShiftRight(cpu(8, word << 5 | 0x13), 11, 5));
+        let stored = tracker.follow(Move::Store(cpu(11, word), GP0));
+        assert_eq!(stored, Some(Tag::default()));
+    }
+
+    #[test]
+    fn a_vertex_survives_flags_in_bits_the_gpu_ignores() {
+        const FLAGS: u32 = 0x4000_4000;
+        let vertex = tag().vertex(WORD);
+        let combine = |step: fn(Source, Source, usize) -> Move, a: u32, b: u32, word: u32| {
+            let mut tracker = Tracker::default();
+            tracker.project(tag());
+            tracker.follow(Move::FromGte(14, 8));
+            tracker.follow(step(cpu(8, a), cpu(9, b), 10));
+            let left = tracker.follow(Move::Store(cpu(10, word), GP0)).unwrap();
+            tracker.follow(step(cpu(9, b), cpu(8, a), 10));
+            let right = tracker.follow(Move::Store(cpu(10, word), GP0)).unwrap();
+            assert_eq!(left, right);
+            left.vertex(word)
+        };
+        assert_eq!(combine(Move::Or, WORD, FLAGS, WORD | FLAGS), vertex);
+        assert_eq!(combine(Move::Or, WORD, 0, WORD), vertex);
+        assert_eq!(combine(Move::And, WORD, !FLAGS, WORD & !FLAGS), vertex);
+        // Masks that could move the vertex, even if they do not move this one.
+        for mask in [1, 0x400, 1 << 16, 0x400 << 16] {
+            assert_eq!(combine(Move::Or, WORD, mask, WORD | mask), None);
+            assert_eq!(combine(Move::And, WORD, !mask, WORD & !mask), None);
+        }
+        // The register has changed since.
+        let other = WORD + 1;
+        assert_eq!(combine(Move::Or, other, FLAGS, other | FLAGS), None);
     }
 
     #[test]

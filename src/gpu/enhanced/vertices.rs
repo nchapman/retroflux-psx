@@ -11,6 +11,8 @@ pub(in crate::gpu) struct Vertices {
     // shares with its second.
     packet: [Option<Precise>; 9],
     shared: [Option<Precise>; 2],
+    /// Whether every corner of the polygon is known so far.
+    pub whole: bool,
 }
 
 impl Vertices {
@@ -21,6 +23,7 @@ impl Vertices {
             queue: vec![None; queued].into(),
             packet: Default::default(),
             shared: Default::default(),
+            whole: false,
         }
     }
 
@@ -44,6 +47,7 @@ impl Vertices {
         if second {
             corners[..2].copy_from_slice(&self.shared);
         }
+        self.whole = (!second || self.whole) && corners.iter().all(Option::is_some);
         self.shared = [corners[1], corners[2]];
         corners
     }

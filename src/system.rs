@@ -1279,7 +1279,11 @@ mod tests {
             0,
             0x0140_5821, // addu t3, t2, zero
             0x000b_6025, // or t4, zero, t3
-            0x000c_6140, // sll t4, t4, 5
+            0x3c0d_4000, // lui t5, 0x4000
+            0x018d_7025, // or t6, t4, t5
+            0x01a0_6827, // nor t5, t5, zero
+            0x01cd_7824, // and t7, t6, t5
+            0x000f_6140, // sll t4, t7, 5
             0x358c_0013, // ori t4, t4, 0x13
             0x000c_6143, // sra t4, t4, 5
             0xac0c_1010, // sw t4, 0x1010(zero)

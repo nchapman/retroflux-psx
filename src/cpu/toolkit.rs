@@ -94,16 +94,23 @@ impl Cpu {
                 }
                 let rd = (word >> 11 & 31) as usize;
                 let shift = word >> 6 & 31;
-                // ADDU and OR with $zero are how programs copy a register.
+                // ADDU and OR with $zero are how programs copy a register. AND
+                // and OR can also change flags beside a vertex.
                 if B::TRACKS_VERTICES {
                     match word & 63 {
                         0x00 if shift != 0 => {
                             bus.follow_vertex(Move::ShiftLeft(self.source(rt), rd, shift));
                         }
+                        0x24 => {
+                            bus.follow_vertex(Move::And(self.source(rs), self.source(rt), rd));
+                        }
+                        0x25 => {
+                            bus.follow_vertex(Move::Or(self.source(rs), self.source(rt), rd));
+                        }
                         0x03 if shift != 0 => {
                             bus.follow_vertex(Move::ShiftRight(self.source(rt), rd, shift));
                         }
-                        0x21 | 0x25 if rs == 0 || rt == 0 => {
+                        0x21 if rs == 0 || rt == 0 => {
                             bus.follow_vertex(Move::Copy(self.source(rs | rt), rd));
                         }
                         _ => {}

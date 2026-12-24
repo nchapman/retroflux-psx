@@ -246,13 +246,19 @@ impl Target<'_> {
         };
         let ([x0, x1], [y0, y1]) = (axis(0), axis(1));
         let bounds = self.clip([x0, y0, x1, y1])?;
-        let precise = corners.iter().any(|c| c.precise.is_some());
         let gradient = Gradient::new(points, area);
         let perspective = if self.perspective && op & 4 != 0 {
             perspective(&gradient, corners)
         } else {
             None
         };
+        // Without a depth to follow, corners that are on whole pixels anyway
+        // draw as the console's do. That keeps sprites sharp.
+        let precise = corners.iter().any(|c| {
+            let [x, y] = [c.vertex.x, c.vertex.y].map(f64::from);
+            c.precise
+                .is_some_and(|p| perspective.is_some() || p.x != x || p.y != y)
+        });
         // Raw textures ignore RGB, and depth replaces linear UV.
         let first = if op & 5 == 5 { 3 } else { 0 };
         let uv = op & 4 != 0 && perspective.is_none();

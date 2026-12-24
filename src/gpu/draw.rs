@@ -2,7 +2,7 @@
 mod raster;
 
 use super::enhanced::{
-    Geometry, Source,
+    Geometry, Held, Source,
     prim::{Corner, Prim, Target, triangle_area},
 };
 use super::{Gpu, Pending};
@@ -130,7 +130,8 @@ impl Gpu {
             drawing: &self.drawing,
             skip: skip.filter(|_| !enhanced.deinterlace),
             shift: enhanced.shift(),
-            perspective: enhanced.geometry == Geometry::Perspective,
+            // Mapping one half of a quad differently would tear its texture.
+            perspective: enhanced.geometry == Geometry::Perspective && enhanced.vertices.whole,
         };
         if let Some(prim) = resolve(&target) {
             let source = Source {
@@ -357,6 +358,9 @@ impl Gpu {
             self.pending = Pending::Quad(op, [vertices[1], vertices[2]]);
         }
         let precise = self.precise_corners(positions, second);
+        if second {
+            self.enhance_held();
+        }
         self.triangle(op, vertices, precise);
     }
 
@@ -376,6 +380,41 @@ impl Gpu {
         })
     }
 
+    // Hold a quad's first half if its texture could follow depth, because that
+    // takes all four corners. The console draws its own half meanwhile. That
+    // shows if the quad's texture is itself, or if the display gets to where
+    // it is being drawn: the enhanced half is then late, as on a slower GPU.
+    fn enhance_triangle(&mut self, op: u8, corners: [Corner; 3]) {
+        let first = matches!(self.pending, Pending::Quad(..));
+        let mut held = None;
+        self.enhance(
+            || triangle_area(corners.map(|c| c.vertex)),
+            |target| {
+                if first && op & 4 != 0 && target.perspective {
+                    let skip = target.skip;
+                    held = Some(Held { op, corners, skip });
+                    return None;
+                }
+                target.triangle(op, corners)
+            },
+        );
+        if let Some(e) = &mut self.enhanced {
+            e.held = held;
+        }
+    }
+
+    /// Draw the first half of a quad once its last corner is known, or if
+    /// that will never arrive.
+    pub(super) fn enhance_held(&mut self) {
+        let held = self.enhanced.as_mut().and_then(|e| e.held.take());
+        if let Some(Held { op, corners, skip }) = held {
+            self.enhance(
+                || triangle_area(corners.map(|c| c.vertex)),
+                |target| Target { skip, ..*target }.triangle(op, corners),
+            );
+        }
+    }
+
     fn triangle(&mut self, op: u8, mut v: [Vertex; 3], precise: [Option<Precise>; 3]) {
         let core = leftmost(v);
         let corners = v;
@@ -384,17 +423,12 @@ impl Gpu {
         if c.y - a.y >= 512 || a.x.max(b.x).max(c.x) - core.x >= 1024 {
             return;
         }
-        self.enhance(
-            || triangle_area(corners),
-            |target| {
-                target.triangle(
-                    op,
-                    std::array::from_fn(|i| Corner {
-                        vertex: corners[i],
-                        precise: precise[i],
-                    }),
-                )
-            },
+        self.enhance_triangle(
+            op,
+            std::array::from_fn(|i| Corner {
+                vertex: corners[i],
+                precise: precise[i],
+            }),
         );
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if area == 0 {

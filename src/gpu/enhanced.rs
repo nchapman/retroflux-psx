@@ -28,7 +28,7 @@ mod vertices;
 
 use super::display::{MAX_ROWS, STRIDE};
 use lanes::Lanes;
-use prim::Prim;
+use prim::{Corner, Prim};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 pub(super) use vertices::Vertices;
@@ -227,10 +227,18 @@ impl Woven {
     }
 }
 
+/// The first half of a quad whose last corner decides how to draw both.
+pub(super) struct Held {
+    pub op: u8,
+    pub corners: [Corner; 3],
+    pub skip: Option<u32>,
+}
+
 pub(super) struct Enhanced {
     pub geometry: Geometry,
     pub deinterlace: bool,
     pub vertices: Vertices,
+    pub held: Option<Held>,
     surface: Surface,
     // Lines of both fields to read when the frame is complete.
     deferred: Vec<Line>,
@@ -262,6 +270,7 @@ impl Enhanced {
             geometry: settings.geometry,
             deinterlace: settings.deinterlace,
             vertices: Vertices::new(0),
+            held: None,
             surface,
             deferred: Vec::new(),
             woven,
@@ -366,6 +375,7 @@ impl Enhanced {
         if let Surface::Hardware(h) = &mut self.surface {
             h.discard();
         }
+        self.held = None;
         self.deferred.clear();
         self.seed(vram, [0, 0, 1024, 512]);
         self.finish();

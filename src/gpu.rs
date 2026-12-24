@@ -189,6 +189,7 @@ impl Gpu {
         match word >> 24 {
             0 | 1 => {
                 self.enhance_upload();
+                self.enhance_held();
                 self.popped(self.fifo.len());
                 self.fifo.clear();
                 self.pending = Pending::Command;

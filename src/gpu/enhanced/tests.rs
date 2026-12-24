@@ -220,28 +220,22 @@ fn unscaled_sprites_keep_whole_texels_however_they_are_drawn() {
         [16, 0, 16 | 16 << 8, 16 << 8],
         [16 << 8, 16 | 16 << 8, 0, 16],
     ];
-    for uv in quads {
-        let mut gpu = enhanced(2);
+    // The GTE can also have put the corners exactly on these pixels.
+    let ways = [Geometry::Console, Geometry::Precise, Geometry::Perspective];
+    for (uv, geometry) in quads.into_iter().flat_map(|uv| ways.map(|way| (uv, way))) {
+        let mut gpu = corrected(2, geometry);
         send(&mut gpu, &[0xe400_0000 | 1023 | (511 << 10)]);
         send(&mut gpu, &[0xa000_0000, 640, 17 | (17 << 16)]);
         for i in 0..(17 * 17_u32).div_ceil(2) {
             send(&mut gpu, &[(2 * i + 1) | ((2 * i + 2) << 16)]);
         }
         let page = 10 | (2 << 7);
-        send(
-            &mut gpu,
-            &[
-                0x2d00_0000,
-                0,
-                uv[0],
-                16,
-                uv[1] | (page << 16),
-                16 << 16,
-                uv[2],
-                16 | (16 << 16),
-                uv[3],
-            ],
-        );
+        send(&mut gpu, &[0x2d00_0000]);
+        for (i, uv) in uv.into_iter().enumerate() {
+            let [x, y] = [i & 1, i >> 1].map(|v| 16. * v as f64);
+            send_vertex(&mut gpu, x, y, 500.);
+            send(&mut gpu, &[uv | if i == 1 { page << 16 } else { 0 }]);
+        }
         for y in 0..64 {
             for x in 0..64 {
                 let native = gpu.vram[(y / 4) * 1024 + x / 4];
@@ -692,6 +686,66 @@ fn textures_follow_depth_only_when_asked() {
     assert_eq!(halfway(Geometry::Perspective, 100.), 64);
 }
 
+// A receding floor with a gradient for a texture, and one corner that has no
+// depth.
+fn floor(geometry: Geometry, unknown: Option<usize>, corners: usize) -> Gpu {
+    let mut gpu = corrected(1, geometry);
+    send(&mut gpu, &[0xa000_0000, 640, 256 | (1 << 16)]);
+    for i in 0..128 {
+        send(&mut gpu, &[(2 * i + 1) | ((2 * i + 2) << 16)]);
+    }
+    let page = 10 | (2 << 7);
+    send(&mut gpu, &[0x2d00_0000]);
+    for i in 0..corners {
+        let (x, y) = ([80., 120., 10., 190.][i], [10., 10., 100., 100.][i]);
+        let z = if i < 2 { 2000. } else { 400. };
+        if unknown == Some(i) {
+            send(&mut gpu, &[x as u32 | (y as u32) << 16]);
+        } else {
+            send_vertex(&mut gpu, x, y, z);
+        }
+        let u = if i & 1 == 0 { 0 } else { 255 };
+        send(&mut gpu, &[u | if i == 1 { page << 16 } else { 0 }]);
+    }
+    gpu
+}
+
+fn surface(gpu: &mut Gpu) -> Vec<u16> {
+    gpu.enhanced.as_mut().unwrap().pixels()
+}
+
+#[test]
+fn both_halves_of_a_quad_map_their_texture_the_same_way() {
+    let linear = |unknown| surface(&mut floor(Geometry::Precise, unknown, 4));
+    let mut deep = floor(Geometry::Perspective, None, 4);
+    assert!(surface(&mut deep) != linear(None));
+    for unknown in 0..4 {
+        let mut gpu = floor(Geometry::Perspective, Some(unknown), 4);
+        assert!(surface(&mut gpu) == linear(Some(unknown)), "{unknown}");
+    }
+}
+
+#[test]
+fn half_a_quad_is_drawn_even_if_the_rest_never_arrives() {
+    for abort in [0, 0x0100_0000] {
+        let mut gpu = floor(Geometry::Perspective, None, 3);
+        assert_eq!(scaled(&mut gpu, 160, 60), 0);
+        gpu.write(0x1f80_1814, abort);
+        assert_ne!(scaled(&mut gpu, 160, 60), 0);
+    }
+    // The console leaves out only the half that is too large.
+    let mut gpu = floor(Geometry::Perspective, None, 3);
+    send_vertex(&mut gpu, 10., 600., 400.);
+    send(&mut gpu, &[255]);
+    assert_ne!(scaled(&mut gpu, 160, 60), 0);
+    // A restored console has drawn it already, without the detail.
+    let mut gpu = floor(Geometry::Perspective, None, 3);
+    gpu.adopt(decode(&bytes(&gpu)).unwrap());
+    assert_replicates_native(&mut gpu, "restored half");
+    gpu.write(0x1f80_1814, 0x0100_0000);
+    assert_replicates_native(&mut gpu, "aborted half");
+}
+
 #[test]
 fn restored_commands_do_not_inherit_precise_corners() {
     let mut saved = Gpu::default();
@@ -821,16 +875,23 @@ mod hardware {
     // Unrounded positions for the triangles of random commands to find.
     fn random_projection(r: &mut Random, gpu: &mut Gpu) {
         let base = point(r);
-        send(gpu, &[0x3400_0000 | (r.next() & 0xff_ffff)]);
-        for i in 0..3 {
-            let [x, y] = [base & 0xffff, base >> 16].map(|v| f64::from(v as i16));
+        // Transparent or not, and a quad or not.
+        let op = 0x34 | (r.next() & 0xa);
+        let corners = if op & 8 != 0 { 4 } else { 3 };
+        send(gpu, &[op << 24 | (r.next() & 0xff_ffff)]);
+        for i in 0..corners {
+            // The GTE keeps every vertex within signed 11 bits.
+            let [x, y] = [base, base >> 16].map(|v| f64::from((v << 21) as i32 >> 21));
             let [dx, dy] = [0; 2].map(|_: i32| f64::from(r.below(60_000)) / 256.);
-            send_vertex(gpu, x + dx, y + dy, f64::from(1 + r.below(3000)));
+            // Without depth, the vertex is unknown.
+            let depth = r.below(3000) * u32::from(r.below(8) != 0);
+            let [x, y] = [x + dx, y + dy].map(|v| v.min(1023.));
+            send_vertex(gpu, x, y, f64::from(depth));
             // The second corner's attribute selects a texture page.
             let page = (0x010a + r.below(3)) << 16;
             let uv = (r.next() & 0xffff) | if i == 1 { page } else { 0x7a00_0000 };
             send(gpu, &[uv]);
-            if i < 2 {
+            if i + 1 < corners {
                 send(gpu, &[r.next() & 0xff_ffff]);
             }
         }
