@@ -10,8 +10,12 @@
 //! without GP0(01); which ones depends on the order of native pixels, so
 //! there is no equivalent for scaled ones.
 //!
-//! Policies for scaling 2D and dithering follow Beetle PSX 0e58788
-//! (gpu_polygon.c, gpu_uv_phase.h, gpu.c), GPL-2.0-or-later; see NOTICE-Beetle.
+//! In 480i the console draws only the rows of the field that is not on screen.
+//! Deinterlacing draws every row here and reads the picture once per frame.
+//!
+//! Policies for scaling 2D, dithering and deinterlacing follow Beetle PSX
+//! 0e58788 (gpu_polygon.c, gpu_uv_phase.h, gpu.c, gpu_common.h, gpu_update.h),
+//! GPL-2.0-or-later; see NOTICE-Beetle.
 #[cfg(feature = "hardware")]
 mod hardware;
 pub(super) mod prim;
@@ -74,6 +78,8 @@ pub(crate) struct Settings {
     pub geometry: Geometry,
     /// Draw on a GPU if there is one.
     pub hardware: bool,
+    /// Show interlaced frames whole, instead of weaving two fields.
+    pub deinterlace: bool,
 }
 
 impl Settings {
@@ -120,6 +126,7 @@ impl Surface {
 }
 
 /// How the console scanned out one line.
+#[derive(Clone)]
 pub(super) struct Line {
     /// Row of the woven surface.
     pub y: usize,
@@ -129,6 +136,7 @@ pub(super) struct Line {
     pub source: LineSource,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum LineSource {
     Blank,
     /// 15-bit pixels starting at this VRAM position.
@@ -142,8 +150,11 @@ pub(super) enum LineSource {
 
 pub(super) struct Enhanced {
     pub geometry: Geometry,
+    pub deinterlace: bool,
     pub vertices: Vertices,
     surface: Surface,
+    // Lines of both fields to read when the frame is complete.
+    deferred: Vec<Line>,
     // Mirrors of the display's woven surface and its last presentation.
     woven: Vec<u32>,
     published: Vec<u32>,
@@ -172,8 +183,10 @@ impl Enhanced {
         let shift = surface.shift();
         Self {
             geometry: settings.geometry,
+            deinterlace: settings.deinterlace,
             vertices: Vertices::new(settings.geometry, 0),
             surface,
+            deferred: Vec::new(),
             woven: vec![0; (STRIDE * MAX_ROWS) << (2 * shift)],
             published: Vec::new(),
             published_width: 0,
@@ -271,6 +284,7 @@ impl Enhanced {
         if let Surface::Hardware(h) = &mut self.surface {
             h.discard();
         }
+        self.deferred.clear();
         self.seed(vram, [0, 0, 1024, 512]);
         let shift = self.shift();
         self.woven.clear();
@@ -281,7 +295,49 @@ impl Enhanced {
         self.published_width = width << shift;
     }
 
+    /// Show a line of one field together with its neighbor of the other field.
+    ///
+    /// `other_row` is the neighbor's VRAM row if the fields have their own rows.
+    /// While the console displays one field, a game draws the next. Without
+    /// skipped rows that changes both, so wait until the frame is complete.
+    pub fn scan_pair(&mut self, line: Line, other_row: Option<usize>, native: &[u32]) {
+        let mut other = line.clone();
+        other.y ^= 1;
+        match (&mut other.source, other_row) {
+            (LineSource::Vram { y, .. }, Some(row)) => {
+                *y = row;
+                self.deferred.extend([line, other]);
+            }
+            // Only this field's row has been converted.
+            (LineSource::Video, Some(_)) => self.scan(&line, native),
+            _ => {
+                self.scan(&line, native);
+                self.scan(&other, native);
+            }
+        }
+    }
+
+    /// Show the lines that waited for the frame to be complete. An unfinished
+    /// upload has only changed VRAM so far.
+    pub fn show_deferred(&mut self, vram: &[u16], upload: Option<Rect>) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        if let Some(rect) = upload {
+            self.seed(vram, rect);
+        }
+        for line in std::mem::take(&mut self.deferred) {
+            self.show(&line, &[]);
+        }
+    }
+
+    /// Show a line as it is now.
     pub fn scan(&mut self, line: &Line, native: &[u32]) {
+        self.deferred.retain(|l| l.y != line.y);
+        self.show(line, native);
+    }
+
+    fn show(&mut self, line: &Line, native: &[u32]) {
         let shift = self.shift();
         let stride = STRIDE << shift;
         let visible = line.visible.start << shift..line.visible.end << shift;

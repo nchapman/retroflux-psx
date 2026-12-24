@@ -163,6 +163,7 @@ impl Gpu {
                 vram: &self.vram,
                 palette: &self.drawing.palette,
             };
+            let skip = skip.filter(|_| !e.deinterlace);
             e.fill(rgb, rect, skip, source);
         }
         self.credit -= 46;

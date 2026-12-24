@@ -398,6 +398,126 @@ fn scanout_follows_every_display_mode() {
     assert_frame_contains_native(&gpu, 1);
 }
 
+const CYCLES_PER_LINE: u64 = 2146;
+
+// A bar moves on every field, as in a 60 fps game that only draws the rows
+// of the next field. Returns whether any presented picture mixes positions.
+fn combs(deinterlace: bool, upload: bool, lines_before_drawing: u64) -> bool {
+    let mut gpu = Gpu::default();
+    gpu.enhance_picture(Settings {
+        shift: 1,
+        deinterlace,
+        ..Settings::default()
+    });
+    gpu.write(GP1, 0x0300_0000);
+    gpu.write(GP1, 0x0800_0027);
+    send(&mut gpu, &[0xe300_0000, 0xe400_0000 | (479 << 10) | 639]);
+    present(&mut gpu);
+    let mut combed = false;
+    for field in 0..6 {
+        let left = 64 + 32 * field;
+        gpu.advance(lines_before_drawing * CYCLES_PER_LINE);
+        send(&mut gpu, &[0x0200_0000, 0, (480 << 16) | 640]);
+        send(&mut gpu, &[0x60ff_ffff, left, (480 << 16) | 32]);
+        if upload {
+            // All but the last word of white rows in both fields.
+            send(&mut gpu, &[0xa000_0000, 0, (480 << 16) | 16]);
+            send(&mut gpu, &[0x7fff_7fff; 16 * 480 / 2 - 1]);
+        }
+        present(&mut gpu);
+        gpu.write(GP1, 0x0100_0000);
+        let (pixels, width, _) = gpu.enhanced_frame();
+        let rows: Vec<_> = pixels.chunks_exact(width).skip(8).take(900).collect();
+        // Weaving shows a drawn row when its field is next on screen.
+        let shown = pixels.iter().any(|&pixel| pixel != 0);
+        assert!(shown || !deinterlace, "field {field}");
+        assert_eq!(rows[0][16] != 0, upload, "upload in field {field}");
+        combed |= rows.iter().any(|row| row != &rows[0]);
+    }
+    combed
+}
+
+#[test]
+fn deinterlaced_pictures_show_one_moment() {
+    assert!(combs(false, false, 0), "the console weaves two fields");
+    assert!(!combs(true, false, 0));
+    assert!(!combs(true, true, 0), "during an upload");
+    assert!(!combs(true, false, 130), "drawing while lines are shown");
+}
+
+#[test]
+fn deinterlaced_pictures_are_complete_at_vertical_blank() {
+    let mut gpu = Gpu::default();
+    gpu.enhance_picture(Settings {
+        shift: 1,
+        deinterlace: true,
+        ..Settings::default()
+    });
+    gpu.write(GP1, 0x0300_0000);
+    gpu.write(GP1, 0x0800_0027);
+    // The display ends long before the picture is presented.
+    gpu.write(GP1, 0x0700_0000 | 40 | (200 << 10));
+    present(&mut gpu);
+    send(&mut gpu, &[0x02ff_ffff, 0, (480 << 16) | 640]);
+    // From line 256 past line 200 of the next field.
+    gpu.advance((263 - 256 + 220) * CYCLES_PER_LINE);
+    send(&mut gpu, &[0x0200_0000, 0, (480 << 16) | 640]);
+    present(&mut gpu);
+    let (pixels, width, height) = gpu.enhanced_frame();
+    assert_eq!(height, 640);
+    assert!(pixels.chunks_exact(width).all(|row| row[width / 2] != 0));
+}
+
+#[test]
+fn deinterlacing_doubles_rows_that_both_fields_share() {
+    let mut gpu = Gpu::default();
+    gpu.enhance_picture(Settings {
+        shift: 1,
+        deinterlace: true,
+        ..Settings::default()
+    });
+    gpu.write(GP1, 0x0300_0000);
+    gpu.write(GP1, 0x0800_0021);
+    let mut r = Random(5);
+    for _ in 0..4 {
+        fill_noise(&mut r, &mut gpu);
+        present(&mut gpu);
+    }
+    let (pixels, width, height) = gpu.enhanced_frame();
+    assert_eq!(height, 960);
+    for pair in pixels.chunks_exact(4 * width).take(200) {
+        assert!(pair[..2 * width] == pair[2 * width..]);
+    }
+}
+
+#[test]
+fn deinterlacing_leaves_other_modes_and_the_console_alone() {
+    let mut gpus = [false, true].map(|deinterlace| {
+        let mut gpu = Gpu::default();
+        gpu.enhance_picture(Settings {
+            shift: 1,
+            deinterlace,
+            ..Settings::default()
+        });
+        fill_noise(&mut Random(77), &mut gpu);
+        gpu.write(GP1, 0x0300_0000);
+        gpu
+    });
+    for mode in [1, 0x27, 0x20, 0x40, 0x11, 0x27, 0x37] {
+        for gpu in &mut gpus {
+            let mut r = Random(mode + 1);
+            gpu.write(GP1, 0x0800_0000 | mode);
+            for _ in 0..10 {
+                random_command(&mut r, gpu);
+            }
+            present(gpu);
+            present(gpu);
+        }
+        assert!(bytes(&gpus[0]) == bytes(&gpus[1]), "state in mode {mode:x}");
+        assert!(gpus[0].frame() == gpus[1].frame(), "frame in mode {mode:x}");
+    }
+}
+
 #[test]
 fn unfinished_uploads_are_displayed_and_survive_an_abort() {
     let mut gpu = enhanced(1);
@@ -618,6 +738,7 @@ mod hardware {
             shift,
             geometry,
             hardware,
+            deinterlace: true,
         });
         assert_eq!(gpu.hardware_rendering(), hardware);
         gpu

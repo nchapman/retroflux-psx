@@ -168,6 +168,7 @@ const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 const RESOLUTION: &str = "retroflux_psx_internal_resolution";
 const GEOMETRY: &str = "retroflux_psx_geometry_correction";
+const DEINTERLACING: &str = "retroflux_psx_deinterlacing";
 #[cfg(feature = "hardware")]
 const RENDERER: &str = "retroflux_psx_renderer";
 const DISC: &str = "retroflux_psx_disc";
@@ -202,6 +203,7 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
             None => gpu::Geometry::Console,
         },
         hardware,
+        deinterlace: options.contains(&(DEINTERLACING, "enabled")),
     }
 }
 
@@ -252,6 +254,12 @@ impl Emulator for Core {
             values: &["disabled", "vertices", "textures"],
         },
         CoreOption {
+            key: DEINTERLACING,
+            description: "Deinterlace enhanced pictures (reload required)",
+            default: "enabled",
+            values: &["enabled", "disabled"],
+        },
+        CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
             default: "1",
@@ -268,6 +276,7 @@ impl Emulator for Core {
         #[cfg(feature = "hardware")]
         RENDERER,
         GEOMETRY,
+        DEINTERLACING,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,

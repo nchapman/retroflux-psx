@@ -430,12 +430,29 @@ impl Gpu {
             && let Some(line) = Self::scan_row(s, d, &self.vram)
             && let Some(e) = &mut self.enhanced
         {
+            let native = &s.pixels[line.y * STRIDE..][..line.width];
             if let (LineSource::Vram { y, .. }, Pending::Upload(c)) = (&line.source, self.pending) {
                 e.seed_row(&self.vram, c.bounds(), *y as i32);
             }
-            e.scan(&line, &s.pixels[line.y * STRIDE..][..line.width]);
+            if e.deinterlace && s.interlace {
+                let other_row = high.then_some(((d.y + (y ^ 1)) & 511) as usize);
+                e.scan_pair(line, other_row, native);
+            } else {
+                e.scan(&line, native);
+            }
         }
-        if s.started && (s.line == 256 || (entering && s.line >= 232)) {
+        let presents = s.started && (s.line == 256 || (entering && s.line >= 232));
+        // Games start on the next frame at vertical blank.
+        if (entering || presents)
+            && let Some(e) = &mut self.enhanced
+        {
+            let upload = match self.pending {
+                Pending::Upload(c) => Some(c.bounds()),
+                _ => None,
+            };
+            e.show_deferred(&self.vram, upload);
+        }
+        if presents {
             // The software frontend trims the startup window at presentation,
             // testing the live range against the height latched at line zero.
             let height =

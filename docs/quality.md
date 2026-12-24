@@ -341,10 +341,11 @@ compares it with the GPU one on this machine. To replay every frozen route
 beside the stock machine, and fail if RAM, audio, saves or states differ:
 
 ```sh
-python3 -B tools/enhanced_run.py --exact --options retroflux_psx_internal_resolution=2x
+python3 -B tools/enhanced_run.py --exact \
+  --options retroflux_psx_internal_resolution=2x,retroflux_psx_deinterlacing=disabled
 ```
 
-Without geometry correction, `--exact` also finds each stock pixel in the
+Without geometry correction or deinterlacing, `--exact` also finds each stock pixel in the
 enhanced picture. To require that both renderers agree on every pixel:
 
 ```sh

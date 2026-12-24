@@ -40,12 +40,15 @@ Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with `main`.
 
 ## Enhanced graphics (playtesting only)
 
-These core options are off by default and need a reload. They change only the
-picture: game logic, sound, saves and save states stay those of the console.
+These core options need a reload, and stock graphics are the default. They
+change only the picture: game logic, sound, saves and save states stay those
+of the console.
 
 - **Internal resolution** draws at 2× or 4×.
 - **Geometry correction** steadies wobbling polygons (`vertices`) and also
   straightens warped textures (`textures`). It works at 1× too.
+- **Deinterlacing** is on for enhanced pictures. It shows 480i games as whole
+  frames, without combing on moving objects, except in 24-bit video.
 - **Renderer** can move this work to the GPU through Metal or Vulkan and adds
   8×. It is only in builds with `--features hardware`. Without a usable GPU
   it continues in software, at 4× at most.

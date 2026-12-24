@@ -108,6 +108,9 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
 - [`precision.rs`](src/precision.rs) follows projected vertices from the GTE
   through registers and RAM to GPU commands. A vertex whose rounded position
   does not match the command is drawn as the console would.
+- In 480i the console skips the rows of the field on screen, so weaving fields
+  combs moving objects. The enhanced picture draws every row and, like Beetle
+  PSX's hardware renderers, reads both fields once the frame is complete.
 - [`software.rs`](src/gpu/enhanced/software.rs) and
   [`hardware.rs`](src/gpu/enhanced/hardware.rs) draw the same
   [primitives](src/gpu/enhanced/prim.rs) in integer math and must agree on

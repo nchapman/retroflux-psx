@@ -1,8 +1,8 @@
 """Replay frozen routes with enhancements beside the stock machine.
 
 Fails if audio, RAM, saves or save states differ on any route. Without
-geometry correction, --exact also requires every stock pixel to survive as
-the first subpixel of the enhanced picture.
+geometry correction or deinterlacing, --exact also requires every stock pixel
+to survive as the first subpixel of the enhanced picture.
 """
 
 import argparse

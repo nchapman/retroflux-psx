@@ -128,7 +128,7 @@ impl Gpu {
         };
         let target = Target {
             drawing: &self.drawing,
-            skip,
+            skip: skip.filter(|_| !enhanced.deinterlace),
             shift: enhanced.shift(),
             perspective: enhanced.geometry == Geometry::Perspective,
         };

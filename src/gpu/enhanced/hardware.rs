@@ -18,8 +18,9 @@ const MAX_LINKS: usize = 1 << 17;
 const MAX_PALETTE_WORDS: usize = 1 << 16;
 // Give the GPU work while the console is still drawing.
 const EAGER_LINKS: usize = 1 << 14;
-// One field of the widest mode, plus lines after its presentation.
-const SCREEN_PIXELS: usize = 700 * 256;
+// Both fields of the widest mode, plus lines after its presentation, so that
+// a frame needs only one wait for the GPU.
+const SCREEN_PIXELS: usize = 700 * 512;
 const MAX_LINES: usize = 512;
 const NONE: u32 = u32::MAX;
 const TIMEOUT: Duration = Duration::from_secs(10);
