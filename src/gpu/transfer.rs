@@ -13,12 +13,10 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
-    /// The whole rectangle, which can extend past VRAM's edges.
-    pub fn bounds(&self) -> [i32; 4] {
-        // The final row's count can already be zero.
-        let height = self.y + self.rows.max(1);
+    /// Where the next pixel goes, which can be past VRAM's edges.
+    fn position(&self) -> [i32; 2] {
         let [x, y] = position(self.origin);
-        [x, y, self.width as i32, height as i32]
+        [x + self.x as i32, y + self.y as i32]
     }
 
     fn next(&mut self) -> usize {
@@ -72,25 +70,33 @@ impl Gpu {
         };
     }
 
-    // The enhanced picture adopts an upload once it completes, is aborted or
-    // is about to be displayed.
+    // The enhanced picture adopts what an upload wrote once it completes, is
+    // aborted or is about to be displayed.
     pub(super) fn enhance_upload(&mut self) {
-        if let (Some(e), Pending::Upload(cursor)) = (&mut self.enhanced, self.pending) {
-            e.seed(&self.vram, cursor.bounds());
+        if let Some(e) = &mut self.enhanced {
+            e.adopt(&self.vram);
         }
     }
 
-    pub(super) fn store(&mut self, index: usize, value: u16) {
-        if self.drawing.mask & 2 == 0 || self.vram[index] & 0x8000 == 0 {
+    /// Whether the mask lets the pixel change.
+    pub(super) fn store(&mut self, index: usize, value: u16) -> bool {
+        let open = self.drawing.mask & 2 == 0 || self.vram[index] & 0x8000 == 0;
+        if open {
             self.vram[index] = value | ((self.drawing.mask as u16 & 1) << 15);
         }
+        open
     }
 
     pub(super) fn upload(&mut self, mut cursor: Cursor, word: u32) {
         for pixel in [word as u16, (word >> 16) as u16] {
             #[cfg(feature = "profile")]
             crate::profile::add(crate::profile::Counter::GpuUploadPixels, 1);
-            self.store(cursor.next(), pixel);
+            let position = cursor.position();
+            if self.store(cursor.next(), pixel)
+                && let Some(e) = &mut self.enhanced
+            {
+                e.wrote(position);
+            }
             if cursor.rows == 0 {
                 self.enhance_upload();
                 self.pending = Pending::Command;

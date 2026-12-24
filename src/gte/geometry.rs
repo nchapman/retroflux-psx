@@ -138,19 +138,21 @@ impl Gte {
     }
 
     /// Where the vertices that a command is about to project would land
-    /// without rounding, oldest first, and how many there are. Like Beetle
-    /// 0e58788 `pgxp_gte.c`, this repeats the projection beside the console's.
+    /// without rounding, oldest first, and how many there are. Their depth is
+    /// zero if unknown. Like Beetle 0e58788 `pgxp_gte.c`, this repeats the
+    /// projection beside the console's.
     pub(crate) fn precise(&self, word: u32) -> ([Precise; 3], usize) {
-        // Unshifted results do not leave usable coordinates in IR1 and IR2.
-        let count = match (word & 63, word >> 19 & 1) {
-            (0 | 1, 1) => 1,
-            (0x30, 1) => 3,
+        let count = match word & 63 {
+            0 | 1 => 1,
+            0x30 => 3,
             _ => 0,
         };
+        // Unshifted results do not leave usable coordinates in IR1 and IR2.
+        let usable = word >> 19 & 1 != 0;
         // Bit 10 limits IR1 and IR2 to positive values.
         let least = if word & 0x400 != 0 { 0. } else { -32768. };
         let project = |vector: usize| {
-            if vector >= count {
+            if vector >= count || !usable {
                 return Precise::default();
             }
             let [x, y] = xy(self.data[vector * 2]);

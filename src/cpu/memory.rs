@@ -328,7 +328,7 @@ impl Cpu {
         };
         let consecutive = self.load.is_some();
         let old = self.gpr[mem.rt];
-        let previous = self.commit_load(Some(mem.rt)).unwrap_or(old);
+        let previous = self.replace_load(bus, mem.rt).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
         let value = access.load_value(width, data, previous);
         if B::TRACKS_VERTICES {

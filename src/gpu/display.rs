@@ -1,6 +1,6 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
+use super::Gpu;
 use super::enhanced::{Enhanced, Line, LineSource, Settings, Vertices};
-use super::{Gpu, Pending};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const CLOCK_RATIO: u32 = 103_896;
@@ -431,8 +431,8 @@ impl Gpu {
             && let Some(e) = &mut self.enhanced
         {
             let native = &s.pixels[line.y * STRIDE..][..line.width];
-            if let (LineSource::Vram { y, .. }, Pending::Upload(c)) = (&line.source, self.pending) {
-                e.seed_row(&self.vram, c.bounds(), *y as i32);
+            if let LineSource::Vram { y, .. } = line.source {
+                e.adopt_row(&self.vram, y);
             }
             if e.deinterlace && s.interlace {
                 let other_row = high.then_some(((d.y + (y ^ 1)) & 511) as usize);
@@ -446,11 +446,7 @@ impl Gpu {
         if (entering || presents)
             && let Some(e) = &mut self.enhanced
         {
-            let upload = match self.pending {
-                Pending::Upload(c) => Some(c.bounds()),
-                _ => None,
-            };
-            e.show_deferred(&self.vram, upload);
+            e.show_deferred(&self.vram);
         }
         if presents {
             // The software frontend trims the startup window at presentation,

@@ -59,16 +59,23 @@ impl Cpu {
     }
 
     #[decoder(32)]
-    pub(super) fn system(&mut self, word: u32) -> Outcome {
+    pub(super) fn system<B: Bus>(&mut self, bus: &mut B, word: u32) -> Outcome {
         match word {
             Mfc0("...... 00000 rt:r5 rd:r5 ...........") => {
                 let reserved = matches!(rd, 0..=2 | 4 | 10);
                 let transfer = !reserved && rd < 16;
-                self.commit_load(transfer.then_some(rt));
+                if transfer {
+                    self.replace_load(bus, rt);
+                } else {
+                    self.commit_load(None);
+                }
                 if reserved {
                     return Err(Exception::Reserved);
                 }
                 if transfer {
+                    if B::TRACKS_VERTICES {
+                        bus.follow_vertex(Move::LoadOther(rt));
+                    }
                     self.load = Some(Load {
                         reg: rt,
                         value: self.cop0[rd],

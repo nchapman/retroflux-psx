@@ -240,6 +240,8 @@ pub(super) struct Enhanced {
     pub vertices: Vertices,
     pub held: Option<Held>,
     surface: Surface,
+    // What an upload has written since the surface last adopted it.
+    written: Vec<Rect>,
     // Lines of both fields to read when the frame is complete.
     deferred: Vec<Line>,
     // Mirrors of the display's woven surface and its last presentation.
@@ -272,6 +274,7 @@ impl Enhanced {
             vertices: Vertices::new(0),
             held: None,
             surface,
+            written: Vec::new(),
             deferred: Vec::new(),
             woven,
             published: Vec::new(),
@@ -353,6 +356,10 @@ impl Enhanced {
     /// Adopt native pixels that have no scaled counterpart.
     pub fn seed(&mut self, vram: &[u16], rect: Rect) {
         self.touch(rect);
+        self.magnify(vram, rect);
+    }
+
+    fn magnify(&mut self, vram: &[u16], rect: Rect) {
         for rect in unwrap(rect) {
             match &mut self.surface {
                 Surface::Software(s) => s.seed(vram, rect),
@@ -362,10 +369,48 @@ impl Enhanced {
         }
     }
 
-    /// Adopt one native row of a rectangle that is still being uploaded.
-    pub fn seed_row(&mut self, vram: &[u16], [x, y, w, h]: Rect, row: i32) {
-        if (row - y) & 511 < h {
-            self.seed(vram, [x, row, w, 1]);
+    /// An upload changed one pixel. Positions can be past VRAM's edges.
+    pub fn wrote(&mut self, [x, y]: [i32; 2]) {
+        if let Some([left, top, w, 1]) = self.written.last_mut()
+            && *top == y
+            && *left + *w == x
+        {
+            *w += 1;
+        } else {
+            self.join_rows();
+            self.written.push([x, y, 1, 1]);
+        }
+    }
+
+    // Uploads without a mask end up as one or two rectangles.
+    fn join_rows(&mut self) {
+        if let [.., [x, y, w, h], last] = &mut self.written[..]
+            && *last == [*x, *y + *h, *w, 1]
+        {
+            *h += 1;
+            self.written.pop();
+        }
+    }
+
+    /// Adopt what an upload has written so far.
+    pub fn adopt(&mut self, vram: &[u16]) {
+        self.join_rows();
+        let written = std::mem::take(&mut self.written);
+        // First, since they can share a cell that must be read just once.
+        for &rect in &written {
+            self.touch(rect);
+        }
+        for &rect in &written {
+            self.magnify(vram, rect);
+        }
+    }
+
+    /// Adopt an unfinished upload if it has written to a row that is about to
+    /// be displayed.
+    pub fn adopt_row(&mut self, vram: &[u16], row: usize) {
+        let shown = |&[_, y, _, h]: &Rect| (row as i32 - y) & 511 < h;
+        if self.written.iter().any(shown) {
+            self.adopt(vram);
         }
     }
 
@@ -376,6 +421,7 @@ impl Enhanced {
             h.discard();
         }
         self.held = None;
+        self.written.clear();
         self.deferred.clear();
         self.seed(vram, [0, 0, 1024, 512]);
         self.finish();
@@ -415,13 +461,11 @@ impl Enhanced {
 
     /// Show the lines that waited for the frame to be complete. An unfinished
     /// upload has only changed VRAM so far.
-    pub fn show_deferred(&mut self, vram: &[u16], upload: Option<Rect>) {
+    pub fn show_deferred(&mut self, vram: &[u16]) {
         if self.deferred.is_empty() {
             return;
         }
-        if let Some(rect) = upload {
-            self.seed(vram, rect);
-        }
+        self.adopt(vram);
         for line in std::mem::take(&mut self.deferred) {
             self.show(&line, &[]);
         }

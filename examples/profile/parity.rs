@@ -9,7 +9,8 @@ use retroflux_recording::Frame;
 use retroflux_sdk::{CoreError, NativeSession, Step};
 use serde_json::{Value, json};
 
-// Comparing whole save states every frame would dominate the replay.
+// RAM and saves are compared every frame. Whole save states would dominate
+// the replay.
 const STATE_INTERVAL: usize = 600;
 
 #[derive(Default)]
@@ -65,13 +66,15 @@ impl Machine {
         }
     }
 
-    fn save(&self) -> Result<Vec<u8>, CoreError> {
+    /// Whether both have the same RAM and host-owned saves.
+    fn remembers(&self, other: &Self) -> bool {
+        let (a, b) = (&self.session, &other.session);
+        a.system_ram() == b.system_ram() && a.battery() == b.battery() && a.rtc() == b.rtc()
+    }
+
+    fn state(&self) -> Result<Vec<u8>, CoreError> {
         let mut bytes = vec![0; self.session.state_bytes()];
         self.session.serialize(&mut bytes)?;
-        for save in [self.session.battery(), self.session.rtc()] {
-            bytes.extend(save.iter().map(Cell::get));
-        }
-        bytes.extend_from_slice(self.session.system_ram());
         Ok(bytes)
     }
 }
@@ -122,8 +125,9 @@ fn differing(stock: &Output, enhanced: &Output) -> usize {
 }
 
 /// Replay a stock (or otherwise simpler) and an enhanced machine side by side.
-/// Pictures of equal size are compared in full. Any difference in audio, RAM, saves or save states is an error; picture differences are
-/// counted, since geometry correction is meant to move pixels.
+/// Pictures of equal size are compared in full. Any difference in audio, RAM,
+/// saves or save states is an error. Picture differences are counted, since
+/// geometry correction is meant to move pixels.
 pub(super) fn compare(
     stock: NativeSession<Core>,
     enhanced: NativeSession<Core>,
@@ -140,7 +144,10 @@ pub(super) fn compare(
         if a.output.audio != b.output.audio {
             return Err(format!("audio differs at frame {}", i + 1).into());
         }
-        if ((i + 1) % STATE_INTERVAL == 0 || i + 1 == script.len()) && a.save()? != b.save()? {
+        if !a.remembers(&b) {
+            return Err(format!("RAM or saves differ at frame {}", i + 1).into());
+        }
+        if ((i + 1) % STATE_INTERVAL == 0 || i + 1 == script.len()) && a.state()? != b.state()? {
             return Err(format!("console state differs at frame {}", i + 1).into());
         }
         let count = differing(&a.output, &b.output);

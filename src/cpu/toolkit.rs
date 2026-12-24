@@ -96,6 +96,8 @@ impl Cpu {
                 let shift = word >> 6 & 31;
                 // ADDU and OR with $zero are how programs copy a register. AND
                 // and OR can also change flags beside a vertex.
+                // Other results keep the register's tag, which only counts if
+                // the word is the same. Some games compute a vertex they had.
                 if B::TRACKS_VERTICES {
                     match word & 63 {
                         0x00 if shift != 0 => {
@@ -151,7 +153,7 @@ impl Cpu {
             Ori(0x0d) => self.write_result([rs], rt, self.gpr[rs] | bits),
             Xori(0x0e) => self.write_result([rs], rt, self.gpr[rs] ^ bits),
             Lui(0x0f) => self.write_result([], rt, bits << 16),
-            Cop0(0x10) => self.system(word),
+            Cop0(0x10) => self.system(bus, word),
             Cop1(0x11) => self.cop13(1, word),
             Cop2(0x12) => self.cop2(bus, word),
             Cop3(0x13) => self.cop13(3, word),

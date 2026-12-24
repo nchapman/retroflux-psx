@@ -358,7 +358,7 @@ python3 -B tools/enhanced_run.py --exact --features hardware \
 ```
 
 These replays fail if the GPU gives up. `profile_run.py --options` times a
-window with enhancements. Rates on one machine say little about another, so
+window with enhancements; add `--features hardware` for the GPU. Rates on one machine say little about another, so
 test handheld performance on the device.
 
 ## Profiling frozen gameplay

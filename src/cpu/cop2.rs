@@ -18,9 +18,12 @@ impl Cpu {
         }
         match word {
             FromGte("...... 000 control:bool 0 rt:r5 rd:r5 ...........") => {
-                self.commit_load(Some(rt));
+                self.replace_load(bus, rt);
                 let latency = self.wait_gte();
                 let value = if control {
+                    if B::TRACKS_VERTICES {
+                        bus.follow_vertex(Move::LoadOther(rt));
+                    }
                     self.gte.read_control(rd)
                 } else {
                     if B::TRACKS_VERTICES {

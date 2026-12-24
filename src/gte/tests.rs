@@ -268,16 +268,20 @@ fn precise_projection_agrees_with_the_console_before_rounding() {
 }
 
 #[test]
-fn only_shifted_projections_have_precise_vertices() {
+fn only_shifted_projections_have_precise_vertices_but_all_push_the_fifo() {
     let mut g = Gte::default();
     for (word, count) in [
         (1 | SF, 1),
         (0x30 | SF, 3),
-        (1, 0),
-        (0x30, 0),
+        (1, 1),
+        (0x30, 3),
         (0x06 | SF, 0),
     ] {
-        assert_eq!(g.precise(word).1, count, "{word:x}");
+        let (vertices, pushed) = g.precise(word);
+        assert_eq!(pushed, count, "{word:x}");
+        if word & SF == 0 {
+            assert_eq!(vertices, [Default::default(); 3], "{word:x}");
+        }
     }
     // Without depth or a projection plane, nothing usable comes out.
     let ([vertex, ..], _) = g.precise(1 | SF);

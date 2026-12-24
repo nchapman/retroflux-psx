@@ -8,6 +8,7 @@ to survive as the first subpixel of the enhanced picture.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -33,6 +34,17 @@ def check(binary, data, case, args):
     return case, json.loads(done.stdout), None
 
 
+def picture(cmd, data, path, timeout):
+    # Game pictures are private. Claim the name before a long replay.
+    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(handle, 'wb') as file:
+            subprocess.run(cmd, input=compact(data) + b'\n', stdout=file, check=True, timeout=timeout)
+    except BaseException:
+        path.unlink()
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--options', default='retroflux_psx_internal_resolution=2x',
@@ -44,7 +56,7 @@ def main():
     parser.add_argument('--frames', type=int, help='stop after this many frames')
     parser.add_argument('--features', default='', help='Cargo features to build')
     parser.add_argument('--picture', type=Path,
-                        help='instead write the final frame of one --case as a private PPM')
+                        help='instead write the final frame of one --case as a new private PPM')
     parser.add_argument('--exact', action='store_true')
     parser.add_argument('--jobs', type=int, default=6)
     parser.add_argument('--timeout', type=int, default=3600, help='seconds per route')
@@ -59,19 +71,17 @@ def main():
     if args.picture:
         if len(work) != 1:
             parser.error('--picture needs one --case')
-        image = subprocess.run(command(binary, 'picture', args), input=compact(work[0][0]) + b'\n',
-                               stdout=subprocess.PIPE, check=True, timeout=args.timeout).stdout
-        args.picture.write_bytes(image)
+        picture(command(binary, 'picture', args), work[0][0], args.picture, args.timeout)
         return
     failed = 0
     with ThreadPoolExecutor(args.jobs) as pool:
         for case, row, error in pool.map(lambda item: check(binary, *item, args), work):
-            picture = row and row['picture']
-            bad = error or (args.exact and picture['frames'])
+            moved = row and row['picture']
+            bad = error or (args.exact and moved['frames'])
             failed += bool(bad)
             detail = error or (f"{row['frames']} frames, stock pixels moved in "
-                               f"{picture['frames']} (total {picture['pixels']}, "
-                               f"first {picture['first']}, worst {picture['worst']})")
+                               f"{moved['frames']} (total {moved['pixels']}, "
+                               f"first {moved['first']}, worst {moved['worst']})")
             print(f"{'FAIL' if bad else 'PASS'} {case['suite']}/{case['id']}: {detail}", flush=True)
     print(f'{len(work) - failed} passed, {failed} failed')
     sys.exit(bool(failed))

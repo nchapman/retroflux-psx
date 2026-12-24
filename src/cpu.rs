@@ -272,6 +272,15 @@ impl Cpu {
     // A second load to the same destination cancels writeback; LWL/LWR
     // can still forward the uncommitted value.
     #[inline(always)]
+    fn replace_load<B: Bus>(&mut self, bus: &mut B, reg: usize) -> Option<u32> {
+        let canceled = self.commit_load(Some(reg));
+        if B::TRACKS_VERTICES && canceled.is_some() {
+            bus.follow_vertex(Move::Cancel(reg));
+        }
+        canceled
+    }
+
+    #[inline(always)]
     fn source(&self, register: usize) -> Source {
         Source {
             register,

@@ -583,6 +583,66 @@ fn unfinished_uploads_are_displayed_and_survive_an_abort() {
 }
 
 #[test]
+fn uploads_only_replace_the_detail_of_pixels_they_write() {
+    // A diagonal edge has detail that the console's pixels lack.
+    let detailed = || {
+        let mut gpu = corrected(1, Geometry::Console);
+        send(&mut gpu, &[0x20ff_ffff, 0, 64, 64 << 16]);
+        let before = gpu.enhanced.as_mut().unwrap().pixels();
+        (gpu, before)
+    };
+    let changed = |gpu: &mut Gpu, before: &[u16]| -> Vec<[usize; 2]> {
+        let after = gpu.enhanced.as_mut().unwrap().pixels();
+        let differs = |&i: &usize| before[i] != after[i];
+        (0..before.len())
+            .filter(differs)
+            .map(|i| [i % 2048 / 2, i / 2048 / 2])
+            .collect()
+    };
+    let whole = [0xa000_0000, 0, 64 | (64 << 16)];
+
+    let (mut gpu, before) = detailed();
+    send(&mut gpu, &whole);
+    gpu.write(GP1, 0x0100_0000);
+    assert_eq!(changed(&mut gpu, &before), [[0; 2]; 0], "nothing arrived");
+
+    // One and a half rows arrive.
+    let (mut gpu, before) = detailed();
+    send(&mut gpu, &whole);
+    (0..48).for_each(|_| send(&mut gpu, &[0x001f_001f]));
+    gpu.write(GP1, 0x0100_0000);
+    let seen = changed(&mut gpu, &before);
+    assert!(seen.contains(&[63, 0]) && seen.contains(&[31, 1]));
+    assert!(seen.iter().all(|&[x, y]| y == 0 || y == 1 && x < 32));
+
+    // Another state takes over before the rest arrives.
+    let mut gpu = corrected(1, Geometry::Console);
+    let saved = bytes(&gpu);
+    send(&mut gpu, &whole);
+    (0..64 * 16).for_each(|_| send(&mut gpu, &[0x001f_001f]));
+    gpu.adopt(decode(&saved).unwrap());
+    send(&mut gpu, &[0x20ff_ffff, 0, 64, 64 << 16]);
+    let before = gpu.enhanced.as_mut().unwrap().pixels();
+    gpu.write(GP1, 0x0100_0000);
+    assert_eq!(changed(&mut gpu, &before), [[0; 2]; 0], "restored");
+
+    // The mask protects the rows that it covers.
+    let (mut gpu, _) = detailed();
+    send(
+        &mut gpu,
+        &[0xe600_0001, 0xa000_0000, 10 << 16, 64 | (10 << 16)],
+    );
+    (0..320).for_each(|_| send(&mut gpu, &[0x7c00_7c00]));
+    let before = gpu.enhanced.as_mut().unwrap().pixels();
+    send(&mut gpu, &[0xe600_0002]);
+    send(&mut gpu, &whole);
+    (0..64 * 32).for_each(|_| send(&mut gpu, &[0x001f_001f]));
+    let seen = changed(&mut gpu, &before);
+    assert!(seen.contains(&[0, 9]) && seen.contains(&[0, 20]));
+    assert!(seen.iter().all(|&[_, y]| !(10..20).contains(&y)));
+}
+
+#[test]
 fn restore_and_reset_rebuild_the_picture_from_the_console() {
     let mut r = Random(1234);
     let mut gpu = enhanced(1);

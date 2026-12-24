@@ -132,10 +132,12 @@ impl Tag {
 
     /// Replace one half of the word by the low half of `value`.
     fn with_half(mut self, high: bool, from: Self, value: u32) -> Self {
-        if self.z <= 0. || self.shift != 0 {
+        let from = from.half(false, value);
+        // Halves of different vertices make a corner whose depth is unknown.
+        let related = from.z <= 0. || from.z == self.z;
+        if self.z <= 0. || self.shift != 0 || !related {
             (self.x, self.y, self.shift) = (MISSING, MISSING, 0);
         }
-        let from = from.half(false, value);
         let x = if from.z > 0. {
             self.z = from.z;
             from.x
@@ -183,6 +185,9 @@ pub enum Move {
     LoadHalf(u32, usize, u32),
     /// Any other load to a CPU register.
     LoadOther(usize),
+    /// The load in progress to a CPU register never arrives, because the
+    /// current instruction loads the same one.
+    Cancel(usize),
     /// Whole word of a CPU register to a physical address.
     Store(Source, u32),
     /// SH of a CPU register to a physical address.
@@ -268,6 +273,11 @@ impl Tracker {
                 self.load(to, Tag::default());
                 None
             }
+            Move::Cancel(to) => {
+                let before = self.delayed.take().filter(|(r, _)| *r == to & 31);
+                self.set(to, before.map_or_else(Tag::default, |(_, tag)| tag));
+                None
+            }
             Move::StoreOther(address) => self.store(address, Tag::default()),
             Move::Store(from, address) if address != GP0 && !self.holds(from) => {
                 self.store(address, Tag::default())
@@ -321,7 +331,7 @@ impl Tracker {
             Move::ShiftRight(from, to, by) => {
                 self.set(to, self.register(from).unshifted(by));
             }
-            Move::LoadOther(_) | Move::StoreOther(_) => {}
+            Move::LoadOther(_) | Move::Cancel(_) | Move::StoreOther(_) => {}
             Move::StoreGte(from, address) => return self.store(address, self.gte(from)),
         }
         None
@@ -659,6 +669,47 @@ mod tests {
         assert_eq!(store(&mut tracker, before_load(8, WORD)), new);
         assert_eq!(store(&mut tracker, cpu(8, WORD)), Tag::default());
         assert_eq!(store(&mut tracker, before_load(9, WORD)), Tag::default());
+    }
+
+    #[test]
+    fn a_canceled_load_leaves_the_vertex_from_before_it() {
+        // The same pixel, so the word cannot tell them apart.
+        let old = tag();
+        let new = Tag { x: 52.5, ..old };
+        for before in [old, Tag::default()] {
+            let mut tracker = Tracker::default();
+            tracker.project(before);
+            tracker.follow(Move::FromGte(14, 8));
+            tracker.project(new);
+            tracker.follow(Move::FromGte(14, 8));
+            tracker.follow(Move::Cancel(8));
+            tracker.follow(Move::Load(0x1000, 8));
+            let stored = tracker.follow(Move::Store(before_load(8, WORD), GP0));
+            assert_eq!(stored, Some(before));
+        }
+    }
+
+    #[test]
+    fn halves_of_different_vertices_do_not_make_one() {
+        let near = tag();
+        let far = Tag { z: 400., ..near };
+        let store = |tracker: &mut Tracker, tag, high| {
+            tracker.project(tag);
+            tracker.follow(Move::StoreGte(14, 0x1000));
+            let value = if high { WORD >> 16 } else { WORD & 0xffff };
+            tracker.follow(Move::LoadHalf(0x1000 | u32::from(high) << 1, 8, value));
+            tracker.follow(Move::StoreHalf(
+                cpu(8, value),
+                0x2000 | u32::from(high) << 1,
+            ));
+        };
+        let mut tracker = Tracker::default();
+        store(&mut tracker, near, false);
+        store(&mut tracker, far, true);
+        assert_eq!(tracker.memory(0x2000).vertex(WORD), None);
+        // Both halves of the next one replace whatever was there.
+        store(&mut tracker, far, false);
+        assert_eq!(tracker.memory(0x2000).vertex(WORD), far.vertex(WORD));
     }
 
     #[test]
