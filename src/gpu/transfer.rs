@@ -173,10 +173,12 @@ impl Gpu {
             #[cfg(feature = "profile")]
             crate::profile::add(crate::profile::Counter::GpuFillPixels, u64::from(width));
             self.credit -= 9 + (width >> 3) as i32;
-            for x in 0..width {
-                // Fill bypasses both mask bits, draw offset and clipping.
-                self.vram[address(origin & !15, x, y)] = value as u16;
-            }
+            // Fill bypasses both mask bits, draw offset and clipping.
+            let (left, width) = ((origin & 1008) as usize, width as usize);
+            let row = &mut self.vram[address(0, 0, (origin >> 16) + y)..][..1024];
+            let right = (left + width).min(1024);
+            row[left..right].fill(value as u16);
+            row[..left + width - right].fill(value as u16);
         }
     }
 }

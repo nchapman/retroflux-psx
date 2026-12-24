@@ -180,6 +180,27 @@ fn masks_apply_to_upload_and_copy_but_not_fill() {
 }
 
 #[test]
+fn fill_wraps_at_both_edges_of_vram() {
+    let mut gpu = ready();
+    // 48x2 pixels at (1008, 511).
+    send(&mut gpu, &[0x0200_00ff, 511 << 16 | 1008, 2 << 16 | 48]);
+    for (y, row) in gpu.vram.as_chunks::<1024>().0.iter().enumerate() {
+        for (x, &pixel) in row.iter().enumerate() {
+            let filled = [511, 0].contains(&y) && !(32..1008).contains(&x);
+            assert_eq!(pixel, if filled { 31 } else { 0 }, "({x}, {y})");
+        }
+    }
+    // The widest fill covers whole rows from any column.
+    send(&mut gpu, &[0x0200_00ff, 5 << 16 | 512, 1 << 16 | 1023]);
+    assert!(
+        gpu.vram[5 * 1024..][..1024]
+            .iter()
+            .all(|&pixel| pixel == 31)
+    );
+    assert!(gpu.vram[6 * 1024..][..1024].iter().all(|&pixel| pixel == 0));
+}
+
+#[test]
 fn overlapping_copy_stages_128_pixels_at_a_time() {
     let mut gpu = ready();
     send(&mut gpu, &[0xa000_0000, 0, 0x10082]);
