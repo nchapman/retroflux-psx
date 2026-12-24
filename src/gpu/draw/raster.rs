@@ -95,7 +95,7 @@ pub(in crate::gpu) fn color(rgb: [i32; 3], dither: i32) -> u16 {
 }
 
 #[inline]
-pub(in crate::gpu) fn modulate(tex: u16, rgb: [i32; 3], dither: i32) -> u16 {
+fn modulate(tex: u16, rgb: [i32; 3], dither: i32) -> u16 {
     let scaled = std::array::from_fn(|i| (i32::from((tex >> (5 * i)) & 31) * rgb[i]) >> 4);
     color(scaled, dither) | (tex & 0x8000)
 }

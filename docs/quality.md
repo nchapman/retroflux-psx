@@ -334,6 +334,29 @@ repeat close results with multiple trials so the order alternates. Keep the
 reports private. Neither the native boot probe nor a selected fast interval
 establishes a gameplay win.
 
+## Checking enhanced pictures
+
+`mise run check` covers the software renderer. `mise run test:hardware`
+compares it with the GPU one on this machine. To replay every frozen route
+beside the stock machine, and fail if RAM, audio, saves or states differ:
+
+```sh
+python3 -B tools/enhanced_run.py --exact --options retroflux_psx_internal_resolution=2x
+```
+
+Without geometry correction, `--exact` also finds each stock pixel in the
+enhanced picture. To require that both renderers agree on every pixel:
+
+```sh
+scaled=retroflux_psx_internal_resolution=2x,retroflux_psx_geometry_correction=textures
+python3 -B tools/enhanced_run.py --exact --features hardware \
+  --against "$scaled" --options "$scaled,retroflux_psx_renderer=hardware"
+```
+
+These replays fail if the GPU gives up. `profile_run.py --options` times a
+window with enhancements. Rates on one machine say little about another, so
+test handheld performance on the device.
+
 ## Profiling frozen gameplay
 
 Use Python 3.11+ and the same trusted local configuration as `doctor`.

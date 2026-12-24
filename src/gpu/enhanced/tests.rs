@@ -43,7 +43,7 @@ fn scaled(gpu: &Gpu, x: usize, y: usize) -> u16 {
 /// The console's picture survives as the top-left subpixel of every pixel.
 fn assert_contains_native(gpu: &Gpu, context: &str) {
     let shift = gpu.enhanced.as_ref().unwrap().shift();
-    let surface = &gpu.enhanced.as_ref().unwrap().surface;
+    let surface = gpu.enhanced.as_ref().unwrap().software();
     for (y, native) in gpu.vram.as_chunks::<1024>().0.iter().enumerate() {
         let row = surface.row(y << shift).iter().step_by(1 << shift);
         let differs = row.zip(native).position(|(a, b)| a != b);
@@ -64,6 +64,12 @@ fn point(r: &mut Random) -> u32 {
 // Draw only left of the texture pages and invalidate the texture cache, which
 // otherwise holds texels that a draw has already overwritten.
 fn random_command(r: &mut Random, gpu: &mut Gpu) {
+    random_command_within(r, gpu, 500);
+}
+
+// `right` is the least right edge of the drawing area, of 640 at most if
+// draws are to leave textures alone.
+fn random_command_within(r: &mut Random, gpu: &mut Gpu, right: u32) {
     let page = 10 + r.below(3) + 16 * r.below(2);
     let mode = page | (r.below(4) << 5) | (r.below(3) << 7);
     let clut = 0x7800 | (40 + r.below(10));
@@ -80,7 +86,7 @@ fn random_command(r: &mut Random, gpu: &mut Gpu) {
                     0
                 },
             0xe300_0000 | r.below(64) | (r.below(64) << 10),
-            0xe400_0000 | (500 + r.below(140)) | ((300 + r.below(212)) << 10),
+            0xe400_0000 | (right + r.below(140)) | ((300 + r.below(212)) << 10),
             0xe500_0000 | r.below(64) | (r.below(64) << 11),
             0xe600_0000 | r.below(4),
         ],
@@ -278,7 +284,7 @@ fn scaled_pixels_match_the_reviewed_reference() {
         }
         let mut hash = blake3::Hasher::new();
         for y in 0..512 << shift {
-            let row = gpu.enhanced.as_ref().unwrap().surface.row(y);
+            let row = gpu.enhanced.as_ref().unwrap().software().row(y);
             let bytes: Vec<_> = row.iter().flat_map(|p| p.to_le_bytes()).collect();
             hash.update(&bytes);
         }
@@ -415,7 +421,11 @@ fn restore_and_reset_rebuild_the_picture_from_the_console() {
 
 fn corrected(shift: u32, geometry: Geometry) -> Gpu {
     let mut gpu = Gpu::default();
-    gpu.enhance_picture(Settings { shift, geometry });
+    gpu.enhance_picture(Settings {
+        shift,
+        geometry,
+        ..Settings::default()
+    });
     send(&mut gpu, &[0xe400_0000 | 1023 | (511 << 10)]);
     gpu
 }
@@ -573,4 +583,216 @@ fn any_precise_corners_leave_the_console_alone() {
     }
     assert!(gpu.vram == stock.vram);
     assert!(bytes(&gpu) == bytes(&stock));
+}
+
+/// Needs a physical GPU: `mise run test:hardware`.
+#[cfg(feature = "hardware")]
+mod hardware {
+    use super::*;
+
+    fn pair(shift: u32, geometry: Geometry) -> [Gpu; 2] {
+        [false, true].map(|hardware| pair_member(shift, geometry, hardware))
+    }
+
+    fn pair_member(shift: u32, geometry: Geometry, hardware: bool) -> Gpu {
+        let mut gpu = Gpu::default();
+        gpu.enhance_picture(Settings {
+            shift,
+            geometry,
+            hardware,
+        });
+        assert_eq!(gpu.hardware_rendering(), hardware);
+        gpu
+    }
+
+    fn assert_same_surface([software, hardware]: &mut [Gpu; 2], context: &str) {
+        assert!(hardware.hardware_rendering(), "{context}: fell back");
+        let a = software.enhanced.as_mut().unwrap().pixels();
+        let b = hardware.enhanced.as_mut().unwrap().pixels();
+        let width = 1024 << software.enhanced.as_ref().unwrap().shift();
+        let differs = a.iter().zip(&b).position(|(a, b)| a != b);
+        let at = differs.map(|i| (i % width, i / width, a[i], b[i]));
+        assert_eq!(at, None, "{context}: x, y, software, hardware");
+    }
+
+    fn assert_same_frame([software, hardware]: &[Gpu; 2], context: &str) {
+        let (a, w, h) = software.enhanced_frame();
+        let (b, width, height) = hardware.enhanced_frame();
+        assert_eq!([w, h], [width, height], "{context}");
+        let differs = a.iter().zip(b).position(|(a, b)| a != b);
+        assert_eq!(differs.map(|i| (i % w, i / w)), None, "{context}");
+    }
+
+    // Overwrite textures, including those that earlier draws still need.
+    fn random_transfer(r: &mut Random, gpu: &mut Gpu) {
+        let [x, y] = [r.below(1024), r.below(512)];
+        let size = (1 + r.below(70)) | ((1 + r.below(40)) << 16);
+        if r.below(2) == 0 {
+            let from = r.below(1024) | (r.below(512) << 16);
+            return send(gpu, &[0x8000_0000, from, x | (y << 16), size]);
+        }
+        send(gpu, &[0xa000_0000, x | (y << 16), size]);
+        for _ in 0..((size & 0xffff) * (size >> 16)).div_ceil(2) {
+            let word = r.next();
+            send(gpu, &[word]);
+        }
+    }
+
+    // Unrounded positions for the triangles of random commands to find.
+    fn random_projection(r: &mut Random, gpu: &mut Gpu) {
+        let base = point(r);
+        send(gpu, &[0x3400_0000 | (r.next() & 0xff_ffff)]);
+        for i in 0..3 {
+            let [x, y] = [base & 0xffff, base >> 16].map(|v| f64::from(v as i16));
+            let [dx, dy] = [0; 2].map(|_: i32| f64::from(r.below(60_000)) / 256.);
+            send_vertex(gpu, x + dx, y + dy, f64::from(1 + r.below(3000)));
+            // The second corner's attribute selects a texture page.
+            let page = (0x010a + r.below(3)) << 16;
+            let uv = (r.next() & 0xffff) | if i == 1 { page } else { 0x7a00_0000 };
+            send(gpu, &[uv]);
+            if i < 2 {
+                send(gpu, &[r.next() & 0xff_ffff]);
+            }
+        }
+    }
+
+    fn run(gpus: &mut [Gpu; 2], seed: u32, mut commands: impl FnMut(&mut Random, &mut Gpu)) {
+        for gpu in gpus {
+            commands(&mut Random(seed), gpu);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn both_renderers_draw_the_same_pixels() {
+        for shift in 1..=3 {
+            for seed in 1..=6 {
+                let mut gpus = pair(shift, Geometry::Perspective);
+                run(&mut gpus, seed, fill_noise);
+                // Compare early to keep a failure small, then at length.
+                for (round, count) in [1, 5, 40, 400].into_iter().enumerate() {
+                    run(&mut gpus, seed * 100 + round as u32, |r, gpu| {
+                        for _ in 0..count {
+                            random_command(r, gpu);
+                            match r.below(8) {
+                                0 => random_transfer(r, gpu),
+                                1..4 => random_projection(r, gpu),
+                                _ => (),
+                            }
+                        }
+                    });
+                    let context = format!("{}x, seed {seed}, round {round}", 1 << shift);
+                    assert_same_surface(&mut gpus, &context);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn draws_into_textures_show_in_later_draws() {
+        for seed in 1..=20 {
+            let mut gpus = pair(1, Geometry::Perspective);
+            run(&mut gpus, seed, fill_noise);
+            run(&mut gpus, seed * 100, |r, gpu| {
+                for _ in 0..200 {
+                    random_command_within(r, gpu, 880);
+                    random_projection(r, gpu);
+                }
+            });
+            assert_same_surface(&mut gpus, &format!("seed {seed}"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn both_renderers_fill_the_whole_surface() {
+        for shift in 1..=3 {
+            let mut gpus = pair(shift, Geometry::Console);
+            run(&mut gpus, 9, |r, gpu| {
+                fill_noise(r, gpu);
+                send(gpu, &[0xe400_0000 | 1023 | (511 << 10), 0xe100_0000]);
+                // More layers than one batch holds.
+                for i in 0..12 {
+                    send(gpu, &[0x6210_2030 * (1 + (i & 1)), 0, 0x01ff_03ff]);
+                }
+                send(gpu, &[0x8000_0000, 0x0007_0009, 0x0101_0203, 0]);
+            });
+            assert_same_surface(&mut gpus, "layers and a copy of everything");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn both_renderers_present_the_same_frames() {
+        for shift in 1..=3 {
+            // 320x240, 640x480i, 368x240 and 24-bit video.
+            for mode in [1, 0x27, 0x40, 0x11] {
+                let mut gpus = pair(shift, Geometry::Console);
+                run(&mut gpus, mode + 1, fill_noise);
+                for frame in 0..6 {
+                    run(&mut gpus, 50 + frame, |r, gpu| {
+                        gpu.write(GP1, 0x0300_0000);
+                        gpu.write(GP1, 0x0800_0000 | mode);
+                        gpu.write(GP1, 0x0500_0000 | (frame * 200) | ((frame * 100) << 10));
+                        for _ in 0..20 {
+                            random_command(r, gpu);
+                            // Draw to lines before and after they are shown.
+                            send(gpu, &[0x0100_0000]);
+                            gpu.advance(20_000);
+                        }
+                        present(gpu);
+                    });
+                    let context = format!("{}x, mode {mode:x}, frame {frame}", 1 << shift);
+                    assert_same_frame(&gpus, &context);
+                }
+                assert_same_surface(&mut gpus, "after presenting");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn restore_discards_work_in_progress() {
+        let mut gpus = pair(1, Geometry::Console);
+        run(&mut gpus, 3, fill_noise);
+        let saved = bytes(&gpus[0]);
+        run(&mut gpus, 4, |r, gpu| {
+            present(gpu);
+            for _ in 0..50 {
+                random_command(r, gpu);
+            }
+            gpu.advance(100_000);
+            gpu.adopt(decode(&saved).unwrap());
+        });
+        assert_same_surface(&mut gpus, "restored");
+        run(&mut gpus, 5, |_, gpu| present(gpu));
+        assert_same_frame(&gpus, "restored");
+    }
+
+    #[test]
+    #[ignore = "requires a physical GPU"]
+    fn a_lost_gpu_hands_over_to_software() {
+        // Software goes no further than 4x.
+        for (shift, after) in [(1, 1), (3, 2)] {
+            let mut gpu = pair_member(shift, Geometry::Console, true);
+            let mut r = Random(8);
+            fill_noise(&mut r, &mut gpu);
+            // A loss shows when a picture is due, so turn the display on.
+            gpu.write(GP1, 0x0300_0000);
+            present(&mut gpu);
+            assert!(gpu.hardware_rendering());
+            gpu.enhanced.as_mut().unwrap().lose_hardware();
+            random_command(&mut r, &mut gpu);
+            present(&mut gpu);
+            assert!(!gpu.hardware_rendering());
+            assert_eq!(gpu.enhanced.as_ref().unwrap().shift(), after);
+            assert_contains_native(&gpu, "handed over");
+            assert_frame_contains_native(&gpu, after);
+            random_command(&mut r, &mut gpu);
+            present(&mut gpu);
+            assert_contains_native(&gpu, "continued");
+            assert_frame_contains_native(&gpu, after);
+        }
+    }
 }

@@ -1293,7 +1293,11 @@ mod tests {
             system.serialize(&mut state).unwrap();
             (system, state)
         };
-        let settings = |geometry| Settings { shift: 1, geometry };
+        let settings = |geometry| Settings {
+            shift: 1,
+            geometry,
+            ..Settings::default()
+        };
         let (_, stock) = run(Settings::default());
         // The corner is at (10.5, 5.5), which the console rounds down.
         for (geometry, corner) in [
@@ -1325,6 +1329,7 @@ mod tests {
         system.enhance(Settings {
             shift: 1,
             geometry: Geometry::Precise,
+            ..Settings::default()
         });
         let devices = &mut system.bus.devices;
         for word in [0xe407_ffff, 0x20ff_ffff] {

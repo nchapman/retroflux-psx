@@ -168,6 +168,8 @@ const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 const RESOLUTION: &str = "retroflux_psx_internal_resolution";
 const GEOMETRY: &str = "retroflux_psx_geometry_correction";
+#[cfg(feature = "hardware")]
+const RENDERER: &str = "retroflux_psx_renderer";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
@@ -183,13 +185,23 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
             .iter()
             .position(|value| options.contains(&(key, value)))
     };
+    #[cfg(feature = "hardware")]
+    let hardware = options.contains(&(RENDERER, "hardware"));
+    #[cfg(not(feature = "hardware"))]
+    let hardware = false;
+    let mut shift = chosen(RESOLUTION, &["2x", "4x", "8x"]).map_or(0, |i| i as u32 + 1);
+    if !hardware && shift > gpu::MAX_SOFTWARE_SHIFT {
+        eprintln!("PSX: drawing at 4x, because 8x needs the hardware renderer");
+        shift = gpu::MAX_SOFTWARE_SHIFT;
+    }
     gpu::Settings {
-        shift: chosen(RESOLUTION, &["2x", "4x"]).map_or(0, |i| i as u32 + 1),
+        shift,
         geometry: match chosen(GEOMETRY, &["vertices", "textures"]) {
             Some(0) => gpu::Geometry::Precise,
             Some(_) => gpu::Geometry::Perspective,
             None => gpu::Geometry::Console,
         },
+        hardware,
     }
 }
 
@@ -220,7 +232,18 @@ impl Emulator for Core {
             key: RESOLUTION,
             description: "Internal resolution (more demanding, reload required)",
             default: "1x",
-            values: &["1x", "2x", "4x"],
+            values: if cfg!(feature = "hardware") {
+                &["1x", "2x", "4x", "8x"]
+            } else {
+                &["1x", "2x", "4x"]
+            },
+        },
+        #[cfg(feature = "hardware")]
+        CoreOption {
+            key: RENDERER,
+            description: "Renderer of enhanced pictures (reload required)",
+            default: "software",
+            values: &["software", "hardware"],
         },
         CoreOption {
             key: GEOMETRY,
@@ -242,6 +265,8 @@ impl Emulator for Core {
         PAD2,
         CARD2,
         RESOLUTION,
+        #[cfg(feature = "hardware")]
+        RENDERER,
         GEOMETRY,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
@@ -398,6 +423,15 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eightfold_resolution_needs_the_hardware_renderer() {
+        let shift = |options: &[(&str, &str)]| enhancements(options).shift;
+        assert_eq!(shift(&[(RESOLUTION, "4x")]), 2);
+        assert_eq!(shift(&[(RESOLUTION, "8x")]), 2);
+        #[cfg(feature = "hardware")]
+        assert_eq!(shift(&[(RESOLUTION, "8x"), (RENDERER, "hardware")]), 3);
+    }
 
     #[test]
     fn countdown_ignores_disabled_sources_without_losing_the_longest_delay() {

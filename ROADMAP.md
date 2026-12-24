@@ -44,11 +44,13 @@ change the reference pins to make an enhancement pass.
 - [ ] Support GameShark codes and additional media formats including PBP.
 - [ ] Implement multitap routing and verify more than two players.
 
-## Enhanced software rendering
+## Enhanced rendering
 
-- [ ] Render at higher internal resolutions, starting with 2×, and verify
-  transfers, readback, scanout, restore and performance.
-- [ ] Add PGXP geometry stabilization and perspective-correct textures.
+- [x] Render at 2× and 4× in software without changing emulated state.
+- [x] Add PGXP geometry stabilization and perspective-correct textures.
+- [x] Render the same pixels on the GPU, and 8× (`hardware` feature).
+- [ ] Measure and tune on handheld devices. So far only one Mac was timed.
+- [ ] Show GPU pictures without copying them back (needs SDK support).
 
 ## Stock acceptance contract
 

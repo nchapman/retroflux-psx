@@ -121,8 +121,8 @@ fn differing(stock: &Output, enhanced: &Output) -> usize {
         .sum()
 }
 
-/// Replay a stock and an enhanced machine side by side. Any difference in
-/// audio, RAM, saves or save states is an error; picture differences are
+/// Replay a stock (or otherwise simpler) and an enhanced machine side by side.
+/// Pictures of equal size are compared in full. Any difference in audio, RAM, saves or save states is an error; picture differences are
 /// counted, since geometry correction is meant to move pixels.
 pub(super) fn compare(
     stock: NativeSession<Core>,

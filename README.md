@@ -38,6 +38,22 @@ Two cards double the raw save size from 128 to 256 KiB. Follow the
 [card migration instructions](docs/playtesting.md#second-memory-card) to preserve slot 1.
 Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with `main`.
 
+## Enhanced graphics (playtesting only)
+
+These core options are off by default and need a reload. They change only the
+picture: game logic, sound, saves and save states stay those of the console.
+
+- **Internal resolution** draws at 2× or 4×.
+- **Geometry correction** steadies wobbling polygons (`vertices`) and also
+  straightens warped textures (`textures`). It works at 1× too.
+- **Renderer** can move this work to the GPU through Metal or Vulkan and adds
+  8×. It is only in builds with `--features hardware`. Without a usable GPU
+  it continues in software, at 4× at most.
+
+The console's own picture is always drawn as well, so every enhancement
+costs extra time. Loading a state shows the console's picture until the game
+draws the next one. [How it works](PLAN.md#enhanced-pictures).
+
 ## Multi-disc games (playtesting only)
 
 On `main` for macOS and Linux, launch the `.m3u` playlist, not an individual

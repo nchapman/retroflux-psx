@@ -96,6 +96,25 @@ samples. It is not a global synchronization reset. In particular, restoring
 across a BIOS mode change must recover the old display state and the pending
 transition, not retain geometry or timing from the discarded future.
 
+## Enhanced pictures
+
+The stock 1× renderer always runs. Its VRAM is the only one that the guest
+reads, that timing depends on and that states save. With an enhancement on,
+[`gpu/enhanced.rs`](src/gpu/enhanced.rs) passes the same draws to a second
+renderer that owns a scaled copy of VRAM and is only ever shown.
+
+- Textures and palettes come from 1× VRAM, so there is no scaled texture to
+  go stale. Uploads and restored states replicate native pixels.
+- [`precision.rs`](src/precision.rs) follows projected vertices from the GTE
+  through registers and RAM to GPU commands. A vertex whose rounded position
+  does not match the command is drawn as the console would.
+- [`software.rs`](src/gpu/enhanced/software.rs) and
+  [`hardware.rs`](src/gpu/enhanced/hardware.rs) draw the same
+  [primitives](src/gpu/enhanced/prim.rs) in integer math and must agree on
+  every pixel. The GPU one collects a frame, bins it into tiles and runs a
+  compute shader. Emulated state never waits for it; only the finished
+  picture is read back. A GPU error switches to software for good.
+
 ## Design for branching from day one
 
 Use a versioned, content- and configuration-bound state layout. Each device

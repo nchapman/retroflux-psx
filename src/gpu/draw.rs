@@ -3,12 +3,12 @@ mod raster;
 
 use super::enhanced::{
     Geometry, Source,
-    prim::{Corner, Prim, Target},
+    prim::{Corner, Prim, Target, triangle_area},
 };
 use super::{Gpu, Pending};
 use crate::precision::Precise;
 use raster::Span;
-pub(super) use raster::{Paint, color, modulate};
+pub(super) use raster::{Paint, color};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, Default)]
@@ -116,7 +116,12 @@ impl Drawing {
 impl Gpu {
     /// Issue the same draw to the enhanced picture. Call this before drawing
     /// natively, while VRAM still holds what the primitive's texels read.
-    fn enhance(&mut self, resolve: impl FnOnce(&Target<'_>) -> Option<Prim>) {
+    /// `area` contains every native pixel that may change, if it is on screen.
+    fn enhance(
+        &mut self,
+        area: impl FnOnce() -> [i32; 4],
+        resolve: impl FnOnce(&Target<'_>) -> Option<Prim>,
+    ) {
         let skip = self.skipped_rows();
         let Some(enhanced) = &mut self.enhanced else {
             return;
@@ -134,6 +139,10 @@ impl Gpu {
             };
             enhanced.draw(&prim, source);
         }
+        let [x0, y0, x1, y1] = area();
+        let [left, top, right, bottom] = self.drawing.bounds();
+        let (x0, y0) = (x0.max(left), y0.max(top));
+        enhanced.touch([x0, y0, x1.min(right) - x0, y1.min(bottom) - y0]);
     }
 
     fn palette(&mut self, clut: u32) {
@@ -186,7 +195,8 @@ impl Gpu {
         } else {
             1
         };
-        self.enhance(|target| {
+        let area = || [x0, y0, x0 + w, y0 + h];
+        self.enhance(area, |target| {
             let step = |d: i32| i64::from(d) << 12;
             let origin = Vertex {
                 x: x0,
@@ -286,11 +296,17 @@ impl Gpu {
                 continue;
             }
             if let Some(run) = run.replace(Run::new(i, point)) {
-                self.enhance(|target| run.resolve(target, op, color, slopes));
+                self.enhance(
+                    || run.area(),
+                    |target| run.resolve(target, op, color, slopes),
+                );
             }
         }
         if let Some(run) = run {
-            self.enhance(|target| run.resolve(target, op, color, slopes));
+            self.enhance(
+                || run.area(),
+                |target| run.resolve(target, op, color, slopes),
+            );
         }
     }
 
@@ -368,15 +384,18 @@ impl Gpu {
         if c.y - a.y >= 512 || a.x.max(b.x).max(c.x) - core.x >= 1024 {
             return;
         }
-        self.enhance(|target| {
-            target.triangle(
-                op,
-                std::array::from_fn(|i| Corner {
-                    vertex: corners[i],
-                    precise: precise[i],
-                }),
-            )
-        });
+        self.enhance(
+            || triangle_area(corners),
+            |target| {
+                target.triangle(
+                    op,
+                    std::array::from_fn(|i| Corner {
+                        vertex: corners[i],
+                        precise: precise[i],
+                    }),
+                )
+            },
+        );
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if area == 0 {
             return;
@@ -497,6 +516,13 @@ impl Run {
         true
     }
 
+    /// Left, top, right, bottom.
+    fn area(&self) -> [i32; 4] {
+        let [x, y] = self.start;
+        let [dx, dy] = self.step.map(|d| d * (self.len - 1));
+        [x, y + dy.min(0), x + dx + 1, y + dy.max(0) + 1]
+    }
+
     fn resolve(
         self,
         target: &Target<'_>,
@@ -506,19 +532,15 @@ impl Run {
     ) -> Option<Prim> {
         let last = self.len - 1;
         let [dx, dy] = self.step;
+        let [x, y, right, bottom] = self.area();
         // An upward run starts at its last pixel.
         let first = self.first + if dy < 0 { last } else { 0 };
-        let origin = Vertex {
-            x: self.start[0],
-            y: self.start[1] + last * dy.min(0),
-            attr: [0; 5],
-        };
+        let origin = Vertex { x, y, attr: [0; 5] };
         let mut steps = [[0; 2]; 5];
         for (step, slope) in steps.iter_mut().zip(slopes) {
             *step = [dx, dy].map(|d| i64::from(d * slope));
         }
-        let size = [1 + last * dx, 1 + last * dy.abs()];
-        let mut prim = target.rectangle(op, origin, size, steps)?;
+        let mut prim = target.rectangle(op, origin, [right - x, bottom - y], steps)?;
         for i in 0..3 {
             let value = (color[i] << 12) + slopes[i] * first;
             prim.attr[i].base = prim.attr[i].base.wrapping_add((value as u32) << 12);

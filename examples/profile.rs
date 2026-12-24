@@ -29,6 +29,8 @@ struct Options {
     frames: Option<usize>,
     repeat: usize,
     core: Vec<(String, String)>,
+    // Baseline of a parity run; stock unless given.
+    against: Vec<(String, String)>,
 }
 
 impl Options {
@@ -48,15 +50,18 @@ impl Options {
             "instrument" | "summary" if cfg!(feature = "profile") => (),
             _ => return Err("unsupported capture mode for this build".into()),
         }
-        let core = flags.remove("--options").unwrap_or_default();
-        let core = core
-            .split(',')
-            .filter(|pair| !pair.is_empty())
-            .map(|pair| {
-                let (key, value) = pair.split_once('=').ok_or("expected key=value")?;
-                Ok((key.to_owned(), value.to_owned()))
-            })
-            .collect::<Result<_, CoreError>>()?;
+        let mut core_options = |flag: &str| {
+            let list = flags.remove(flag).unwrap_or_default();
+            list.split(',')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| {
+                    let (key, value) = pair.split_once('=').ok_or("expected key=value")?;
+                    Ok((key.to_owned(), value.to_owned()))
+                })
+                .collect::<Result<Vec<_>, CoreError>>()
+        };
+        let core = core_options("--options")?;
+        let against = core_options("--against")?;
         let mut number = |key: &str| -> Result<Option<usize>, CoreError> {
             let n = flags.remove(key).map(|s| s.parse::<usize>()).transpose()?;
             if n == Some(0) {
@@ -76,6 +81,7 @@ impl Options {
             frames,
             repeat,
             core,
+            against,
         })
     }
 
@@ -199,11 +205,11 @@ fn main() -> Result<(), CoreError> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut input = io::stdin().lock();
     let data = selection(&mut input, &options)?;
-    let core: Vec<_> = options
-        .core
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
+    let [core, against] = [&options.core, &options.against].map(|list| {
+        list.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>()
+    });
     let bios = fs::read(field(&data, "bios")?)?;
     for case in data["cases"].as_array().ok_or("missing routes")? {
         let disc = Path::new(field(case, "content")?);
@@ -225,7 +231,7 @@ fn main() -> Result<(), CoreError> {
         }
         if options.mode == "parity" {
             let script = &script[..window.range.end];
-            let row = parity::compare(window.load(&[])?, window.load(&core)?, script)?;
+            let row = parity::compare(window.load(&against)?, window.load(&core)?, script)?;
             println!("{row}");
             continue;
         }

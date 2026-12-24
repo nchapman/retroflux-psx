@@ -12,6 +12,8 @@
 //!
 //! Policies for scaling 2D and dithering follow Beetle PSX 0e58788
 //! (gpu_polygon.c, gpu_uv_phase.h, gpu.c), GPL-2.0-or-later; see NOTICE-Beetle.
+#[cfg(feature = "hardware")]
+mod hardware;
 pub(super) mod prim;
 mod software;
 #[cfg(test)]
@@ -70,6 +72,51 @@ pub(crate) struct Settings {
     /// Draw at `1 << shift` times the native resolution.
     pub shift: u32,
     pub geometry: Geometry,
+    /// Draw on a GPU if there is one.
+    pub hardware: bool,
+}
+
+impl Settings {
+    /// Whether the picture can differ from the console's own.
+    pub fn enhances(self) -> bool {
+        self.shift != 0 || self.geometry != Geometry::Console
+    }
+}
+
+/// More would take too much memory and time without a GPU.
+pub(crate) const MAX_SOFTWARE_SHIFT: u32 = 2;
+
+/// Scaled VRAM and whoever draws it.
+enum Surface {
+    Software(Box<Software>),
+    #[cfg(feature = "hardware")]
+    Hardware(Box<hardware::Hardware>),
+}
+
+impl Surface {
+    fn new(shift: u32, hardware: bool) -> Self {
+        #[cfg(feature = "hardware")]
+        if hardware {
+            match hardware::Hardware::new(shift) {
+                Ok(renderer) => return Self::Hardware(Box::new(renderer)),
+                Err(e) => eprintln!("PSX: drawing in software, without the GPU: {e}"),
+            }
+        }
+        let shift = if hardware {
+            shift.min(MAX_SOFTWARE_SHIFT)
+        } else {
+            shift
+        };
+        Self::Software(Box::new(Software::new(shift)))
+    }
+
+    fn shift(&self) -> u32 {
+        match self {
+            Self::Software(s) => s.shift,
+            #[cfg(feature = "hardware")]
+            Self::Hardware(h) => h.shift,
+        }
+    }
 }
 
 /// How the console scanned out one line.
@@ -93,11 +140,10 @@ pub(super) enum LineSource {
     Video,
 }
 
-#[derive(Clone)]
 pub(super) struct Enhanced {
     pub geometry: Geometry,
     pub vertices: Vertices,
-    surface: Software,
+    surface: Surface,
     // Mirrors of the display's woven surface and its last presentation.
     woven: Vec<u32>,
     published: Vec<u32>,
@@ -121,51 +167,94 @@ fn unwrap([x, y, w, h]: Rect) -> impl Iterator<Item = Rect> {
 
 impl Enhanced {
     pub fn new(settings: Settings) -> Self {
-        let shift = settings.shift;
+        let surface = Surface::new(settings.shift, settings.hardware);
+        // May be less than requested.
+        let shift = surface.shift();
         Self {
             geometry: settings.geometry,
             vertices: Vertices::new(settings.geometry, 0),
-            surface: Software::new(shift),
+            surface,
             woven: vec![0; (STRIDE * MAX_ROWS) << (2 * shift)],
             published: Vec::new(),
             published_width: 0,
         }
     }
 
-    #[cfg(test)]
-    pub fn pixel(&self, x: usize, y: usize) -> u16 {
-        self.surface.row(y)[x]
+    pub fn shift(&self) -> u32 {
+        self.surface.shift()
     }
 
-    pub fn shift(&self) -> u32 {
-        self.surface.shift
+    /// Whether a GPU draws the picture.
+    #[cfg(all(test, feature = "hardware"))]
+    pub fn hardware(&self) -> bool {
+        !matches!(self.surface, Surface::Software(_))
+    }
+
+    /// Why the GPU has failed. Nothing it has drawn since can be trusted.
+    pub fn failure(&self) -> Option<&str> {
+        match &self.surface {
+            Surface::Software(_) => None,
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.failure(),
+        }
+    }
+
+    /// Continue without the GPU. Follow this with [`Self::restore`].
+    pub fn give_up_hardware(&mut self) {
+        let reason = self.failure().unwrap_or("unknown error");
+        eprintln!("PSX: continuing in software, because the GPU failed: {reason}");
+        let shift = self.shift().min(MAX_SOFTWARE_SHIFT);
+        self.surface = Surface::Software(Box::new(Software::new(shift)));
+    }
+
+    /// The console is about to change native pixels, or has.
+    pub fn touch(&mut self, rect: Rect) {
+        match &mut self.surface {
+            Surface::Software(_) => _ = rect,
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.touch(rect),
+        }
     }
 
     pub fn draw(&mut self, prim: &Prim, source: Source<'_>) {
-        self.surface.draw(prim, source);
+        match &mut self.surface {
+            Surface::Software(s) => s.draw(prim, source),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.draw(prim, source),
+        }
     }
 
     pub fn fill(&mut self, rgb: u32, rect: Rect, skip: Option<u32>, source: Source<'_>) {
         for rect in unwrap(rect) {
             self.draw(&Prim::fill(rgb, rect, skip, self.shift()), source);
         }
+        self.touch(rect);
     }
 
     /// Follow a completed native copy.
     pub fn copy(&mut self, copy: Copy, vram: &[u16]) {
+        let [x, y] = copy.to;
+        let [w, h] = copy.size;
         if copy.feeds_back() {
-            let [x, y] = copy.to;
-            let [w, h] = copy.size;
-            self.seed(vram, [x, y, w, h]);
-        } else {
-            self.surface.copy(copy);
+            return self.seed(vram, [x, y, w, h]);
+        }
+        self.touch([x, y, w, h]);
+        match &mut self.surface {
+            Surface::Software(s) => s.copy(copy),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.copy(copy),
         }
     }
 
     /// Adopt native pixels that have no scaled counterpart.
     pub fn seed(&mut self, vram: &[u16], rect: Rect) {
+        self.touch(rect);
         for rect in unwrap(rect) {
-            self.surface.seed(vram, rect);
+            match &mut self.surface {
+                Surface::Software(s) => s.seed(vram, rect),
+                #[cfg(feature = "hardware")]
+                Surface::Hardware(h) => h.seed(vram, rect),
+            }
         }
     }
 
@@ -178,6 +267,10 @@ impl Enhanced {
 
     /// Start over from the native machine, which sharpens as it redraws.
     pub fn restore(&mut self, vram: &[u16], woven: &[u32], published: (&[u32], usize)) {
+        #[cfg(feature = "hardware")]
+        if let Surface::Hardware(h) = &mut self.surface {
+            h.discard();
+        }
         self.seed(vram, [0, 0, 1024, 512]);
         let shift = self.shift();
         self.woven.clear();
@@ -192,6 +285,15 @@ impl Enhanced {
         let shift = self.shift();
         let stride = STRIDE << shift;
         let visible = line.visible.start << shift..line.visible.end << shift;
+        #[cfg(feature = "hardware")]
+        if let Surface::Hardware(h) = &mut self.surface {
+            match line.source {
+                LineSource::Vram { x, y } => {
+                    h.scan(line.y, line.visible.clone(), [x, y], &mut self.woven);
+                }
+                _ => h.supersede(line.y),
+            }
+        }
         for sub in 0..1 << shift {
             let row = &mut self.woven[((line.y << shift) + sub) * stride..][..line.width << shift];
             row[..visible.start].fill(0);
@@ -200,7 +302,15 @@ impl Enhanced {
             match line.source {
                 LineSource::Blank => row.fill(0),
                 LineSource::Vram { x, y } => {
-                    let source = self.surface.row((y << shift) + sub);
+                    // A GPU delivers the line by the next presentation.
+                    #[cfg_attr(
+                        not(feature = "hardware"),
+                        expect(irrefutable_let_patterns, reason = "the only surface")
+                    )]
+                    let Surface::Software(surface) = &self.surface else {
+                        continue;
+                    };
+                    let source = surface.row((y << shift) + sub);
                     let tail = &source[x << shift..];
                     let (first, wrapped) = row.split_at_mut(tail.len().min(row.len()));
                     for (out, input) in [(first, tail), (wrapped, source)] {
@@ -226,12 +336,20 @@ impl Enhanced {
         for row in self.woven.chunks_exact_mut(stride).take(rows << shift) {
             row[..columns << shift].fill(0);
         }
+        #[cfg(feature = "hardware")]
+        if let Surface::Hardware(h) = &mut self.surface {
+            h.clear(rows, columns);
+        }
     }
 
     pub fn publish(&mut self, x: usize, width: usize, height: usize) {
         let shift = self.shift();
         let stride = STRIDE << shift;
         self.vertices.next_frame();
+        #[cfg(feature = "hardware")]
+        if let Surface::Hardware(h) = &mut self.surface {
+            h.collect(&mut self.woven);
+        }
         self.published_width = width << shift;
         self.published.clear();
         for row in self.woven.chunks_exact(stride).take(height << shift) {
@@ -256,5 +374,43 @@ fn magnify(pixels: &[u32], width: usize, shift: u32, out: &mut Vec<u32>) {
         for _ in 1..1 << shift {
             out.extend_from_within(start..start + (width << shift));
         }
+    }
+}
+
+#[cfg(test)]
+impl Enhanced {
+    #[cfg(feature = "hardware")]
+    pub fn lose_hardware(&mut self) {
+        if let Surface::Hardware(h) = &mut self.surface {
+            h.lose_device();
+        }
+    }
+
+    #[cfg(feature = "hardware")]
+    pub fn pixels(&mut self) -> Vec<u16> {
+        match &mut self.surface {
+            Surface::Software(s) => s.pixels.clone(),
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(h) => h.pixels(),
+        }
+    }
+
+    pub fn pixel(&self, x: usize, y: usize) -> u16 {
+        self.software().row(y)[x]
+    }
+
+    fn software(&self) -> &Software {
+        match &self.surface {
+            Surface::Software(s) => s,
+            #[cfg(feature = "hardware")]
+            Surface::Hardware(_) => panic!("read all pixels at once"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Clone for Enhanced {
+    fn clone(&self) -> Self {
+        panic!("a GPU cannot be copied, and only stock tests copy the console's")
     }
 }

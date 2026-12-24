@@ -6,6 +6,7 @@
 //! exactly the stock rasterizer's coverage, color and texel.
 use super::super::draw::{Drawing, Paint, Vertex, leftmost};
 use crate::precision::Precise;
+use std::ops::Range;
 
 /// Edge of the square that anchors perspective interpolation, in subpixels.
 pub(in crate::gpu) const TILE: i32 = 32;
@@ -29,19 +30,6 @@ pub(in crate::gpu) struct Edge {
 impl Edge {
     pub fn at(self, x: i32, y: i32) -> i64 {
         i64::from(self.a) * i64::from(x) + i64::from(self.b) * i64::from(y) + self.c
-    }
-
-    /// Columns of row `y` inside this half plane.
-    fn clip(self, y: i32, [start, end]: [i32; 2]) -> [i32; 2] {
-        let c = self.at(0, y);
-        let a = i64::from(self.a);
-        let bound = |v: i64| v.clamp(i64::from(start), i64::from(end)) as i32;
-        match a.signum() {
-            1 => [bound(-c.div_euclid(a)), end],
-            -1 => [start, bound(c.div_euclid(-a) + 1)],
-            _ if c < 0 => [start, start],
-            _ => [start, end],
-        }
     }
 }
 
@@ -83,6 +71,12 @@ pub(in crate::gpu) struct Texture {
     pub window: u32,
     pub raw: bool,
     pub perspective: Option<Perspective>,
+    /// First and last U, then V, that any pixel can sample.
+    #[cfg_attr(
+        not(feature = "hardware"),
+        expect(dead_code, reason = "only the GPU uploads textures")
+    )]
+    pub reach: [[i32; 2]; 2],
 }
 
 impl Texture {
@@ -105,6 +99,13 @@ impl Attribute {
         self.base
             .wrapping_add(self.dx.wrapping_mul(x as u32))
             .wrapping_add(self.dy.wrapping_mul(y as u32))
+    }
+
+    fn constant(value: u32) -> Self {
+        Self {
+            base: (value << 24) + (1 << 23),
+            ..Self::default()
+        }
     }
 
     // `slopes` hold 12 fraction bits per native pixel around `(x, y)`.
@@ -164,12 +165,26 @@ impl Target<'_> {
         (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
     }
 
-    fn texture(&self, op: u8, perspective: Option<Perspective>) -> Option<Texture> {
+    fn texture(
+        &self,
+        op: u8,
+        perspective: Option<Perspective>,
+        corners: [[i32; 2]; 2],
+    ) -> Option<Texture> {
+        // Coordinates wrap at 8 bits, before the window rearranges them.
+        let reach = corners.map(|[low, high]| {
+            if low < 0 || high > 255 || self.drawing.window & 0xf_ffff != 0 {
+                [0, 255]
+            } else {
+                [low, high]
+            }
+        });
         (op & 4 != 0).then_some(Texture {
             mode: self.drawing.mode,
             window: self.drawing.window,
             raw: op & 1 != 0,
             perspective,
+            reach,
         })
     }
 
@@ -193,7 +208,12 @@ impl Target<'_> {
             native_uv: true,
             // Bit 2 of a line's opcode does not select a texture.
             texture: if op >= 0x60 {
-                self.texture(op, None)
+                let last = |axis: usize| (size[axis] - 1) * (slopes[3 + axis][axis] >> 12) as i32;
+                let reach = [0, 1].map(|axis| {
+                    let (a, b) = (attr[3 + axis], attr[3 + axis] + last(axis));
+                    [a.min(b), a.max(b)]
+                });
+                self.texture(op, None, reach)
             } else {
                 None
             },
@@ -201,13 +221,8 @@ impl Target<'_> {
     }
 
     pub fn triangle(&self, op: u8, corners: [Corner; 3]) -> Option<Prim> {
-        // Positions wrap at signed 11 bits. The size limits leave at most
-        // one of the two images of a triangle on screen.
         let native = corners.map(|c| c.vertex);
-        let wrap = |axis: fn(&Vertex) -> i32| {
-            2048 * i32::from(native.iter().map(axis).min().unwrap_or(0) < -1024)
-        };
-        let image = [wrap(|v| v.x), wrap(|v| v.y)];
+        let image = image(native);
         let points = corners.map(|c| {
             let [x, y] = image.map(i64::from);
             let one = SUB << self.shift;
@@ -236,10 +251,20 @@ impl Target<'_> {
         let ([x0, x1], [y0, y1]) = (axis(0), axis(1));
         let bounds = self.clip([x0, y0, x1, y1])?;
         let precise = corners.iter().any(|c| c.precise.is_some());
-        let mut attr = if precise {
-            precise_attributes(points, area, native)
+        let gradient = Gradient::new(points, area);
+        let perspective = if self.perspective && op & 4 != 0 {
+            perspective(&gradient, corners)
         } else {
-            native_attributes(native, image, self.shift)
+            None
+        };
+        // Raw textures ignore RGB, and depth replaces linear UV.
+        let first = if op & 5 == 5 { 3 } else { 0 };
+        let uv = op & 4 != 0 && perspective.is_none();
+        let used = first..if uv { 5 } else { 3 };
+        let mut attr = if precise {
+            precise_attributes(&gradient, native, used)
+        } else {
+            native_attributes(native, image, self.shift, used)
         };
         let mut native_uv = false;
         if !precise && op & 4 != 0 {
@@ -258,6 +283,15 @@ impl Target<'_> {
                 }
             }
         }
+        // Pixels that share a native pixel's texel can lie outside the
+        // triangle by less than one on each axis.
+        let margin = 2 * i32::from(native_uv);
+        let reach = [3, 4].map(|i| {
+            let texels = native.map(|v| v.attr[i]);
+            let low = texels.into_iter().min().unwrap_or(0);
+            let high = texels.into_iter().max().unwrap_or(255);
+            [low - margin, high + margin]
+        });
         Some(Prim {
             bounds,
             edges: edges(points, area),
@@ -266,16 +300,25 @@ impl Target<'_> {
             attr,
             native_color: false,
             native_uv,
-            texture: self.texture(
-                op,
-                if self.perspective {
-                    perspective(points, area, corners)
-                } else {
-                    None
-                },
-            ),
+            texture: self.texture(op, perspective, reach),
         })
     }
+}
+
+// Positions wrap at signed 11 bits. The size limits leave at most one of the
+// two images of a triangle on screen, at this offset.
+fn image(v: [Vertex; 3]) -> [i32; 2] {
+    let wrap = |axis: [i32; 3]| 2048 * i32::from(axis.into_iter().any(|p| p < -1024));
+    [wrap(v.map(|v| v.x)), wrap(v.map(|v| v.y))]
+}
+
+/// Left, top, right, bottom of the console's pixels, without clipping.
+pub(in crate::gpu) fn triangle_area(v: [Vertex; 3]) -> [i32; 4] {
+    let [x, y] = image(v);
+    let (xs, ys) = (v.map(|v| v.x + x), v.map(|v| v.y + y));
+    let low = |p: [i32; 3]| p[0].min(p[1]).min(p[2]);
+    let high = |p: [i32; 3]| p[0].max(p[1]).max(p[2]) + 1;
+    [low(xs), low(ys), high(xs), high(ys)]
 }
 
 fn cross(a: [i64; 2], b: [i64; 2], c: [i64; 2]) -> i64 {
@@ -300,7 +343,12 @@ fn edges(points: [[i64; 2]; 3], area: i64) -> [Edge; 3] {
 
 // The stock rasterizer's quantized slopes, seeded at its leftmost vertex.
 // Every supported scale divides the 12 extra fraction bits exactly.
-fn native_attributes(v: [Vertex; 3], image: [i32; 2], shift: u32) -> [Attribute; 5] {
+fn native_attributes(
+    v: [Vertex; 3],
+    image: [i32; 2],
+    shift: u32,
+    used: Range<usize>,
+) -> [Attribute; 5] {
     let core = leftmost(v);
     let [a, b, c] = v;
     let area = i64::from((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y));
@@ -308,6 +356,9 @@ fn native_attributes(v: [Vertex; 3], image: [i32; 2], shift: u32) -> [Attribute;
     std::array::from_fn(|i| {
         let db = b.attr[i] - a.attr[i];
         let dc = c.attr[i] - a.attr[i];
+        if !used.contains(&i) || (db == 0 && dc == 0) {
+            return Attribute::constant(a.attr[i] as u32);
+        }
         let slope = |n: i32| (i64::from(n) << 12) / area;
         let slopes = [
             slope(db * (c.y - a.y) - dc * (b.y - a.y)),
@@ -317,32 +368,55 @@ fn native_attributes(v: [Vertex; 3], image: [i32; 2], shift: u32) -> [Attribute;
     })
 }
 
-// Gradient per scaled pixel of values at three subpixel positions.
-fn gradient(p: [[i64; 2]; 3], area: i64, values: [i64; 3], bits: u32) -> [i128; 2] {
-    let [a, b, c] = p;
-    let [db, dc] = [values[1] - values[0], values[2] - values[0]].map(i128::from);
-    let slope = |n: i128| ((n * i128::from(SUB)) << bits) / i128::from(area);
-    let d = |v: i64| i128::from(v);
-    [
-        slope(db * d(c[1] - a[1]) - dc * d(b[1] - a[1])),
-        slope(dc * d(b[0] - a[0]) - db * d(c[0] - a[0])),
-    ]
+/// Slopes across a triangle of values given at its corners.
+struct Gradient {
+    origin: [i64; 2],
+    // Subpixel offsets of the other corners from the first, over the area.
+    b: [f64; 2],
+    c: [f64; 2],
 }
 
-fn precise_attributes(p: [[i64; 2]; 3], area: i64, v: [Vertex; 3]) -> [Attribute; 5] {
+impl Gradient {
+    fn new([a, b, c]: [[i64; 2]; 3], area: i64) -> Self {
+        // Basic IEEE operations round alike on every machine.
+        let scale = SUB as f64 / area as f64;
+        let offset = |p: [i64; 2]| [0, 1].map(|i| (p[i] - a[i]) as f64 * scale);
+        Self {
+            origin: a,
+            b: offset(b),
+            c: offset(c),
+        }
+    }
+
+    /// Value in column and row 0, then its change per scaled pixel, all with
+    /// extra fraction bits. The first is only valid modulo 2^56.
+    fn plane(&self, [a, b, c]: [i64; 3], bits: u32) -> [i64; 3] {
+        let one = (1_u64 << bits) as f64;
+        let (db, dc) = ((b - a) as f64 * one, (c - a) as f64 * one);
+        let dx = (db * self.c[1] - dc * self.b[1]) as i64;
+        let dy = (dc * self.b[0] - db * self.c[0]) as i64;
+        let [x, y] = self.origin;
+        let offset = dx.wrapping_mul(x).wrapping_add(dy.wrapping_mul(y)) >> SUB.trailing_zeros();
+        [(a << bits).wrapping_sub(offset), dx, dy]
+    }
+}
+
+fn precise_attributes(g: &Gradient, v: [Vertex; 3], used: Range<usize>) -> [Attribute; 5] {
     std::array::from_fn(|i| {
         let values = v.map(|v| i64::from(v.attr[i]));
-        let [dx, dy] = gradient(p, area, values, 24);
-        let offset = (dx * i128::from(p[0][0]) + dy * i128::from(p[0][1])) >> 8;
+        if !used.contains(&i) || values == [values[0]; 3] {
+            return Attribute::constant(values[0] as u32);
+        }
+        let [base, dx, dy] = g.plane(values, 24).map(|v| v as u32);
         Attribute {
-            base: ((i128::from(values[0]) << 24) + (1 << 23) - offset) as u32,
-            dx: dx as u32,
-            dy: dy as u32,
+            base: base.wrapping_add(1 << 23),
+            dx,
+            dy,
         }
     })
 }
 
-fn perspective(p: [[i64; 2]; 3], area: i64, corners: [Corner; 3]) -> Option<Perspective> {
+fn perspective(g: &Gradient, corners: [Corner; 3]) -> Option<Perspective> {
     let mut depth = [0.; 3];
     for (z, corner) in depth.iter_mut().zip(&corners) {
         *z = corner.precise.map(|p| p.z).filter(|&z| z > 0.)?;
@@ -353,13 +427,8 @@ fn perspective(p: [[i64; 2]; 3], area: i64, corners: [Corner; 3]) -> Option<Pers
     }
     let weight = depth.map(|z| ((near / z * NEAREST) as i64).max(1));
     let plane = |values: [i64; 3]| {
-        let [dx, dy] = gradient(p, area, values, PLANE_BITS);
-        let offset = (dx * i128::from(p[0][0]) + dy * i128::from(p[0][1])) >> 8;
-        Plane {
-            c: ((i128::from(values[0]) << PLANE_BITS) - offset) as i64,
-            dx: dx as i64,
-            dy: dy as i64,
-        }
+        let [c, dx, dy] = g.plane(values, PLANE_BITS);
+        Plane { c, dx, dy }
     };
     let texel = |axis: usize| corners.map(|c| c.vertex.attr[3 + axis]);
     let over_z = |axis: usize| {
@@ -380,6 +449,15 @@ fn perspective(p: [[i64; 2]; 3], area: i64, corners: [Corner; 3]) -> Option<Pers
 }
 
 impl Prim {
+    /// Every pixel of a rectangle in scaled pixels.
+    #[cfg(feature = "hardware")]
+    pub fn area(bounds: [i32; 4]) -> Self {
+        Self {
+            bounds,
+            ..Self::fill(0, [0; 4], None, 0)
+        }
+    }
+
     /// Ignores the mask, texture and clip registers, like GP0(02).
     pub fn fill(rgb: u32, [x, y, w, h]: [i32; 4], skip: Option<u32>, shift: u32) -> Self {
         let [r, g, b, _] = rgb.to_le_bytes();
@@ -398,12 +476,70 @@ impl Prim {
         }
     }
 
-    /// Covered columns of a scaled row, empty when start >= end.
-    pub fn span(&self, y: i32) -> [i32; 2] {
-        let mut span = [self.bounds[0], self.bounds[2]];
-        for edge in &self.edges {
-            span = edge.clip(y, span);
+    /// The color, if it is the same everywhere.
+    pub fn flat(&self) -> Option<[i32; 3]> {
+        let rgb = &self.attr[..3];
+        rgb.iter()
+            .all(|a| a.dx == 0 && a.dy == 0)
+            .then(|| std::array::from_fn(|i| (rgb[i].base >> 24) as i32))
+    }
+
+    /// Rows with their covered columns, which are empty when start >= end.
+    pub fn rows(&self) -> impl Iterator<Item = (i32, [i32; 2])> {
+        let [left, top, right, bottom] = self.bounds;
+        let mut sides = self.edges.map(|edge| Side::new(edge, top));
+        (top..bottom).map(move |y| {
+            let mut span = [i64::from(left), i64::from(right)];
+            for side in &mut sides {
+                side.clip(&mut span);
+                side.step();
+            }
+            (y, span.map(|x| x as i32))
+        })
+    }
+}
+
+/// Where an edge crosses successive rows, without a division for each.
+struct Side {
+    // Sign of the edge's horizontal coefficient and its magnitude.
+    sign: i64,
+    divisor: i64,
+    // Edge function in column 0, divided by the coefficient. Both remainders
+    // are in 0..divisor. A horizontal edge keeps the plain value.
+    value: [i64; 2],
+    step: [i64; 2],
+}
+
+impl Side {
+    fn new(edge: Edge, y: i32) -> Self {
+        let divisor = i64::from(edge.a.unsigned_abs()).max(1);
+        let divide = |v: i64| [v.div_euclid(divisor), v.rem_euclid(divisor)];
+        Self {
+            sign: i64::from(edge.a.signum()),
+            divisor,
+            value: divide(edge.at(0, y)),
+            step: divide(i64::from(edge.b)),
         }
-        span
+    }
+
+    #[inline]
+    fn clip(&self, [start, end]: &mut [i64; 2]) {
+        let quotient = self.value[0];
+        match self.sign {
+            1 => *start = (*start).max(-quotient).min(*end),
+            -1 => *end = (*end).min(quotient + 1).max(*start),
+            _ if quotient < 0 => *end = *start,
+            _ => (),
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) {
+        self.value[0] += self.step[0];
+        self.value[1] += self.step[1];
+        if self.value[1] >= self.divisor {
+            self.value[1] -= self.divisor;
+            self.value[0] += 1;
+        }
     }
 }

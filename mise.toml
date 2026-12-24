@@ -46,6 +46,11 @@ run = "cargo test --locked --workspace --all-features"
 description = "Run release CPU tests including instruction and bus behavior"
 run = "cargo test --locked --release --lib cpu::"
 
+[tasks."test:hardware"]
+depends = ["lock"]
+description = "Compare the GPU renderer with the software one on a physical GPU"
+run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored"
+
 [tasks.audit]
 depends = ["lock"]
 description = "Check locked dependencies, advisory data, sources and licenses"
@@ -75,8 +80,11 @@ run = "python3 -B tools/bench_compare.py"
 
 [tasks.lint]
 depends = ["lock"]
-description = "Require the shared emulator lints on all targets and features"
-run = "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings"
+description = "Require the shared emulator lints on all targets, with default and all features"
+run = [
+  "cargo clippy --locked --workspace --all-targets -- -D warnings",
+  "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+]
 
 [tasks."lint:complexity"]
 depends = ["lock"]

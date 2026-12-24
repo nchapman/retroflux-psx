@@ -173,8 +173,9 @@ impl Gpu {
 
     /// Draw an additional picture beside the console's.
     pub(crate) fn enhance_picture(&mut self, settings: Settings) {
-        self.enhanced =
-            (settings != Settings::default()).then(|| Box::new(Enhanced::new(settings)));
+        self.enhanced = settings
+            .enhances()
+            .then(|| Box::new(Enhanced::new(settings)));
         self.rebuild_enhanced();
     }
 
@@ -183,6 +184,21 @@ impl Gpu {
         gpu.enhanced = self.enhanced.take();
         *self = gpu;
         self.rebuild_enhanced();
+    }
+
+    // Show this frame at native resolution and the next ones from software.
+    #[cold]
+    fn give_up_hardware(&mut self) {
+        if let Some(e) = &mut self.enhanced {
+            e.give_up_hardware();
+        }
+        self.rebuild_enhanced();
+    }
+
+    /// Whether a GPU draws the enhanced picture.
+    #[cfg(all(test, feature = "hardware"))]
+    pub fn hardware_rendering(&self) -> bool {
+        self.enhanced.as_ref().is_some_and(|e| e.hardware())
     }
 
     pub(super) fn rebuild_enhanced(&mut self) {
@@ -449,6 +465,13 @@ impl Gpu {
             }
             s.count = s.count.wrapping_add(1);
             s.started = false;
+            if self
+                .enhanced
+                .as_ref()
+                .is_some_and(|e| e.failure().is_some())
+            {
+                self.give_up_hardware();
+            }
         }
     }
 

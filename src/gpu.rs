@@ -18,7 +18,7 @@ use crate::precision::Tag;
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
 use enhanced::Enhanced;
-pub(crate) use enhanced::{Geometry, Settings};
+pub(crate) use enhanced::{Geometry, MAX_SOFTWARE_SHIFT, Settings};
 use transfer::Cursor;
 
 #[derive(Clone, Copy, Default)]
@@ -32,7 +32,7 @@ enum Pending {
 }
 
 /// GPU registers, command and transfer state, VRAM and the running scanout.
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Gpu {
     vram: Box<[u16]>,
     fifo: VecDeque<u32>,
