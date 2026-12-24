@@ -36,6 +36,24 @@ fn enhanced(shift: u32) -> Gpu {
     gpu
 }
 
+#[test]
+fn video_scale_follows_the_resolution_through_reset_and_restore() {
+    assert_eq!(Gpu::default().video_scale(), 1);
+    for (shift, scale) in [(0, 1), (1, 2), (2, 4)] {
+        let mut gpu = Gpu::default();
+        gpu.enhance_picture(Settings {
+            shift,
+            geometry: Geometry::Perspective,
+            ..Settings::default()
+        });
+        assert_eq!(gpu.video_scale(), scale);
+        gpu.write(GP1, 0);
+        assert_eq!(gpu.video_scale(), scale);
+        gpu.adopt(Gpu::default());
+        assert_eq!(gpu.video_scale(), scale);
+    }
+}
+
 fn scaled(gpu: &Gpu, x: usize, y: usize) -> u16 {
     gpu.scaled(x, y)
 }

@@ -159,6 +159,10 @@ impl System {
     pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
         self.bus.devices.gpu.enhanced_frame()
     }
+    /// Enhanced picture dimensions relative to the console's.
+    pub fn video_scale(&self) -> u32 {
+        self.bus.devices.gpu.video_scale()
+    }
     /// Presentation metadata can change without a pixel dimension change.
     pub fn display_timing(&self) -> (u32, bool) {
         let gpu = &self.bus.devices.gpu;

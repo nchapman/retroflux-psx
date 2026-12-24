@@ -107,6 +107,11 @@ impl Gpu {
         self.enhanced.as_ref().unwrap().pixel(x, y)
     }
 
+    /// Enhanced picture dimensions relative to the console's.
+    pub fn video_scale(&self) -> u32 {
+        self.enhanced.as_ref().map_or(1, |e| 1 << e.shift())
+    }
+
     /// The GTE projected a vertex, which may be drawn later.
     pub(crate) fn project(&mut self, tag: Tag) {
         if let Some(e) = &mut self.enhanced {

@@ -355,6 +355,10 @@ impl Emulator for Core {
         self.av
     }
 
+    fn video_scale(&self) -> u32 {
+        self.system.video_scale()
+    }
+
     fn system_ram(&self) -> &[u8] {
         self.system.ram()
     }
