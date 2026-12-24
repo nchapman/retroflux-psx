@@ -177,7 +177,7 @@ impl Cpu {
         } else {
             if number == 2 {
                 self.wait_gte();
-                if B::TRACKS_VERTICES {
+                if B::TRACKS_VERTICES && !self.isolated() {
                     bus.follow_vertex(Move::StoreGte(mem.rt, physical(address)));
                 }
                 self.write_data(bus, address, 4, self.gte.read_data(mem.rt));

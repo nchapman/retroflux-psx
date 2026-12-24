@@ -330,12 +330,20 @@ impl Cpu {
         let old = self.gpr[mem.rt];
         let previous = self.commit_load(Some(mem.rt)).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
-        if B::TRACKS_VERTICES && matches!(access, Access::Full) {
-            bus.follow_vertex(Move::Load(physical(start), mem.rt));
+        let value = access.load_value(width, data, previous);
+        if B::TRACKS_VERTICES {
+            let from = physical(start);
+            match width {
+                4 => bus.follow_vertex(Move::Load(from, mem.rt)),
+                2 if matches!(access, Access::Half | Access::SignedHalf) => {
+                    bus.follow_vertex(Move::LoadHalf(from, mem.rt, value));
+                }
+                _ => bus.follow_vertex(Move::LoadOther(mem.rt)),
+            }
         }
         self.load = Some(Load {
             reg: mem.rt,
-            value: access.load_value(width, data, previous),
+            value,
             latency,
         });
         Ok(Flow::Next)
@@ -358,8 +366,15 @@ impl Cpu {
             if matches!(access, Access::Left) {
                 value >>= 8 * (4 - width);
             }
-            if B::TRACKS_VERTICES && matches!(access, Access::Full) {
-                bus.follow_vertex(Move::Store(mem.rt, physical(start)));
+            if B::TRACKS_VERTICES && !self.isolated() {
+                let to = physical(start);
+                match width {
+                    4 => bus.follow_vertex(Move::Store(self.source(mem.rt), to)),
+                    2 if matches!(access, Access::Half) => {
+                        bus.follow_vertex(Move::StoreHalf(self.source(mem.rt), to));
+                    }
+                    _ => bus.follow_vertex(Move::StoreOther(to)),
+                }
             }
             self.write_data(bus, start, width, value);
             Ok(Flow::Next)
@@ -370,12 +385,18 @@ impl Cpu {
         result
     }
 
+    /// Whether stores go to the instruction cache instead of the bus.
+    #[inline(always)]
+    pub(super) fn isolated(&self) -> bool {
+        self.cop0[SR] & 0x10000 != 0
+    }
+
     #[inline(always)]
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuDataWrites, 1);
         let value = value & mask(width);
-        if self.cop0[SR] & 0x10000 != 0 {
+        if self.isolated() {
             self.cache.isolate(start, value);
             if self.cache.control & 0x81 == 0x80 {
                 bus.write(SCRATCH | (start & 1023), width, value);

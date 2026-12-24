@@ -261,7 +261,7 @@ impl Enhanced {
         Self {
             geometry: settings.geometry,
             deinterlace: settings.deinterlace,
-            vertices: Vertices::new(settings.geometry, 0),
+            vertices: Vertices::new(0),
             surface,
             deferred: Vec::new(),
             woven,
@@ -462,7 +462,6 @@ impl Enhanced {
     }
 
     pub fn publish(&mut self, x: usize, width: usize, height: usize) {
-        self.vertices.next_frame();
         self.finish();
         let shift = self.shift();
         self.published_width = width << shift;

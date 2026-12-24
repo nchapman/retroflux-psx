@@ -36,15 +36,15 @@ impl Cpu {
                 Ok(Flow::Next)
             }
             ToGte("...... 001 control:bool 0 rt:r5 rd:r5 ...........") => {
-                let value = self.gpr[rt];
+                let source = self.source(rt);
                 self.commit_load(None);
                 self.wait_gte();
                 if control {
-                    self.gte.write_control(rd, value);
+                    self.gte.write_control(rd, source.value);
                 } else {
-                    self.gte.write_data(rd, value);
+                    self.gte.write_data(rd, source.value);
                     if B::TRACKS_VERTICES {
-                        bus.follow_vertex(Move::ToGte(rt, rd));
+                        bus.follow_vertex(Move::ToGte(source, rd));
                     }
                 }
                 Ok(Flow::Next)

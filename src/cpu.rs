@@ -17,7 +17,7 @@ mod tests;
 mod toolkit;
 
 use crate::gte::Gte;
-use crate::precision::{Move, Tag};
+use crate::precision::{Move, Source, Tag};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
 
@@ -272,6 +272,14 @@ impl Cpu {
     // A second load to the same destination cancels writeback; LWL/LWR
     // can still forward the uncommitted value.
     #[inline(always)]
+    fn source(&self, register: usize) -> Source {
+        Source {
+            register,
+            value: self.gpr[register],
+            loading: self.load.as_ref().is_some_and(|load| load.reg == register),
+        }
+    }
+
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
         let Some(load) = self.load else {
             // DO_LDS ORs even the dummy destination (0x22 & 31) into the

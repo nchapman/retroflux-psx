@@ -470,13 +470,12 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     const TRACKS_VERTICES: bool = TRACKED;
 
     fn project_vertex(&mut self, tag: Tag) {
-        let devices = &mut self.bus.devices;
-        if let Some(tracker) = &mut devices.tracker {
+        if let Some(tracker) = &mut self.bus.devices.tracker {
             tracker.project(tag);
         }
-        devices.gpu.project(tag);
     }
 
+    #[inline(always)]
     fn follow_vertex(&mut self, step: Move) {
         let devices = &mut self.bus.devices;
         if let Some(tracker) = &mut devices.tracker
@@ -1260,17 +1259,34 @@ mod tests {
         // RTPT. Take every way out of the GTE and back that games use.
         program.extend([0, 0, 0x4a28_0030]);
         program.extend([
-            0xe80c_1000, // swc2 sxy0, 0x1000(zero)
+            0xe80c_1014, // swc2 sxy0, 0x1014(zero)
+            0x880d_1017, // lwl t5, 0x1017(zero)
+            0x980d_1014, // lwr t5, 0x1014(zero)
+            0,
+            0xa80d_1003, // swl t5, 0x1003(zero)
+            0xb80d_1000, // swr t5, 0x1000(zero)
             0x480a_6800, // mfc2 t2, sxy1
             0,
             0xac0a_1004, // sw t2, 0x1004(zero)
             0xe80e_1010, // swc2 sxy2, 0x1010(zero)
+            0x8c0a_1018, // lw t2, 0x1018(zero): not seen by the next one
             0x488a_6000, // mtc2 t2, sxy0
             0xc80d_1010, // lwc2 sxy1, 0x1010(zero)
             0,
             0,
             0xe80c_1004, // swc2 sxy0, 0x1004(zero)
-            0xe80d_1008, // swc2 sxy1, 0x1008(zero)
+            0x480a_6800, // mfc2 t2, sxy1
+            0,
+            0x0140_5821, // addu t3, t2, zero
+            0x000b_6025, // or t4, zero, t3
+            0x000c_6140, // sll t4, t4, 5
+            0x358c_0013, // ori t4, t4, 0x13
+            0x000c_6143, // sra t4, t4, 5
+            0xac0c_1010, // sw t4, 0x1010(zero)
+            0x940a_1010, // lhu t2, 0x1010(zero)
+            0x840b_1012, // lh t3, 0x1012(zero)
+            0xa40a_1008, // sh t2, 0x1008(zero)
+            0xa40b_100a, // sh t3, 0x100a(zero)
         ]);
         program.extend(li(9, 0x1f80_1810));
         for word in [0xe407_ffff, 0x20ff_ffff] {
@@ -1326,6 +1342,30 @@ mod tests {
     }
 
     #[test]
+    fn every_way_of_copying_a_vertex_keeps_its_fraction() {
+        let program = projected_triangle();
+        let mut system = System::from_memory(Memory::with_program(&program));
+        system.enhance(Settings {
+            shift: 1,
+            geometry: Geometry::Precise,
+            ..Settings::default()
+        });
+        for _ in 0..program.len() + 20 {
+            system.step().unwrap();
+        }
+        let tracker = system.bus.devices.tracker.as_ref().unwrap();
+        for (address, x, y) in [
+            (0x1000, 10.5, 5.5),
+            (0x1004, 200.5, 5.5),
+            (0x1008, 10.5, 150.5),
+        ] {
+            let word = x as u32 | (y as u32) << 16;
+            let vertex = tracker.memory(address).vertex(word).unwrap();
+            assert_eq!((vertex.x, vertex.y), (x, y), "{address:#x}");
+        }
+    }
+
+    #[test]
     fn dma_carries_vertices_from_ram() {
         use crate::dma::DmaBus;
         use crate::precision::Precise;
@@ -1353,6 +1393,11 @@ mod tests {
         }
         assert_eq!(devices.gpu.scaled(21, 11), 0x7fff);
         assert_eq!(devices.gpu.scaled(20, 11), 0);
+        // What DMA writes is no copy of a vertex, whatever it replaces.
+        devices.ram_write(0x20_1000, 0);
+        let tracker = devices.tracker.as_ref().unwrap();
+        assert_eq!(tracker.memory(0x1000), Tag::default());
+        assert_ne!(tracker.memory(0x1004), Tag::default());
     }
 
     #[test]

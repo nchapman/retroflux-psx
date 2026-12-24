@@ -87,6 +87,9 @@ impl DmaBus for Devices {
         self.memory.read(address, 4)
     }
     fn ram_write(&mut self, address: u32, value: u32) {
+        if let Some(tracker) = &mut self.tracker {
+            tracker.overwrite(address & 0x7f_ffff);
+        }
         #[cfg(feature = "diagnostics")]
         self.write_ram(address, address, None, 4, value);
         #[cfg(not(feature = "diagnostics"))]

@@ -205,7 +205,7 @@ impl Gpu {
         if let Some(e) = &mut self.enhanced {
             let s = &self.scan;
             e.restore(&self.vram, &s.pixels, (&s.published, s.published_width));
-            e.vertices = Vertices::new(e.geometry, self.fifo.len());
+            e.vertices = Vertices::new(self.fifo.len());
         }
     }
 

@@ -5,11 +5,13 @@
 //! depth beside each place a packed vertex can be copied to: registers, RAM
 //! and the GPU's FIFO. Nothing here is visible to the guest, and a tag only
 //! counts where the word beside it is still the vertex it was made for. Code
-//! that repacks coordinates loses the tag; the GPU then looks for a recently
-//! projected vertex at the same place, or uses the console's own.
+//! that computes coordinates loses the tag, and draws the console's own.
 //!
 //! The approach is PGXP's, by iCatButler (2016), as maintained in Beetle PSX
-//! 0e58788 `pgxp/`; GPL-2.0-or-later, see NOTICE-Beetle.
+//! 0e58788 `pgxp/`; GPL-2.0-or-later, see NOTICE-Beetle. The copies followed
+//! are those of its "memory only" mode, without its cache of positions, and
+//! from its "memory + CPU" mode the moves between registers and the shifts
+//! that make room for flags.
 
 /// Unrounded screen position and view depth.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,13 +24,19 @@ pub struct Precise {
     pub z: f64,
 }
 
-/// A vertex as it left the GTE. Zero depth marks an empty tag.
+// A coordinate that was not copied along with the other one.
+const MISSING: f32 = f32::INFINITY;
+
+/// A vertex as it left the GTE, or a lone coordinate in the low half of a
+/// word. Zero depth marks an empty tag.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Tag {
     packed: u32,
     x: f32,
     y: f32,
     z: f32,
+    /// How far the word is shifted left. Programs keep flags in the low bits.
+    shift: u8,
 }
 
 impl Tag {
@@ -46,35 +54,132 @@ impl Tag {
             x: vertex.x as f32,
             y: vertex.y as f32,
             z: vertex.z as f32,
+            shift: 0,
         }
-    }
-
-    /// The word that this describes.
-    pub fn packed(self) -> u32 {
-        self.packed
     }
 
     /// The vertex, provided that `word` still is its packed form.
     pub fn vertex(self, word: u32) -> Option<Precise> {
-        (self.z > 0. && self.packed == word).then(|| Precise {
+        let whole = self.z > 0. && self.shift == 0 && self.x != MISSING && self.y != MISSING;
+        (whole && self.packed == word).then(|| Precise {
             x: self.x.into(),
             y: self.y.into(),
             z: self.z.into(),
         })
     }
+
+    /// Whether `word` still holds what this describes.
+    fn matches(self, word: u32) -> bool {
+        self.packed == (word as i32 >> self.shift) as u32
+    }
+
+    /// After `word` is shifted left. Its sign has to survive.
+    fn shifted(self, by: u32, word: u32) -> Self {
+        let result = Self {
+            shift: by as u8,
+            ..self
+        };
+        if self.shift == 0 && result.matches(word << by) {
+            result
+        } else {
+            Self::default()
+        }
+    }
+
+    /// After a shifted word is shifted back, which drops any flags.
+    fn unshifted(self, by: u32) -> Self {
+        if u32::from(self.shift) == by {
+            Self { shift: 0, ..self }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// What remains when `value` is loaded from one half of the word.
+    fn half(self, high: bool, value: u32) -> Self {
+        let (from, x) = if high {
+            (self.packed >> 16, self.y)
+        } else {
+            (self.packed, self.x)
+        };
+        if self.z > 0. && self.shift == 0 && x != MISSING && same_half(from, value) {
+            Self {
+                packed: value,
+                x,
+                y: MISSING,
+                z: self.z,
+                shift: 0,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    /// Replace one half of the word by the low half of `value`.
+    fn with_half(mut self, high: bool, from: Self, value: u32) -> Self {
+        if self.z <= 0. || self.shift != 0 {
+            (self.x, self.y, self.shift) = (MISSING, MISSING, 0);
+        }
+        let from = from.half(false, value);
+        let x = if from.z > 0. {
+            self.z = from.z;
+            from.x
+        } else {
+            MISSING
+        };
+        if high {
+            self.y = x;
+            self.packed = (self.packed & 0xffff) | (value << 16);
+        } else {
+            self.x = x;
+            self.packed = (self.packed & !0xffff) | (value & 0xffff);
+        }
+        self
+    }
 }
 
-/// One copy of a word that could be a packed vertex.
+fn same_half(a: u32, b: u32) -> bool {
+    a as u16 == b as u16
+}
+
+/// A CPU register as an instruction reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct Source {
+    /// Its number.
+    pub register: usize,
+    /// What the instruction sees in it.
+    pub value: u32,
+    /// The previous instruction loads this register, so `value` is still
+    /// what it held before.
+    pub loading: bool,
+}
+
+/// One copy of a word that could be a packed vertex, or of a half that could
+/// be a coordinate.
 #[derive(Clone, Copy, Debug)]
 pub enum Move {
     /// MFC2 of data register `.0` to CPU register `.1`.
     FromGte(usize, usize),
     /// MTC2 of CPU register `.0` to data register `.1`.
-    ToGte(usize, usize),
-    /// LW from a physical address to a CPU register.
+    ToGte(Source, usize),
+    /// Whole word from a physical address to a CPU register.
     Load(u32, usize),
-    /// SW of a CPU register to a physical address.
-    Store(usize, u32),
+    /// LH or LHU from a physical address to a CPU register, and the result.
+    LoadHalf(u32, usize, u32),
+    /// Any other load to a CPU register.
+    LoadOther(usize),
+    /// Whole word of a CPU register to a physical address.
+    Store(Source, u32),
+    /// SH of a CPU register to a physical address.
+    StoreHalf(Source, u32),
+    /// Any other store to a physical address.
+    StoreOther(u32),
+    /// Move from CPU register `.0` to `.1`.
+    Copy(Source, usize),
+    /// SLL of CPU register `.0` into `.1` by `.2` bits.
+    ShiftLeft(Source, usize, u32),
+    /// SRA of CPU register `.0` into `.1` by `.2` bits.
+    ShiftRight(Source, usize, u32),
     /// LWC2 from a physical address to a data register.
     LoadGte(u32, usize),
     /// SWC2 of a data register to a physical address.
@@ -90,7 +195,15 @@ const GP0: u32 = 0x1f80_1810;
 pub struct Tracker {
     // Main RAM followed by the scratchpad.
     memory: Box<[Tag]>,
+    // Which of those are not empty. Most copies are of other things, and
+    // stay clear of the large table.
+    tagged: Box<[u64]>,
     registers: [Tag; 32],
+    // The same for registers, by bit.
+    held: u32,
+    // The register that was loaded last, if it held anything before. An
+    // instruction in the load's delay slot still sees that.
+    delayed: Option<(usize, Tag)>,
     // SXY0, SXY1 and SXY2.
     screen: [Tag; 3],
 }
@@ -99,7 +212,10 @@ impl Default for Tracker {
     fn default() -> Self {
         Self {
             memory: vec![Tag::default(); RAM_WORDS + SCRATCH_WORDS].into(),
+            tagged: vec![0; (RAM_WORDS + SCRATCH_WORDS).div_ceil(64)].into(),
             registers: Default::default(),
+            held: 0,
+            delayed: Default::default(),
             screen: Default::default(),
         }
     }
@@ -108,8 +224,9 @@ impl Default for Tracker {
 impl Tracker {
     /// Forget everything, such as when another machine state takes over.
     pub fn clear(&mut self) {
-        self.memory.fill(Tag::default());
-        self.registers = Default::default();
+        self.tagged.fill(0);
+        self.held = 0;
+        self.delayed = None;
         self.screen = Default::default();
     }
 
@@ -119,13 +236,61 @@ impl Tracker {
     }
 
     /// Follow a copy. Returns the tag of a word that goes to the GPU.
+    // Inlined, so that each instruction is left with one of these checks.
+    #[inline(always)]
     pub fn follow(&mut self, step: Move) -> Option<Tag> {
+        // Nearly all of them are of other things.
         match step {
-            Move::FromGte(from, to) => self.registers[to & 31] = self.gte(from),
-            Move::ToGte(from, to) => self.set_gte(to, self.registers[from & 31]),
-            Move::Load(address, to) => self.registers[to & 31] = self.memory(address),
+            Move::Load(address, to) | Move::LoadHalf(address, to, _) if !self.tagged(address) => {
+                self.load(to, Tag::default());
+                None
+            }
+            Move::LoadOther(to) => {
+                self.load(to, Tag::default());
+                None
+            }
+            Move::StoreOther(address) => self.store(address, Tag::default()),
+            Move::Store(from, address) if address != GP0 && !self.holds(from) => {
+                self.store(address, Tag::default())
+            }
+            Move::StoreHalf(from, address) if !self.holds(from) && !self.tagged(address) => None,
+            Move::Copy(from, to)
+            | Move::ShiftLeft(from, to, ..)
+            | Move::ShiftRight(from, to, ..)
+                if !self.holds(from) =>
+            {
+                self.set(to, Tag::default());
+                None
+            }
+            _ => self.follow_vertex(step),
+        }
+    }
+
+    #[inline(never)]
+    fn follow_vertex(&mut self, step: Move) -> Option<Tag> {
+        match step {
+            Move::FromGte(from, to) => self.load(to, self.gte(from)),
+            Move::ToGte(from, to) => self.set_gte(to, self.register(from)),
+            Move::Load(address, to) => self.load(to, self.memory(address)),
+            Move::LoadHalf(address, to, value) => {
+                self.load(to, self.memory(address).half(address & 2 != 0, value));
+            }
             Move::LoadGte(address, to) => self.set_gte(to, self.memory(address)),
-            Move::Store(from, address) => return self.store(address, self.registers[from & 31]),
+            Move::Store(from, address) => return self.store(address, self.register(from)),
+            Move::StoreHalf(from, address) => {
+                let value = from.value;
+                let from = self.register(from);
+                let high = address & 2 != 0;
+                self.store(address, self.memory(address).with_half(high, from, value));
+            }
+            Move::Copy(from, to) => self.set(to, self.register(from)),
+            Move::ShiftLeft(from, to, by) => {
+                self.set(to, self.register(from).shifted(by, from.value));
+            }
+            Move::ShiftRight(from, to, by) => {
+                self.set(to, self.register(from).unshifted(by));
+            }
+            Move::LoadOther(_) | Move::StoreOther(_) => {}
             Move::StoreGte(from, address) => return self.store(address, self.gte(from)),
         }
         None
@@ -133,12 +298,77 @@ impl Tracker {
 
     /// The tag beside a word of RAM or scratchpad at a physical address.
     pub fn memory(&self, address: u32) -> Tag {
-        slot(address).map_or(Tag::default(), |i| self.memory[i])
+        match slot(address) {
+            Some(i) if self.tagged(address) => self.memory[i],
+            _ => Tag::default(),
+        }
     }
 
+    /// Something other than the CPU wrote a word at a physical address.
+    #[inline]
+    pub fn overwrite(&mut self, address: u32) {
+        self.store(address, Tag::default());
+    }
+
+    #[inline]
+    fn tagged(&self, address: u32) -> bool {
+        slot(address).is_some_and(|i| self.tagged[i / 64] >> (i % 64) & 1 != 0)
+    }
+
+    /// Whether the source could have a tag.
+    #[inline]
+    fn holds(&self, from: Source) -> bool {
+        if from.loading {
+            self.delayed.is_some_and(|(r, _)| r == from.register)
+        } else {
+            self.held >> (from.register & 31) & 1 != 0
+        }
+    }
+
+    /// Register zero never holds anything.
+    #[inline]
+    fn set(&mut self, register: usize, tag: Tag) {
+        let register = register & 31;
+        let bit = (1 << register) & !1;
+        if tag.z > 0. {
+            self.registers[register] = tag;
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+    }
+
+    #[inline]
+    fn load(&mut self, register: usize, tag: Tag) {
+        let register = register & 31;
+        let held = self.held >> register & 1 != 0;
+        self.delayed = held.then(|| (register, self.registers[register]));
+        self.set(register, tag);
+    }
+
+    fn register(&self, from: Source) -> Tag {
+        let tag = match self.delayed {
+            _ if !self.holds(from) => return Tag::default(),
+            Some((_, before)) if from.loading => before,
+            _ => self.registers[from.register & 31],
+        };
+        if tag.matches(from.value) {
+            tag
+        } else {
+            Tag::default()
+        }
+    }
+
+    #[inline]
     fn store(&mut self, address: u32, tag: Tag) -> Option<Tag> {
         if let Some(i) = slot(address) {
-            self.memory[i] = tag;
+            let bit = 1 << (i % 64);
+            if tag.z > 0. {
+                self.memory[i] = tag;
+                self.tagged[i / 64] |= bit;
+            } else {
+                self.tagged[i / 64] &= !bit;
+            }
         }
         (address == GP0).then_some(tag)
     }
@@ -160,6 +390,7 @@ impl Tracker {
     }
 }
 
+#[inline]
 fn slot(address: u32) -> Option<usize> {
     let word = address as usize / 4;
     match address {
@@ -172,6 +403,21 @@ fn slot(address: u32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cpu(register: usize, value: u32) -> Source {
+        Source {
+            register,
+            value,
+            loading: false,
+        }
+    }
+
+    fn before_load(register: usize, value: u32) -> Source {
+        Source {
+            loading: true,
+            ..cpu(register, value)
+        }
+    }
 
     const WORD: u32 = 0x0012_0034;
 
@@ -190,7 +436,9 @@ mod tests {
             vec![Move::StoreGte(14, GP0)],
             vec![Move::StoreGte(15, 0x1000), Move::Load(0x20_1000, 8)],
             vec![Move::FromGte(14, 8)],
-            vec![Move::FromGte(15, 9), Move::Store(9, 0x1f80_0010)],
+            vec![Move::FromGte(15, 9), Move::Store(cpu(9, WORD), 0x1f80_0010)],
+            vec![Move::FromGte(14, 8), Move::Copy(cpu(8, WORD), 9)],
+            vec![Move::FromGte(14, 8), Move::ToGte(cpu(8, WORD), 14)],
             vec![Move::StoreGte(14, 4), Move::LoadGte(4, 15)],
         ] {
             let mut tracker = Tracker::default();
@@ -200,13 +448,171 @@ mod tests {
                 last = tracker.follow(step);
             }
             let end = match *path.last().unwrap() {
-                Move::FromGte(_, r) | Move::Load(_, r) => tracker.follow(Move::Store(r, GP0)),
+                Move::FromGte(_, r) | Move::Load(_, r) | Move::Copy(_, r) => {
+                    tracker.follow(Move::Store(cpu(r, WORD), GP0))
+                }
                 Move::Store(_, address) => Some(tracker.memory(address)),
-                Move::LoadGte(_, r) => tracker.follow(Move::StoreGte(r, GP0)),
+                Move::LoadGte(_, r) | Move::ToGte(_, r) => tracker.follow(Move::StoreGte(r, GP0)),
                 _ => last,
             };
             assert_eq!(end, Some(tag()), "{path:?}");
         }
+    }
+
+    #[test]
+    fn coordinates_can_be_copied_one_by_one() {
+        let (x, y) = (WORD & 0xffff, WORD >> 16);
+        for order in [[0, 2], [2, 0]] {
+            let mut tracker = Tracker::default();
+            tracker.project(tag());
+            tracker.follow(Move::StoreGte(14, 0x1000));
+            for offset in order {
+                let value = if offset == 0 { x } else { y };
+                assert_eq!(tracker.memory(0x2000).vertex(WORD), None);
+                tracker.follow(Move::LoadHalf(0x1000 + offset, 8, value));
+                tracker.follow(Move::StoreHalf(cpu(8, value), 0x2000 + offset));
+            }
+            assert_eq!(tracker.memory(0x2000), tag());
+            // X straight from the packed word, then a Y computed elsewhere.
+            tracker.follow(Move::Load(0x1000, 8));
+            tracker.follow(Move::StoreHalf(cpu(8, WORD), 0x2000));
+            assert_eq!(tracker.memory(0x2000), tag());
+            tracker.follow(Move::StoreHalf(cpu(9, y), 0x2002));
+            assert_eq!(tracker.memory(0x2000).vertex(WORD), None);
+        }
+    }
+
+    #[test]
+    fn a_vertex_survives_flags_below_it() {
+        // Negative coordinates, which only an arithmetic shift restores.
+        let word = 0xfff0_fff8;
+        let vertex = Precise {
+            x: -7.5,
+            y: -15.75,
+            z: 900.,
+        };
+        let tag = Tag::new(word, vertex);
+        let back = |flagged: u32, by: u32| {
+            let mut tracker = Tracker::default();
+            tracker.project(tag);
+            tracker.follow(Move::FromGte(14, 8));
+            tracker.follow(Move::ShiftLeft(cpu(8, word), 9, 5));
+            tracker.follow(Move::Store(cpu(9, flagged), 0x1000));
+            assert_eq!(tracker.memory(0x1000).vertex(word), None);
+            tracker.follow(Move::Load(0x1000, 9));
+            tracker.follow(Move::ShiftRight(cpu(9, flagged), 9, by));
+            let value = (flagged as i32 >> by) as u32;
+            tracker
+                .follow(Move::Store(cpu(9, value), GP0))
+                .unwrap()
+                .vertex(value)
+        };
+        for flags in [0, 1, 31] {
+            assert_eq!(back((word << 5) | flags, 5), Some(vertex));
+        }
+        assert_eq!(back(word << 5, 4), None);
+        assert_eq!(back((word << 5) + 32, 5), None);
+        // Bits that fell off the top are gone for good.
+        assert_eq!(tag.shifted(15, word), Tag::default());
+    }
+
+    #[test]
+    fn a_coordinate_is_not_a_vertex() {
+        let mut tracker = Tracker::default();
+        let vertex = tag().vertex(WORD).unwrap();
+        // With Y zero, X alone looks like the whole word.
+        let word = WORD & 0xffff;
+        let level = Tag::new(word, Precise { y: 0.5, ..vertex });
+        tracker.project(level);
+        tracker.follow(Move::StoreGte(14, 0x1000));
+        tracker.follow(Move::LoadHalf(0x1000, 8, word));
+        tracker.follow(Move::Store(cpu(8, word), 0x2000));
+        assert_eq!(tracker.memory(0x2000).vertex(word), None);
+        tracker.follow(Move::StoreHalf(cpu(8, word), 0x3000));
+        assert_eq!(tracker.memory(0x3000).vertex(word), None);
+        // Loading a changed coordinate carries nothing.
+        tracker.follow(Move::LoadHalf(0x1000, 8, word + 1));
+        tracker.follow(Move::StoreHalf(cpu(8, word + 1), 0x4000));
+        assert_eq!(tracker.memory(0x4000), Tag::default());
+    }
+
+    #[test]
+    fn only_the_instruction_after_a_load_copies_the_previous_vertex() {
+        // The same pixel, so the word cannot tell the two apart.
+        let old = tag();
+        let new = Tag { x: 52.5, ..old };
+        let mut tracker = Tracker::default();
+        tracker.project(old);
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.project(new);
+        tracker.follow(Move::FromGte(14, 8));
+        let store = |tracker: &mut Tracker, from| tracker.follow(Move::Store(from, GP0)).unwrap();
+        assert_eq!(store(&mut tracker, before_load(8, WORD)), old);
+        assert_eq!(store(&mut tracker, cpu(8, WORD)), new);
+        // An unknown word stays unknown, even if it looks like the old one.
+        tracker.follow(Move::Load(0x1000, 8));
+        assert_eq!(store(&mut tracker, before_load(8, WORD)), new);
+        assert_eq!(store(&mut tracker, cpu(8, WORD)), Tag::default());
+        assert_eq!(store(&mut tracker, before_load(9, WORD)), Tag::default());
+    }
+
+    #[test]
+    fn a_move_after_a_load_replaces_what_was_loaded() {
+        let mut tracker = Tracker::default();
+        tracker.project(tag());
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.follow(Move::Load(0x1000, 9));
+        tracker.follow(Move::Copy(cpu(8, WORD), 9));
+        let stored = tracker.follow(Move::Store(cpu(9, WORD), GP0));
+        assert_eq!(stored, Some(tag()));
+    }
+
+    #[test]
+    fn other_loads_and_stores_leave_no_vertex_behind() {
+        let mut tracker = Tracker::default();
+        tracker.project(tag());
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.follow(Move::LoadOther(8));
+        let stored = tracker.follow(Move::Store(cpu(8, WORD), GP0));
+        assert_eq!(stored, Some(Tag::default()));
+        for address in [0x1000, 0x1f80_0010] {
+            tracker.follow(Move::StoreGte(14, address));
+            assert_eq!(tracker.memory(address), tag());
+            tracker.follow(Move::StoreOther(address + 1));
+            assert_eq!(tracker.memory(address), Tag::default());
+            tracker.follow(Move::StoreGte(14, address));
+            tracker.overwrite(address);
+            assert_eq!(tracker.memory(address), Tag::default());
+        }
+    }
+
+    #[test]
+    fn register_zero_never_holds_a_vertex() {
+        let origin = Tag { packed: 0, ..tag() };
+        let mut tracker = Tracker::default();
+        tracker.project(origin);
+        tracker.follow(Move::FromGte(14, 0));
+        for from in [cpu(0, 0), before_load(0, 0)] {
+            let stored = tracker.follow(Move::Store(from, GP0));
+            assert_eq!(stored, Some(Tag::default()));
+        }
+    }
+
+    #[test]
+    fn clearing_forgets_every_place() {
+        let mut tracker = Tracker::default();
+        tracker.project(tag());
+        tracker.follow(Move::StoreGte(14, 0x1000));
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.follow(Move::FromGte(14, 8));
+        tracker.clear();
+        assert_eq!(tracker.memory(0x1000), Tag::default());
+        for from in [cpu(8, WORD), before_load(8, WORD)] {
+            let stored = tracker.follow(Move::Store(from, GP0));
+            assert_eq!(stored, Some(Tag::default()));
+        }
+        let stored = tracker.follow(Move::StoreGte(14, GP0));
+        assert_eq!(stored, Some(Tag::default()));
     }
 
     #[test]

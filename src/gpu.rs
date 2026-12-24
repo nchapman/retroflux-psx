@@ -112,13 +112,6 @@ impl Gpu {
         self.enhanced.as_ref().map_or(1, |e| 1 << e.shift())
     }
 
-    /// The GTE projected a vertex, which may be drawn later.
-    pub(crate) fn project(&mut self, tag: Tag) {
-        if let Some(e) = &mut self.enhanced {
-            e.vertices.project(tag);
-        }
-    }
-
     /// The next `words` queued words are leaving the FIFO.
     fn popped(&mut self, words: usize) {
         if let Some(e) = &mut self.enhanced {

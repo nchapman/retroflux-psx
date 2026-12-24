@@ -704,15 +704,6 @@ fn restored_commands_do_not_inherit_precise_corners() {
     send_vertex(&mut gpu, 10.5, 10.5, 100.);
     send_vertex(&mut gpu, 50.5, 10.5, 100.);
     gpu.adopt(decode(&bytes(&saved)).unwrap());
-    // What a placeholder for an unknown word must not be mistaken for.
-    gpu.project(Tag::new(
-        0,
-        Precise {
-            x: 0.5,
-            y: 0.5,
-            z: 100.,
-        },
-    ));
     send(&mut gpu, &[0x000a_0032, 0x0032_000a]);
     assert_contains_native(&mut gpu, "restored command");
     assert_eq!(scaled(&mut gpu, 20, 20), 0x7fff);
@@ -726,14 +717,6 @@ fn a_restored_quad_finishes_with_the_corners_of_its_first_half() {
     send(&mut saved, &first);
     let mut gpu = corrected(1, Geometry::Precise);
     gpu.adopt(decode(&bytes(&saved)).unwrap());
-    gpu.project(Tag::new(
-        0,
-        Precise {
-            x: 0.5,
-            y: 0.5,
-            z: 100.,
-        },
-    ));
     send(&mut gpu, &[0x0032_0032]);
     assert_contains_native(&mut gpu, "restored quad");
     assert_eq!(scaled(&mut gpu, 80, 80), 0x7fff);
@@ -750,10 +733,10 @@ fn any_precise_corners_leave_the_console_alone() {
     for _ in 0..1500 {
         let op = 0x20 | r.below(32);
         let quad = usize::from(op & 8 != 0);
-        let mut words = vec![(op << 24) | (r.next() & 0xff_ffff)];
+        let mut words = vec![((op << 24) | (r.next() & 0xff_ffff), Tag::default())];
         for i in 0..3 + quad {
             if i > 0 && op & 16 != 0 {
-                words.push(r.next() & 0xff_ffff);
+                words.push((r.next() & 0xff_ffff, Tag::default()));
             }
             let packed = point(&mut r);
             let mut near =
@@ -765,20 +748,17 @@ fn any_precise_corners_leave_the_console_alone() {
             };
             let z = f64::from(1 + (r.next() >> r.below(24).max(16)));
             let tag = Tag::new(packed, Precise { z, ..vertex });
-            if r.below(4) != 0 {
-                gpu.project(tag);
-            }
-            words.push(packed);
+            let known = r.below(4) != 0;
+            words.push((packed, if known { tag } else { Tag::default() }));
             if op & 4 != 0 {
-                words.push(r.next() & 0x7fff_ffff);
+                words.push((r.next() & 0x7fff_ffff, Tag::default()));
             }
         }
-        for word in words {
-            // Recovery by position finds the projections.
+        for (word, tag) in words {
+            gpu.tag(tag);
             send(&mut gpu, &[word]);
             send(&mut stock, &[word]);
         }
-        gpu.enhanced.as_mut().unwrap().vertices.next_frame();
     }
     assert!(gpu.vram == stock.vram);
     assert!(bytes(&gpu) == bytes(&stock));

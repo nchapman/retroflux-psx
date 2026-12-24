@@ -3,6 +3,7 @@
 // Copyright (C) 2011-2016 Mednafen Team. See NOTICE-Beetle.
 use super::memory::{Access::*, Mem};
 use super::{Bus, Cpu, Exception, Flow, Outcome};
+use crate::precision::Move;
 use alu::*;
 use retroflux_cpu::decoder;
 
@@ -72,7 +73,7 @@ impl Cpu {
     // Match the six-bit primary selector directly and share the I-type fields.
     #[decoder(8)]
     #[inline(always)]
-    pub(super) fn execute(&mut self, bus: &mut impl Bus, word: u32) -> Outcome {
+    pub(super) fn execute<B: Bus>(&mut self, bus: &mut B, word: u32) -> Outcome {
         let op = (word >> 26) as u8;
         let rs = (word >> 21 & 31) as usize;
         let rt = (word >> 16 & 31) as usize;
@@ -93,6 +94,21 @@ impl Cpu {
                 }
                 let rd = (word >> 11 & 31) as usize;
                 let shift = word >> 6 & 31;
+                // ADDU and OR with $zero are how programs copy a register.
+                if B::TRACKS_VERTICES {
+                    match word & 63 {
+                        0x00 if shift != 0 => {
+                            bus.follow_vertex(Move::ShiftLeft(self.source(rt), rd, shift));
+                        }
+                        0x03 if shift != 0 => {
+                            bus.follow_vertex(Move::ShiftRight(self.source(rt), rd, shift));
+                        }
+                        0x21 | 0x25 if rs == 0 || rt == 0 => {
+                            bus.follow_vertex(Move::Copy(self.source(rs | rt), rd));
+                        }
+                        _ => {}
+                    }
+                }
                 self.special((word & 63) as u8, rs, rt, rd, shift)
             }
             // Every REGIMM selector branches by its low bit. Only 16/17 link,
