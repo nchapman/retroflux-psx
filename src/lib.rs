@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod gte;
 pub mod mdec;
 pub mod media;
+pub mod precision;
 #[cfg(feature = "profile")]
 pub mod profile;
 pub mod spu;
@@ -142,9 +143,16 @@ impl Core {
 
     fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
         frame.copy_save_ram_from(self.system.card())?;
-        let (pixels, width, height) = self.system.frame();
+        let (_, _, native_height) = self.system.frame();
+        let (pixels, width, height) = self.system.enhanced_frame();
         let (clocks, _) = self.system.display_timing();
-        let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
+        let mut next = mode(
+            width.try_into()?,
+            native_height.try_into()?,
+            clocks,
+            interlaced,
+        );
+        next.geometry.height = height.try_into()?;
         if next != self.av {
             if !frame.configure(next) {
                 return Err("host rejected PlayStation display mode".into());
@@ -158,12 +166,44 @@ impl Core {
 const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
+const RESOLUTION: &str = "retroflux_psx_internal_resolution";
+const GEOMETRY: &str = "retroflux_psx_geometry_correction";
+const DEINTERLACING: &str = "retroflux_psx_deinterlacing";
+#[cfg(feature = "hardware")]
+const RENDERER: &str = "retroflux_psx_renderer";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
         pad: options.contains(&(PAD2, "enabled")) || options.contains(&(PAD2, "dualshock")),
         card: options.contains(&(CARD2, "enabled")),
+    }
+}
+
+fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
+    let chosen = |key: &str, values: &[&str]| {
+        values
+            .iter()
+            .position(|value| options.contains(&(key, value)))
+    };
+    #[cfg(feature = "hardware")]
+    let hardware = options.contains(&(RENDERER, "hardware"));
+    #[cfg(not(feature = "hardware"))]
+    let hardware = false;
+    let mut shift = chosen(RESOLUTION, &["2x", "4x", "8x"]).map_or(0, |i| i as u32 + 1);
+    if !hardware && shift > gpu::MAX_SOFTWARE_SHIFT {
+        eprintln!("PSX: drawing at 4x, because 8x needs the hardware renderer");
+        shift = gpu::MAX_SOFTWARE_SHIFT;
+    }
+    gpu::Settings {
+        shift,
+        geometry: match chosen(GEOMETRY, &["vertices", "textures"]) {
+            Some(0) => gpu::Geometry::Precise,
+            Some(_) => gpu::Geometry::Perspective,
+            None => gpu::Geometry::Console,
+        },
+        hardware,
+        deinterlace: options.contains(&(DEINTERLACING, "enabled")),
     }
 }
 
@@ -191,6 +231,35 @@ impl Emulator for Core {
         TOGGLE_OPTIONS[1],
         TOGGLE_OPTIONS[2],
         CoreOption {
+            key: RESOLUTION,
+            description: "Internal resolution (more demanding, reload required)",
+            default: "1x",
+            values: if cfg!(feature = "hardware") {
+                &["1x", "2x", "4x", "8x"]
+            } else {
+                &["1x", "2x", "4x"]
+            },
+        },
+        #[cfg(feature = "hardware")]
+        CoreOption {
+            key: RENDERER,
+            description: "Renderer of enhanced pictures (reload required)",
+            default: "software",
+            values: &["software", "hardware"],
+        },
+        CoreOption {
+            key: GEOMETRY,
+            description: "Geometry correction (textures includes vertices, reload required)",
+            default: "disabled",
+            values: &["disabled", "vertices", "textures"],
+        },
+        CoreOption {
+            key: DEINTERLACING,
+            description: "Deinterlace enhanced pictures (reload required)",
+            default: "enabled",
+            values: &["enabled", "disabled"],
+        },
+        CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
             default: "1",
@@ -203,6 +272,11 @@ impl Emulator for Core {
         PAD1,
         PAD2,
         CARD2,
+        RESOLUTION,
+        #[cfg(feature = "hardware")]
+        RENDERER,
+        GEOMETRY,
+        DEINTERLACING,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -271,6 +345,7 @@ impl Emulator for Core {
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
+        system.enhance(enhancements(options));
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),
@@ -287,6 +362,10 @@ impl Emulator for Core {
 
     fn av_info(&self) -> AvInfo {
         self.av
+    }
+
+    fn video_scale(&self) -> u32 {
+        self.system.video_scale()
     }
 
     fn system_ram(&self) -> &[u8] {
@@ -357,6 +436,15 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eightfold_resolution_needs_the_hardware_renderer() {
+        let shift = |options: &[(&str, &str)]| enhancements(options).shift;
+        assert_eq!(shift(&[(RESOLUTION, "4x")]), 2);
+        assert_eq!(shift(&[(RESOLUTION, "8x")]), 2);
+        #[cfg(feature = "hardware")]
+        assert_eq!(shift(&[(RESOLUTION, "8x"), (RENDERER, "hardware")]), 3);
+    }
 
     #[test]
     fn countdown_ignores_disabled_sources_without_losing_the_longest_delay() {

@@ -17,12 +17,21 @@ mod tests;
 mod toolkit;
 
 use crate::gte::Gte;
+use crate::precision::{Move, Source, Tag};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
 
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
 pub trait Bus {
+    /// Report copies of possible vertices for geometry correction. Constant,
+    /// so that the stock interpreter contains no trace of it.
+    const TRACKS_VERTICES: bool = false;
+    /// The GTE pushed its screen FIFO.
+    fn project_vertex(&mut self, _tag: Tag) {}
+    /// Called before a store reaches the bus.
+    fn follow_vertex(&mut self, _step: Move) {}
+
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
     /// Observe a device register at the specified dispatch cycle.
@@ -263,6 +272,23 @@ impl Cpu {
     // A second load to the same destination cancels writeback; LWL/LWR
     // can still forward the uncommitted value.
     #[inline(always)]
+    fn replace_load<B: Bus>(&mut self, bus: &mut B, reg: usize) -> Option<u32> {
+        let canceled = self.commit_load(Some(reg));
+        if B::TRACKS_VERTICES && canceled.is_some() {
+            bus.follow_vertex(Move::Cancel(reg));
+        }
+        canceled
+    }
+
+    #[inline(always)]
+    fn source(&self, register: usize) -> Source {
+        Source {
+            register,
+            value: self.gpr[register],
+            loading: self.load.as_ref().is_some_and(|load| load.reg == register),
+        }
+    }
+
     fn commit_load(&mut self, replacing: Option<usize>) -> Option<u32> {
         let Some(load) = self.load else {
             // DO_LDS ORs even the dummy destination (0x22 & 31) into the

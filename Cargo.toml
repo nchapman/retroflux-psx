@@ -3,15 +3,15 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "b6e28c7e5c8a34e2c0f70a4aa0071c7bad9da032" }
+retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
 
 [workspace.package]
 version = "0.2.1"
@@ -32,6 +32,8 @@ name = "native_retroflux_psx"
 [features]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
+# Draw the enhanced picture on a GPU.
+hardware = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 retroflux-cpu.workspace = true
@@ -41,6 +43,10 @@ chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = "1.25"
+wide = { version = "1.8", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }

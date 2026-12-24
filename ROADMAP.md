@@ -44,11 +44,13 @@ change the reference pins to make an enhancement pass.
 - [ ] Support GameShark codes and additional media formats including PBP.
 - [ ] Implement multitap routing and verify more than two players.
 
-## Enhanced software rendering
+## Enhanced rendering
 
-- [ ] Render at higher internal resolutions, starting with 2×, and verify
-  transfers, readback, scanout, restore and performance.
-- [ ] Add PGXP geometry stabilization and perspective-correct textures.
+- [x] Render at 2× and 4× in software without changing emulated state.
+- [x] Add PGXP geometry stabilization and perspective-correct textures.
+- [x] Render the same pixels on the GPU, and 8× (`hardware` feature).
+- [ ] Measure and tune on handheld devices. So far only one Mac was timed.
+- [ ] Show GPU pictures without copying them back (needs SDK support).
 
 ## Stock acceptance contract
 
@@ -57,22 +59,22 @@ change the reference pins to make an enhancement pass.
 **Port Beetle PSX into Rust. This is not a clean-room project.** Read the
 [pinned upstream source](suites/gameplay/README.md) for device behavior,
 timing and quirks. Follow [the port policy](AGENTS.md) for provenance and
-licensing. Build the candidate now; use existing frozen inputs to find the
-first divergence and probe specific uncertainties. No game-specific output
-patches or recorded-state shortcuts. Target 20 distinct US single-disc games.
+licensing. Use the [20 frozen US single-disc routes](suites/gameplay/README.md#frozen-coverage)
+to find the first divergence and probe specific uncertainties. No game-specific
+output patches or recorded-state shortcuts.
 
 ### Frozen configuration
 
 NTSC-U, full pinned US BIOS boot, interpreter, stock clocks and disc speed,
 1× software rendering, no enhancements or fast boot. Digital P1 only, P2
-disconnected, one clean card in slot 1. Defer analog, multitaps, other regions,
-disc swaps and other modes. No prior saves or states at startup.
+disconnected, one clean card in slot 1. Analog controllers, multitaps, other
+regions and disc swaps are outside this gate. No prior saves or states at startup.
 
 ### Evidence required, in any implementation order
 
-- **Host integration.** The starter fails before frame 0: Crash's CHD is
-  464,272,975 bytes; in-memory loading is limited to 256 MiB. Require `chd`
-  content and a bounded full-path solution, not a raised limit. Prove identical
+- **Host integration.** The original in-memory loader failed before frame 0:
+  Crash's CHD is 464,272,975 bytes, above the 256 MiB limit. Keep bounded
+  full-path CHD loading rather than raising the limit. Prove identical
   whole-image identity and sector reads in both adapters. Exercise oversized
   synthetic media, cross-hunk reads, truncation, invalid tracks and reopen.
   Check firmware name, size and digest before boot. Missing or altered firmware
@@ -99,8 +101,7 @@ disc swaps and other modes. No prior saves or states at startup.
   ownership, full-context replay, transfer and fresh-process persistence.
   A successful RAM injection is not a serial write or disk persistence test.
 
-Replace synthetic tests, counters, benchmark and export metadata alongside
-the implementation. Run `mise run check`, public and private doctor,
+Run `mise run check`, `mise run doctor:public`, `mise run build:export`, `mise run doctor`,
 `mise run verify` and the [lifecycle checks](suites/gameplay/README.md#verify).
 Report revisions, build and lock digests, matched/differing/blocked counts and
 unexercised probes. Include the last match, first difference, channel, values

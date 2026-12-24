@@ -8,6 +8,7 @@ use retroflux_sdk::{
 };
 
 mod controllers;
+mod enhanced;
 use retroflux_test_host::{PixelFormat, TestHost};
 use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char, c_void};
@@ -65,6 +66,14 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
                     return false;
                 }
                 var.value = DISC.get().unwrap().as_ptr();
+                true
+            }
+            sys::RETRO_ENVIRONMENT_GET_VARIABLE if enhanced::ACTIVE.get() => {
+                let var = &mut *data.cast::<sys::retro_variable>();
+                let Some(value) = enhanced::value(std::ffi::CStr::from_ptr(var.key)) else {
+                    return false;
+                };
+                var.value = value.as_ptr();
                 true
             }
             sys::RETRO_ENVIRONMENT_GET_VARIABLE if controllers::ACTIVE.get() => {
@@ -141,9 +150,16 @@ unsafe extern "C" fn audio(data: *const i16, count: usize) -> usize {
     count
 }
 
+fn options() -> Vec<(&'static str, &'static str)> {
+    if enhanced::ACTIVE.get() {
+        enhanced::options()
+    } else {
+        controllers::options().to_vec()
+    }
+}
+
 fn load(path: &Path, bios: &[u8]) -> Result<TestHost<Core>, CoreError> {
-    let session =
-        NativeSession::<Core>::load_path(path, controllers::options(), &[(BIOS_NAME, bios)])?;
+    let session = NativeSession::<Core>::load_path(path, &options(), &[(BIOS_NAME, bios)])?;
     let path = CString::new(path.to_str().unwrap())?;
     let game = sys::retro_game_info {
         path: path.as_ptr(),
@@ -177,9 +193,10 @@ fn export_av() -> sys::retro_system_av_info {
 fn assert_av(av: AvInfo, info: sys::retro_system_av_info) {
     let g = info.geometry;
     // The export advertises a fixed base; the callback carries the actual raster.
+    let scale = if enhanced::ACTIVE.get() { 2 } else { 1 };
     assert_eq!(
         (g.base_width, g.base_height, g.max_width, g.max_height),
-        (320, 240, 700, 576)
+        (320, 240, 700 * scale, 576 * scale)
     );
     assert_eq!(Some(g.aspect_ratio), av.geometry.aspect_ratio);
     assert_eq!(info.timing.fps, av.frames_per_second);
@@ -536,6 +553,7 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
         // SAFETY: all snapshots are owned; the first game is no longer running.
         unsafe { retro_unload_game() };
         controllers::check(&path, &bios)?;
+        enhanced::check(&path, &bios)?;
         drive_controls(&path, &bios, false)?;
         let playlist = std::env::var_os("PSX_M3U").map(PathBuf::from);
         if let Some(path) = playlist.as_deref() {

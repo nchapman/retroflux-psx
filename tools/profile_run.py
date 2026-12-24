@@ -29,12 +29,14 @@ def git(*args):
     return output(['git', *args], text=True).strip()
 
 
-def build(source, target, *, counters=False, symbols=False):
+def build(source, target, *, counters=False, symbols=False, features=''):
     # Distinct target directories: a feature build must never replace a timing binary.
     cmd = ['cargo', 'build', '--quiet', '--locked', '--release', '--example', 'profile',
            '--target-dir', target]
     if counters:
-        cmd.extend(['--features', 'profile'])
+        features = ' '.join(['profile', features]).strip()
+    if features:
+        cmd.extend(['--features', features])
     env = os.environ.copy()
     if symbols:
         env.update(CARGO_PROFILE_RELEASE_DEBUG='1', CARGO_PROFILE_RELEASE_STRIP='none')
@@ -104,6 +106,8 @@ def run_pass(binary, mode, data, args):
     cmd = [binary, '--mode', mode, '--first', str(args.first)]
     if args.frames is not None:
         cmd.extend(['--frames', str(args.frames)])
+    if args.options:
+        cmd.extend(['--options', args.options])
     rows = output(cmd, input=compact(data) + b'\n', timeout=args.timeout).splitlines()
     if len(rows) != len(data['cases']):
         raise ValueError('Missing or extra profile cases')
@@ -146,10 +150,13 @@ def capture(args, data, temp):
     candidate = dict(**common, revision=revision, cases=[])
     before = dict(**common, revision=base, cases=[])
     targets = ROOT / 'target/profile-build'
-    builds = [(candidate, build(ROOT, targets / 'time'))]
+    # Features such as `hardware` change the binary, so keep each apart.
+    suffix = args.features and '-' + args.features.replace(',', '-').replace(' ', '-')
+    builds = [(candidate, build(ROOT, targets / ('time' + suffix), features=args.features))]
     if base:
         builds.insert(0, (before, baseline(base, temp)))
-    instrument = None if args.timing_only else build(ROOT, targets / 'instrument', counters=True)
+    instrument = None if args.timing_only else build(
+        ROOT, targets / ('instrument' + suffix), counters=True, features=args.features)
     sampling = build(ROOT, targets / 'sample', symbols=True) if args.sample else None
     for i in range(args.trials):
         print(f'Timing {i + 1}/{args.trials}', file=sys.stderr)
@@ -236,9 +243,13 @@ def main():
     parser.add_argument('--timeout', type=int, default=1800, help='seconds per timing or counter process')
     parser.add_argument('--sample', action='store_true', help='sample one --case with sample or perf')
     parser.add_argument('--repeat', type=int, default=12, help='sample replay count, including pre-roll')
+    parser.add_argument('--options', help='comma-separated core options, as key=value')
+    parser.add_argument('--features', default='', help='Cargo features to build, such as hardware')
     parser.add_argument('--timing-only', action='store_true', help='skip work counters')
     parser.add_argument('--output', type=Path, help='new private directory (default: target/profiles/<run>)')
     args = parser.parse_args()
+    if (args.options or args.features) and (args.base or args.sample):
+        parser.error('--options and --features conflict with --base and --sample')
     if args.compare and not args.base:
         parser.error('profile:compare requires --base REV')
     if args.sample and (not args.case or args.timing_only):

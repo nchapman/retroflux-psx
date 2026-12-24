@@ -8,13 +8,17 @@ use std::collections::VecDeque;
 
 mod display;
 mod draw;
+mod enhanced;
 mod state;
 #[cfg(test)]
 mod tests;
 mod transfer;
 
+use crate::precision::Tag;
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
+use enhanced::Enhanced;
+pub(crate) use enhanced::{Geometry, MAX_SOFTWARE_SHIFT, Settings};
 use transfer::Cursor;
 
 #[derive(Clone, Copy, Default)]
@@ -28,7 +32,7 @@ enum Pending {
 }
 
 /// GPU registers, command and transfer state, VRAM and the running scanout.
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Gpu {
     vram: Box<[u16]>,
     fifo: VecDeque<u32>,
@@ -41,6 +45,8 @@ pub struct Gpu {
     irq: bool,
     data: u32,
     latch: u32,
+    // Never part of a save state, and never read back by the console.
+    enhanced: Option<Box<Enhanced>>,
 }
 
 impl Default for Gpu {
@@ -57,6 +63,7 @@ impl Default for Gpu {
             irq: false,
             data: 0,
             latch: 0,
+            enhanced: None,
         }
     }
 }
@@ -78,10 +85,37 @@ impl Gpu {
         match address & !3 {
             0x1f80_1810 if self.can_write() => {
                 self.fifo.push_back(word);
+                if let Some(e) = &mut self.enhanced {
+                    e.vertices.push(word);
+                }
                 self.issue();
             }
             0x1f80_1814 => self.control(word),
             _ => {}
+        }
+    }
+
+    /// Describe the vertex that the next GP0 word is a copy of.
+    pub(crate) fn tag(&mut self, tag: Tag) {
+        if let Some(e) = &mut self.enhanced {
+            e.vertices.next = tag;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scaled(&mut self, x: usize, y: usize) -> u16 {
+        self.enhanced.as_mut().unwrap().pixel(x, y)
+    }
+
+    /// Enhanced picture dimensions relative to the console's.
+    pub fn video_scale(&self) -> u32 {
+        self.enhanced.as_ref().map_or(1, |e| 1 << e.shift())
+    }
+
+    /// The next `words` queued words are leaving the FIFO.
+    fn popped(&mut self, words: usize) {
+        if let Some(e) = &mut self.enhanced {
+            e.vertices.pop(words);
         }
     }
 
@@ -154,6 +188,9 @@ impl Gpu {
     fn control(&mut self, word: u32) {
         match word >> 24 {
             0 | 1 => {
+                self.enhance_upload();
+                self.enhance_held();
+                self.popped(self.fifo.len());
                 self.fifo.clear();
                 self.pending = Pending::Command;
                 self.credit = self.credit.max(0);
@@ -225,6 +262,7 @@ impl Gpu {
         let op = match self.pending {
             Pending::Download(_) => return,
             Pending::Upload(cursor) => {
+                self.popped(1);
                 self.fifo.pop_front();
                 self.upload(cursor, first);
                 return;
@@ -242,6 +280,7 @@ impl Gpu {
             Pending::Quad(..) => 1 + shaded + textured,
             Pending::Polyline(..) if first & 0xf000_f000 == 0x5000_5000 => {
                 self.pending = Pending::Command;
+                self.popped(1);
                 self.fifo.pop_front();
                 return;
             }
@@ -266,6 +305,7 @@ impl Gpu {
             crate::profile::add(crate::profile::Counter::GpuGp0Commands, 1);
         }
         let mut packet = [0; 9];
+        self.popped(len);
         for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
             *dst = word;
         }

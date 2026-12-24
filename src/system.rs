@@ -10,9 +10,11 @@ use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Cpu};
 use crate::dma::Dma;
 use crate::frontio::{FrontIo, Socket2};
+use crate::gpu::{Geometry, Settings};
 #[cfg(test)]
 use crate::media::ChdDisc;
 use crate::media::DiscImage;
+use crate::precision::{Move, Tag, Tracker};
 use crate::timers::Timers;
 use devices::Devices;
 use std::io;
@@ -107,6 +109,9 @@ impl System {
         bus.devices.memory.reset();
         bus.link = link::Link::default();
         bus.devices.gpu.reset();
+        if let Some(tracker) = &mut bus.devices.tracker {
+            tracker.clear();
+        }
         bus.devices.spu = Default::default();
         bus.devices.mdec = Default::default();
         bus.devices.cd.power();
@@ -142,6 +147,21 @@ impl System {
     /// Last completed display and its dimensions.
     pub fn frame(&self) -> (&[u32], usize, usize) {
         self.bus.devices.gpu.frame()
+    }
+    /// Draw an additional, enhanced picture. The console itself, including
+    /// its RAM and save states, does not change.
+    pub(crate) fn enhance(&mut self, settings: Settings) {
+        let devices = &mut self.bus.devices;
+        devices.tracker = (settings.geometry != Geometry::Console).then(Tracker::default);
+        devices.gpu.enhance_picture(settings);
+    }
+    /// Last completed display from the enhanced renderer, if one is enabled.
+    pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
+        self.bus.devices.gpu.enhanced_frame()
+    }
+    /// Enhanced picture dimensions relative to the console's.
+    pub fn video_scale(&self) -> u32 {
+        self.bus.devices.gpu.video_scale()
     }
     /// Presentation metadata can change without a pixel dimension change.
     pub fn display_timing(&self) -> (u32, bool) {
@@ -211,13 +231,22 @@ impl System {
     }
 
     fn execute(&mut self, batch: bool) -> io::Result<()> {
+        if self.bus.devices.tracker.is_some() {
+            self.execute_with::<true>(batch)
+        } else {
+            self.execute_with::<false>(batch)
+        }
+    }
+
+    fn execute_with<const TRACKED: bool>(&mut self, batch: bool) -> io::Result<()> {
         let before = self.cpu.cycles();
         let bus = &mut self.bus;
-        let mut port = CpuPort {
+        let mut port = CpuPort::<TRACKED> {
             bus,
             accessed: false,
             scheduled: 0,
             now: before,
+            vertex: None,
             result: Ok(()),
         };
         if port.bus.dma.cpu_halted(&port.bus.devices) {
@@ -424,21 +453,41 @@ impl SystemBus {
 
 // The CPU can retire an instruction after its device access. Keep the cursor
 // local so a checkpoint never contains a second copy of the machine clock.
-struct CpuPort<'a> {
+struct CpuPort<'a, const TRACKED: bool> {
     bus: &'a mut SystemBus,
     now: u64,
     accessed: bool,
     scheduled: u32,
+    // Beside the word that the CPU is storing to GP0. DMA can send words of
+    // its own before that arrives.
+    vertex: Option<Tag>,
     result: io::Result<()>,
 }
 
-impl crate::cpu::BatchBus for CpuPort<'_> {
+impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
     fn accessed(&self) -> bool {
         self.accessed
     }
 }
 
-impl Bus for CpuPort<'_> {
+impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
+    const TRACKS_VERTICES: bool = TRACKED;
+
+    fn project_vertex(&mut self, tag: Tag) {
+        if let Some(tracker) = &mut self.bus.devices.tracker {
+            tracker.project(tag);
+        }
+    }
+
+    #[inline(always)]
+    fn follow_vertex(&mut self, step: Move) {
+        if let Some(tracker) = &mut self.bus.devices.tracker
+            && let Some(tag) = tracker.follow(step)
+        {
+            self.vertex = Some(tag);
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn write_ram(&mut self, physical: u32, logical: u32, pc: u32, width: u32, value: u32) {
         if self.result.is_ok() {
@@ -562,6 +611,9 @@ impl Bus for CpuPort<'_> {
                 self.bus.devices.memory.write(address, width, value);
             } else {
                 self.scheduled = 0;
+                if TRACKED && let Some(tag) = self.vertex.take() {
+                    self.bus.devices.gpu.tag(tag);
+                }
                 self.bus.write(address, width, value);
             }
         }
@@ -1187,6 +1239,280 @@ mod tests {
         }
         // Two uncached fetches with issue (10), read fudge (2), MMIO wait (1).
         assert_eq!(system.cpu().reg(9), 13);
+    }
+
+    /// Project a triangle, store it in RAM, and draw it from there.
+    fn projected_triangle() -> Vec<u32> {
+        let li = |r: u32, v: u32| {
+            [
+                0x3c00_0000 | r << 16 | v >> 16,
+                0x3400_0000 | r << 21 | r << 16 | v & 0xffff,
+            ]
+        };
+        let mut program = Vec::new();
+        // mtc0 t0, SR: enable the GTE.
+        program.extend(li(8, 0x4000_0000));
+        program.extend([0x4088_6000, 0, 0]);
+        // Identity rotation, depth 1000, H 500: halve every coordinate.
+        for (control, value) in [(0, 4096), (2, 4096), (4, 4096), (7, 1000), (26, 500)] {
+            program.extend(li(8, value));
+            program.push(0x48c8_0000 | control << 11);
+        }
+        for (data, value) in [(0, 0x000b_0015), (2, 0x000b_0191), (4, 0x012d_0015)] {
+            program.extend(li(8, value));
+            program.push(0x4888_0000 | data << 11);
+        }
+        // RTPT. Take every way out of the GTE and back that games use.
+        program.extend([0, 0, 0x4a28_0030]);
+        program.extend([
+            0xe80c_1014, // swc2 sxy0, 0x1014(zero)
+            0x880d_1017, // lwl t5, 0x1017(zero)
+            0x980d_1014, // lwr t5, 0x1014(zero)
+            0,
+            0xa80d_1003, // swl t5, 0x1003(zero)
+            0xb80d_1000, // swr t5, 0x1000(zero)
+            0x480a_6800, // mfc2 t2, sxy1
+            0,
+            0xac0a_1004, // sw t2, 0x1004(zero)
+            0xe80e_1010, // swc2 sxy2, 0x1010(zero)
+            0x8c0a_1018, // lw t2, 0x1018(zero): not seen by the next one
+            0x488a_6000, // mtc2 t2, sxy0
+            0xc80d_1010, // lwc2 sxy1, 0x1010(zero)
+            0,
+            0,
+            0xe80c_1004, // swc2 sxy0, 0x1004(zero)
+            0x480a_6800, // mfc2 t2, sxy1
+            0,
+            0x0140_5821, // addu t3, t2, zero
+            0x000b_6025, // or t4, zero, t3
+            0x3c0d_4000, // lui t5, 0x4000
+            0x018d_7025, // or t6, t4, t5
+            0x01a0_6827, // nor t5, t5, zero
+            0x01cd_7824, // and t7, t6, t5
+            0x000f_6140, // sll t4, t7, 5
+            0x358c_0013, // ori t4, t4, 0x13
+            0x000c_6143, // sra t4, t4, 5
+            0xac0c_1010, // sw t4, 0x1010(zero)
+            0x940a_1010, // lhu t2, 0x1010(zero)
+            0x840b_1012, // lh t3, 0x1012(zero)
+            0xa40a_1008, // sh t2, 0x1008(zero)
+            0xa40b_100a, // sh t3, 0x100a(zero)
+        ]);
+        program.extend(li(9, 0x1f80_1810));
+        for word in [0xe407_ffff, 0x20ff_ffff] {
+            program.extend(li(8, word));
+            program.push(0xad28_0000);
+        }
+        for offset in [0, 4, 8] {
+            // lw t0, 0x1000+offset(zero); nop; sw t0, 0(t1)
+            program.extend([0x8c08_1000 | offset, 0, 0xad28_0000]);
+        }
+        program
+    }
+
+    #[test]
+    fn vertices_reach_the_enhanced_picture_unrounded_and_the_console_unchanged() {
+        let program = projected_triangle();
+        let run = |settings| {
+            let mut system = System::from_memory(Memory::with_program(&program));
+            system.enhance(settings);
+            for _ in 0..program.len() + 20 {
+                system.step().unwrap();
+            }
+            let mut state = vec![0; System::STATE_BYTES];
+            system.serialize(&mut state).unwrap();
+            (system, state)
+        };
+        let settings = |geometry| Settings {
+            shift: 1,
+            geometry,
+            ..Settings::default()
+        };
+        let (_, stock) = run(Settings::default());
+        // The corner is at (10.5, 5.5), which the console rounds down.
+        for (geometry, corner) in [
+            (Geometry::Console, [20, 10]),
+            (Geometry::Precise, [21, 11]),
+            (Geometry::Perspective, [21, 11]),
+        ] {
+            let (mut system, state) = run(settings(geometry));
+            assert!(state == stock, "{geometry:?}");
+            let gpu = &mut system.bus.devices.gpu;
+            let [x, y] = corner;
+            assert_eq!(gpu.scaled(x, y), 0x7fff, "{geometry:?}");
+            assert_eq!(gpu.scaled(x - 1, y), 0, "{geometry:?}");
+            assert_eq!(gpu.scaled(x, y - 1), 0, "{geometry:?}");
+            // The other corners are at (200.5, 5.5) and (10.5, 150.5).
+            let half = usize::from(geometry != Geometry::Console);
+            let last = (0..1024).rev().find(|&x| gpu.scaled(x, y) != 0);
+            assert_eq!(last, Some(399 + half), "{geometry:?}");
+            let last = (0..1024).rev().find(|&y| gpu.scaled(x, y) != 0);
+            assert_eq!(last, Some(299 + half), "{geometry:?}");
+        }
+    }
+
+    #[test]
+    fn every_way_of_copying_a_vertex_keeps_its_fraction() {
+        let program = projected_triangle();
+        let mut system = System::from_memory(Memory::with_program(&program));
+        system.enhance(Settings {
+            shift: 1,
+            geometry: Geometry::Precise,
+            ..Settings::default()
+        });
+        for _ in 0..program.len() + 20 {
+            system.step().unwrap();
+        }
+        let tracker = system.bus.devices.tracker.as_ref().unwrap();
+        for (address, x, y) in [
+            (0x1000, 10.5, 5.5),
+            (0x1004, 200.5, 5.5),
+            (0x1008, 10.5, 150.5),
+        ] {
+            let word = x as u32 | (y as u32) << 16;
+            let vertex = tracker.memory(address).vertex(word).unwrap();
+            assert_eq!((vertex.x, vertex.y), (x, y), "{address:#x}");
+        }
+    }
+
+    #[test]
+    fn dma_carries_vertices_from_ram() {
+        use crate::dma::DmaBus;
+        use crate::precision::Precise;
+        let mut system = System::from_memory(Memory::with_program(&[]));
+        system.enhance(Settings {
+            shift: 1,
+            geometry: Geometry::Precise,
+            ..Settings::default()
+        });
+        let devices = &mut system.bus.devices;
+        for word in [0xe407_ffff, 0x20ff_ffff] {
+            devices.gpu_write(0, word);
+        }
+        for (i, (x, y)) in [(10.5, 5.5), (200.5, 5.5), (10.5, 150.5)]
+            .into_iter()
+            .enumerate()
+        {
+            let word = x as u32 | (y as u32) << 16;
+            let address = 0x1000 + 4 * i as u32;
+            let tracker = devices.tracker.as_mut().unwrap();
+            tracker.project(Tag::new(word, Precise { x, y, z: 100. }));
+            tracker.follow(Move::StoreGte(14, address));
+            // DMA addresses mirror RAM.
+            devices.gpu_write(address | 0x20_0000, word);
+        }
+        assert_eq!(devices.gpu.scaled(21, 11), 0x7fff);
+        assert_eq!(devices.gpu.scaled(20, 11), 0);
+        // What DMA writes is no copy of a vertex, whatever it replaces.
+        devices.ram_write(0x20_1000, 0);
+        let tracker = devices.tracker.as_ref().unwrap();
+        assert_eq!(tracker.memory(0x1000), Tag::default());
+        assert_ne!(tracker.memory(0x1004), Tag::default());
+    }
+
+    #[test]
+    fn loads_that_do_not_copy_a_vertex_leave_the_right_one_behind() {
+        use crate::precision::Precise;
+        // Both vertices round to this word, so only their tags differ.
+        const WORD: u32 = 0x0005_000a;
+        let load = |offset: u32| 0x8c08_1000 | offset; // lw t0, 0x1000+offset(zero)
+        let store = |offset: u32| 0xac08_1000 | offset; // sw t0, 0x1000+offset(zero)
+        let program = [
+            0x3c09_4000, // lui t1, 0x4000
+            0x4089_6000, // mtc0 t1, SR: enable the GTE
+            load(0),
+            0,
+            0x48c8_2800, // ctc2 t0, TRX
+            0x4088_1800, // mtc0 t0, BPC
+            load(4),     // canceled by the next one
+            load(8),
+            store(0x10),
+            load(0),
+            0,
+            load(4),     // canceled
+            0x4848_2800, // cfc2 t0, TRX
+            store(0x14),
+            store(0x18),
+            load(0),
+            0,
+            load(4),     // canceled
+            0x4008_1800, // mfc0 t0, BPC
+            store(0x1c),
+            store(0x20),
+        ];
+        let mut system = System::from_memory(Memory::with_program(&program));
+        system.enhance(Settings {
+            shift: 1,
+            geometry: Geometry::Precise,
+            ..Settings::default()
+        });
+        let [first, second] =
+            [10.25, 10.75].map(|x| Tag::new(WORD, Precise { x, y: 5.5, z: 100. }));
+        let devices = &mut system.bus.devices;
+        for (address, tag) in [(0x1000, first), (0x1004, second)] {
+            devices.memory.write(address, 4, WORD);
+            let tracker = devices.tracker.as_mut().unwrap();
+            tracker.project(tag);
+            tracker.follow(Move::StoreGte(14, address));
+        }
+        for _ in 0..program.len() + 4 {
+            system.step().unwrap();
+        }
+        let devices = &system.bus.devices;
+        let tracker = devices.tracker.as_ref().unwrap();
+        for (address, tag) in [
+            (0x1010, first),
+            (0x1014, first),
+            (0x1018, Tag::default()),
+            (0x101c, first),
+            (0x1020, Tag::default()),
+        ] {
+            assert_eq!(devices.memory.read(address, 4), WORD, "{address:#x}");
+            assert_eq!(tracker.memory(address), tag, "{address:#x}");
+        }
+    }
+
+    #[test]
+    fn dma_does_not_take_the_vertex_of_a_word_that_the_cpu_stores() {
+        use crate::cpu::Bus;
+        use crate::dma::DmaBus;
+        use crate::precision::Precise;
+        let mut system = System::from_memory(Memory::with_program(&[]));
+        system.enhance(Settings {
+            shift: 1,
+            geometry: Geometry::Precise,
+            ..Settings::default()
+        });
+        let mut port = CpuPort::<true> {
+            bus: &mut system.bus,
+            accessed: false,
+            scheduled: 0,
+            now: 0,
+            vertex: None,
+            result: Ok(()),
+        };
+        port.bus.devices.gpu_write(0, 0xe407_ffff);
+        let corners = [(10.5, 5.5), (200.5, 5.5), (10.5, 150.5)];
+        let words = corners.map(|(x, y)| x as u32 | (y as u32) << 16);
+        // DMA sends the color and the first corner while the CPU waits to
+        // store the second.
+        let tag = |i: usize| {
+            let (x, y) = corners[i];
+            Tag::new(words[i], Precise { x, y, z: 100. })
+        };
+        port.project_vertex(tag(0));
+        port.follow_vertex(Move::StoreGte(14, 0x1000));
+        port.project_vertex(tag(1));
+        port.follow_vertex(Move::StoreGte(14, 0x1f80_1810));
+        port.bus.devices.gpu_write(0, 0x20ff_ffff);
+        port.bus.devices.gpu_write(0x1000, words[0]);
+        port.write(0x1f80_1810, 4, words[1]);
+        port.project_vertex(tag(2));
+        port.follow_vertex(Move::StoreGte(14, 0x1f80_1810));
+        port.write(0x1f80_1810, 4, words[2]);
+        let gpu = &mut system.bus.devices.gpu;
+        let last = (0..1024).rev().find(|&x| gpu.scaled(x, 11) != 0);
+        assert_eq!(last, Some(400));
     }
 
     #[test]

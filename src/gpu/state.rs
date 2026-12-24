@@ -175,6 +175,7 @@ impl State for Gpu {
                 .copied()
                 .map(u16::from_le_bytes)
                 .collect(),
+            enhanced: None,
         })
     }
 }

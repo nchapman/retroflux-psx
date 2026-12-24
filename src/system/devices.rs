@@ -6,11 +6,14 @@ use crate::dma::DmaBus;
 use crate::gpu::Gpu;
 use crate::mdec::Mdec;
 use crate::media::{ChdDisc, DiscImage, SectorType};
+use crate::precision::Tracker;
 use crate::spu::Spu;
 
 pub(super) struct Devices {
     pub memory: Memory,
     pub gpu: Gpu,
+    /// Present only while geometry correction is on.
+    pub tracker: Option<Tracker>,
     pub mdec: Mdec,
     pub spu: Spu,
     pub cd: Drive,
@@ -23,6 +26,7 @@ impl Devices {
         Self {
             memory,
             gpu: Gpu::default(),
+            tracker: None,
             mdec: Mdec::default(),
             spu: Spu::default(),
             cd: Drive::default(),
@@ -83,6 +87,9 @@ impl DmaBus for Devices {
         self.memory.read(address, 4)
     }
     fn ram_write(&mut self, address: u32, value: u32) {
+        if let Some(tracker) = &mut self.tracker {
+            tracker.overwrite(address & 0x7f_ffff);
+        }
         #[cfg(feature = "diagnostics")]
         self.write_ram(address, address, None, 4, value);
         #[cfg(not(feature = "diagnostics"))]
@@ -103,7 +110,10 @@ impl DmaBus for Devices {
     fn gpu_can_write(&self) -> bool {
         self.gpu.dma_ready()
     }
-    fn gpu_write(&mut self, _address: u32, value: u32) {
+    fn gpu_write(&mut self, address: u32, value: u32) {
+        if let Some(tracker) = &self.tracker {
+            self.gpu.tag(tracker.memory(address & 0x7f_ffff));
+        }
         self.gpu.write(0x1f80_1810, value)
     }
     fn gpu_read(&mut self) -> u32 {

@@ -17,6 +17,8 @@ use std::{
 
 #[path = "profile/digest.rs"]
 mod digest;
+#[path = "profile/parity.rs"]
+mod parity;
 #[path = "profile/workload.rs"]
 mod workload;
 use workload::{field, selection};
@@ -26,6 +28,9 @@ struct Options {
     first: usize,
     frames: Option<usize>,
     repeat: usize,
+    core: Vec<(String, String)>,
+    // Baseline of a parity run; stock unless given.
+    against: Vec<(String, String)>,
 }
 
 impl Options {
@@ -41,10 +46,22 @@ impl Options {
             .remove("--mode")
             .ok_or("use mise run profile to select a capture mode")?;
         match mode.as_str() {
-            "sample" | "time" => (),
+            "sample" | "time" | "parity" | "picture" => (),
             "instrument" | "summary" if cfg!(feature = "profile") => (),
             _ => return Err("unsupported capture mode for this build".into()),
         }
+        let mut core_options = |flag: &str| {
+            let list = flags.remove(flag).unwrap_or_default();
+            list.split(',')
+                .filter(|pair| !pair.is_empty())
+                .map(|pair| {
+                    let (key, value) = pair.split_once('=').ok_or("expected key=value")?;
+                    Ok((key.to_owned(), value.to_owned()))
+                })
+                .collect::<Result<Vec<_>, CoreError>>()
+        };
+        let core = core_options("--options")?;
+        let against = core_options("--against")?;
         let mut number = |key: &str| -> Result<Option<usize>, CoreError> {
             let n = flags.remove(key).map(|s| s.parse::<usize>()).transpose()?;
             if n == Some(0) {
@@ -63,6 +80,8 @@ impl Options {
             first,
             frames,
             repeat,
+            core,
+            against,
         })
     }
 
@@ -80,12 +99,17 @@ struct ReplayWindow<'a> {
     disc: &'a Path,
     bios: &'a [u8],
     script: &'a [Frame],
+    options: &'a [(&'a str, &'a str)],
     range: Range<usize>,
 }
 
 impl ReplayWindow<'_> {
+    fn load(&self, options: &[(&str, &str)]) -> Result<NativeSession<Core>, CoreError> {
+        NativeSession::load_path(self.disc, options, &[("scph5501.bin", self.bios)])
+    }
+
     fn open(&self) -> Result<NativeSession<Core>, CoreError> {
-        let mut session = NativeSession::load_path(self.disc, &[], &[("scph5501.bin", self.bios)])?;
+        let mut session = self.load(self.options)?;
         for pad in &self.script[..self.range.start] {
             issue(&mut session, *pad, false)?;
         }
@@ -181,6 +205,11 @@ fn main() -> Result<(), CoreError> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut input = io::stdin().lock();
     let data = selection(&mut input, &options)?;
+    let [core, against] = [&options.core, &options.against].map(|list| {
+        list.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>()
+    });
     let bios = fs::read(field(&data, "bios")?)?;
     for case in data["cases"].as_array().ok_or("missing routes")? {
         let disc = Path::new(field(case, "content")?);
@@ -189,15 +218,27 @@ fn main() -> Result<(), CoreError> {
             disc,
             bios: &bios,
             script: &script,
+            options: &core,
             range: options.window(script.len())?,
         };
         if options.mode == "sample" {
             return window.sample(options.repeat, input);
         }
+        if options.mode == "picture" {
+            let image = parity::picture(window.load(&core)?, &script[..window.range.end])?;
+            io::stdout().write_all(&image)?;
+            return Ok(());
+        }
+        if options.mode == "parity" {
+            let script = &script[..window.range.end];
+            let row = parity::compare(window.load(&against)?, window.load(&core)?, script)?;
+            println!("{row}");
+            continue;
+        }
         let mut row = window.measure(&options.mode)?;
         row["name"] = format!("{}/{}", field(case, "suite")?, field(case, "id")?).into();
         row["first"] = options.first.into();
-        row["digest"] = digest::replay_digest(disc, &bios, &script)?.into();
+        row["digest"] = digest::replay_digest(window.load(&core)?, &script)?.into();
         for key in ["content_id", "recording_checksum"] {
             row[key] = case[key].clone();
         }

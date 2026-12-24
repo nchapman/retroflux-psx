@@ -27,7 +27,7 @@ def row(**extra):
 class DriverTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(first=4, frames=None, case='probe', suite='ntsc',
-                                    base='main', trials=2, sample=False, timing_only=True,
+                                    base='main', options=None, features='', trials=2, sample=False, timing_only=True,
                                     timeout=60)
 
     def test_firmware_route_uses_verified_lock_not_plan_duration(self):
@@ -113,6 +113,24 @@ mode = "ntsc"
             candidate, _ = driver.capture(self.args, selection(), Path(tmp))
         self.assertEqual(modes, ['time', 'summary'])
         self.assertEqual(candidate['cases'][0]['counters'], {'cpu.instructions': [9, 4]})
+
+    def test_features_reach_both_builds_in_directories_of_their_own(self):
+        self.args.base = None
+        self.args.features = 'hardware'
+        self.args.timing_only = False
+        self.args.trials = 1
+        built = []
+
+        def build(source, target, *, counters=False, features='', **_):
+            built.append((target.name, counters, features))
+            return target
+
+        results = [[row(ns=[1, 2])], [row(counters={'cpu.instructions': [9, 4]})]]
+        with patch.object(driver, 'build', side_effect=build), patch.object(driver, 'git', return_value=''), \
+                patch.object(driver, 'output', return_value='rustc test'), \
+                patch.object(driver, 'run_pass', side_effect=results):
+            driver.capture(self.args, selection(), None)
+        self.assertEqual(built, [('time-hardware', False, 'hardware'), ('instrument-hardware', True, 'hardware')])
 
     def test_incomplete_timing_and_mismatched_instrumentation_block(self):
         report = {'cases': []}

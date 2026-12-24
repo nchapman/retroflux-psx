@@ -10,6 +10,9 @@ Other reference sources: input.c, rhi/rhi_intf.c, mednafen/psx/{gpu*,gte.c,
 spu.c,mdec.c,mdec_idct.h,cdc.c}, mednafen/cdrom/{CDAccess_CHD.c,
 CDAccess_Image.c} (CHD, raw BIN and CUE layout and audio byte order) and the
 MIT-licensed libretro-common/formats/chd/rchd.c (CHD layout).
+Geometry correction (src/precision.rs and its hooks) follows the approach of
+PGXP, Parallel/Precision Geometry Xform Pipeline: pgxp/ (Copyright (C) 2016 by
+iCatButler), GPL version 2 or (at your option) any later version.
 Credit to the Mednafen Team and Beetle PSX/libretro contributors.
 The emulator port is distributed under the GNU General Public License,
 version 2 or (at your option) any later version. See COPYING. There is

@@ -1,4 +1,5 @@
 use super::{Bus, Cpu, Exception, Flow, Load, Outcome, SR};
+use crate::precision::Move;
 
 /// I-type memory operands. Keep the register indices for overlap tracking;
 /// sample the base before retiring the preceding load, even if rs == rt.
@@ -318,7 +319,7 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn load_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+    pub(super) fn load_memory<B: Bus>(&mut self, bus: &mut B, mem: Mem, access: Access) -> Outcome {
         let address = mem.address(self);
         self.end_overlap(mem.rs);
         // A fault retires even a matching load; only a valid read replaces it.
@@ -327,18 +328,34 @@ impl Cpu {
         };
         let consecutive = self.load.is_some();
         let old = self.gpr[mem.rt];
-        let previous = self.commit_load(Some(mem.rt)).unwrap_or(old);
+        let previous = self.replace_load(bus, mem.rt).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
+        let value = access.load_value(width, data, previous);
+        if B::TRACKS_VERTICES {
+            let from = physical(start);
+            match width {
+                4 => bus.follow_vertex(Move::Load(from, mem.rt)),
+                2 if matches!(access, Access::Half | Access::SignedHalf) => {
+                    bus.follow_vertex(Move::LoadHalf(from, mem.rt, value));
+                }
+                _ => bus.follow_vertex(Move::LoadOther(mem.rt)),
+            }
+        }
         self.load = Some(Load {
             reg: mem.rt,
-            value: access.load_value(width, data, previous),
+            value,
             latency,
         });
         Ok(Flow::Next)
     }
 
     #[inline(always)]
-    pub(super) fn store_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+    pub(super) fn store_memory<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        mem: Mem,
+        access: Access,
+    ) -> Outcome {
         let address = mem.address(self);
         self.end_overlap(mem.rs);
         self.end_overlap(mem.rt);
@@ -349,6 +366,16 @@ impl Cpu {
             if matches!(access, Access::Left) {
                 value >>= 8 * (4 - width);
             }
+            if B::TRACKS_VERTICES && !self.isolated() {
+                let to = physical(start);
+                match width {
+                    4 => bus.follow_vertex(Move::Store(self.source(mem.rt), to)),
+                    2 if matches!(access, Access::Half) => {
+                        bus.follow_vertex(Move::StoreHalf(self.source(mem.rt), to));
+                    }
+                    _ => bus.follow_vertex(Move::StoreOther(to)),
+                }
+            }
             self.write_data(bus, start, width, value);
             Ok(Flow::Next)
         } else {
@@ -358,12 +385,18 @@ impl Cpu {
         result
     }
 
+    /// Whether stores go to the instruction cache instead of the bus.
+    #[inline(always)]
+    pub(super) fn isolated(&self) -> bool {
+        self.cop0[SR] & 0x10000 != 0
+    }
+
     #[inline(always)]
     pub(super) fn write_data(&mut self, bus: &mut impl Bus, start: u32, width: u32, value: u32) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuDataWrites, 1);
         let value = value & mask(width);
-        if self.cop0[SR] & 0x10000 != 0 {
+        if self.isolated() {
             self.cache.isolate(start, value);
             if self.cache.control & 0x81 == 0x80 {
                 bus.write(SCRATCH | (start & 1023), width, value);
