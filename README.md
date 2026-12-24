@@ -50,8 +50,9 @@ of the console.
 - **Deinterlacing** is on for enhanced pictures. It shows 480i games as whole
   frames, without combing on moving objects, except in 24-bit video.
 - **Renderer** can move this work to the GPU through Metal or Vulkan and adds
-  8×. It is only in builds with `--features hardware`. Without a usable GPU
-  it continues in software, at 4× at most.
+  8×. Cores built for macOS include it. Elsewhere, build with
+  `--features hardware`. Without a usable GPU it continues in software, at 4×
+  at most.
 
 The console's own picture is always drawn as well, so every enhancement
 costs extra time. Loading a state shows the console's picture until the game

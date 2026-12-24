@@ -97,12 +97,15 @@ it is not part of the saved machine or the normal export.
 
 ## Release packaging
 
-Before tagging a build with playlist support, update the [release workflow](../.github/workflows/release.yml)
-to a recipe that accepts `chd|cue|bin|m3u` on macOS and Linux. The
-[pinned validator at `6587dda`](https://github.com/nchapman/retroflux/blob/6587dda99d49635d94a24705efed0de3517c6450/tools/release_build.py#L137-L143)
-expects only `chd|cue|bin` there. Keep Windows and Android at `chd|bin`;
-check both the native export and generated `.info` on each target. This
-mismatch does not affect the published v0.2.1 builds.
+A version tag starts this repository's [release workflow](../.github/workflows/release.yml).
+It runs the packaging scripts shared by all Retroflux cores at a pinned
+revision. That revision accepts `chd|cue|bin|m3u` on macOS and Linux, and
+`chd|bin` on Windows and Android. Check both the native export and generated
+`.info` on each target.
+
+[`libretro/Cargo.toml`](../libretro/Cargo.toml) lists the platforms that include
+the GPU renderer, currently only macOS. The others draw enhanced pictures in
+software and offer no renderer option.
 
 ## Public checks
 
