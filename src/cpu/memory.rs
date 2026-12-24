@@ -1,4 +1,5 @@
 use super::{Bus, Cpu, Exception, Flow, Load, Outcome, SR};
+use crate::precision::Move;
 
 /// I-type memory operands. Keep the register indices for overlap tracking;
 /// sample the base before retiring the preceding load, even if rs == rt.
@@ -318,7 +319,7 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn load_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+    pub(super) fn load_memory<B: Bus>(&mut self, bus: &mut B, mem: Mem, access: Access) -> Outcome {
         let address = mem.address(self);
         self.end_overlap(mem.rs);
         // A fault retires even a matching load; only a valid read replaces it.
@@ -329,6 +330,9 @@ impl Cpu {
         let old = self.gpr[mem.rt];
         let previous = self.commit_load(Some(mem.rt)).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
+        if B::TRACKS_VERTICES && matches!(access, Access::Full) {
+            bus.follow_vertex(Move::Load(physical(start), mem.rt));
+        }
         self.load = Some(Load {
             reg: mem.rt,
             value: access.load_value(width, data, previous),
@@ -338,7 +342,12 @@ impl Cpu {
     }
 
     #[inline(always)]
-    pub(super) fn store_memory(&mut self, bus: &mut impl Bus, mem: Mem, access: Access) -> Outcome {
+    pub(super) fn store_memory<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        mem: Mem,
+        access: Access,
+    ) -> Outcome {
         let address = mem.address(self);
         self.end_overlap(mem.rs);
         self.end_overlap(mem.rt);
@@ -348,6 +357,9 @@ impl Cpu {
             let mut value = self.gpr[mem.rt];
             if matches!(access, Access::Left) {
                 value >>= 8 * (4 - width);
+            }
+            if B::TRACKS_VERTICES && matches!(access, Access::Full) {
+                bus.follow_vertex(Move::Store(mem.rt, physical(start)));
             }
             self.write_data(bus, start, width, value);
             Ok(Flow::Next)

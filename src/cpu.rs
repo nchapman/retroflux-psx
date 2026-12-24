@@ -17,12 +17,21 @@ mod tests;
 mod toolkit;
 
 use crate::gte::Gte;
+use crate::precision::{Move, Tag};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
 
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
 pub trait Bus {
+    /// Report copies of possible vertices for geometry correction. Constant,
+    /// so that the stock interpreter contains no trace of it.
+    const TRACKS_VERTICES: bool = false;
+    /// The GTE pushed its screen FIFO.
+    fn project_vertex(&mut self, _tag: Tag) {}
+    /// Called before a store reaches the bus.
+    fn follow_vertex(&mut self, _step: Move) {}
+
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
     /// Observe a device register at the specified dispatch cycle.

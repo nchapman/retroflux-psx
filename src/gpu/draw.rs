@@ -2,10 +2,11 @@
 mod raster;
 
 use super::enhanced::{
-    Source,
+    Geometry, Source,
     prim::{Corner, Prim, Target},
 };
 use super::{Gpu, Pending};
+use crate::precision::Precise;
 use raster::Span;
 pub(super) use raster::{Paint, color, modulate};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
@@ -124,6 +125,7 @@ impl Gpu {
             drawing: &self.drawing,
             skip,
             shift: enhanced.shift(),
+            perspective: enhanced.geometry == Geometry::Perspective,
         };
         if let Some(prim) = resolve(&target) {
             let source = Source {
@@ -322,11 +324,13 @@ impl Gpu {
         // flat quad's continuation has no color word at all.
         let mut pos = 0;
         let first = if second { 2 } else { 0 };
+        let mut positions = [0; 3];
         for i in first..3 {
             let has_color = i == 0 || shaded;
             let rgb = words[pos];
             pos += usize::from(has_color);
             let mut point = self.drawing.vertex(words[pos], rgb, words[pos + 1]);
+            positions[i] = pos;
             if !has_color {
                 point.attr[..3].copy_from_slice(&vertices[0].attr[..3]);
             }
@@ -336,10 +340,27 @@ impl Gpu {
         if !second && op & 8 != 0 {
             self.pending = Pending::Quad(op, [vertices[1], vertices[2]]);
         }
-        self.triangle(op, vertices);
+        let precise = self.precise_corners(positions, second);
+        self.triangle(op, vertices, precise);
     }
 
-    fn triangle(&mut self, op: u8, mut v: [Vertex; 3]) {
+    // Unrounded positions on screen, given each packed one's place in the
+    // command.
+    fn precise_corners(&mut self, words: [usize; 3], second: bool) -> [Option<Precise>; 3] {
+        let Some(e) = &mut self.enhanced else {
+            return [None; 3];
+        };
+        let [x, y] = [0, 11].map(|bit| f64::from(signed(self.drawing.offset >> bit)));
+        e.vertices.triangle(words, second).map(|vertex| {
+            vertex.map(|v| Precise {
+                x: v.x + x,
+                y: v.y + y,
+                z: v.z,
+            })
+        })
+    }
+
+    fn triangle(&mut self, op: u8, mut v: [Vertex; 3], precise: [Option<Precise>; 3]) {
         let core = leftmost(v);
         let corners = v;
         v.sort_by_key(|p| p.y);
@@ -350,9 +371,9 @@ impl Gpu {
         self.enhance(|target| {
             target.triangle(
                 op,
-                corners.map(|vertex| Corner {
-                    vertex,
-                    precise: None,
+                std::array::from_fn(|i| Corner {
+                    vertex: corners[i],
+                    precise: precise[i],
                 }),
             )
         });

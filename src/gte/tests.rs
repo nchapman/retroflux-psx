@@ -219,3 +219,101 @@ fn profile_counts_projected_vertices_not_just_commands() {
     assert_eq!(counts[Counter::GteCommands as usize].1, 3);
     assert_eq!(counts[Counter::GteProjectedVertices as usize].1, 4);
 }
+
+#[test]
+fn precise_projection_agrees_with_the_console_before_rounding() {
+    let mut seed = 0x1357_u32;
+    let mut random = |range: i32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as i32).rem_euclid(2 * range) - range
+    };
+    let mut fractions = 0;
+    for _ in 0..2000 {
+        let mut g = Gte::default();
+        for i in 0..5 {
+            g.write_control(
+                i,
+                (random(3000) as u32) << 16 | (random(3000) as u32 & 0xffff),
+            );
+        }
+        for (register, value) in [
+            (5, random(500)),
+            (6, random(500)),
+            (7, 6000 + random(1000)),
+            (24, 160 << 16),
+            (25, 120 << 16),
+            (26, 320),
+        ] {
+            g.write_control(register, value as u32);
+        }
+        for i in 0..3 {
+            let [x, y] = [random(1000), random(1000)].map(|v| v as u32);
+            g.write_data(i * 2, (x & 0xffff) | (y << 16));
+            g.write_data(i * 2 + 1, random(1000) as u32);
+        }
+        let (vertices, count) = g.precise(0x30 | SF);
+        assert_eq!(count, 3);
+        let _ = g.execute(0x30 | SF);
+        for (i, v) in vertices.into_iter().enumerate() {
+            let packed = g.read_data(12 + i);
+            for (exact, native) in [(v.x, packed as i16), (v.y, (packed >> 16) as i16)] {
+                let rounded = exact - f64::from(native);
+                assert!((-0.2..1.2).contains(&rounded), "{exact} is not {native}");
+                fractions += i32::from((0.1..0.9).contains(&rounded));
+            }
+            assert!((v.z - f64::from(g.read_data(17 + i))).abs() <= 1.);
+        }
+    }
+    assert!(fractions > 8000);
+}
+
+#[test]
+fn only_shifted_projections_have_precise_vertices() {
+    let mut g = Gte::default();
+    for (word, count) in [
+        (1 | SF, 1),
+        (0x30 | SF, 3),
+        (1, 0),
+        (0x30, 0),
+        (0x06 | SF, 0),
+    ] {
+        assert_eq!(g.precise(word).1, count, "{word:x}");
+    }
+    // Without depth or a projection plane, nothing usable comes out.
+    let ([vertex, ..], _) = g.precise(1 | SF);
+    let _ = g.execute(1 | SF);
+    let packed = g.read_data(14);
+    assert_eq!(
+        crate::precision::Tag::new(packed, vertex).vertex(packed),
+        None
+    );
+}
+
+#[test]
+fn vertices_near_the_camera_keep_their_precise_position() {
+    use crate::precision::Tag;
+    let mut seed = 99_u32;
+    let mut random = |range: i32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as i32).rem_euclid(2 * range) - range
+    };
+    for i in 0..20_000 {
+        let mut g = Gte::default();
+        identity(&mut g, 0);
+        // A slight rotation leaves fractions for the console to drop.
+        g.write_control(0, 4090 | (200 << 16));
+        g.write_control(26, 320);
+        let [x, y] = [random(160), random(160)].map(|v| v as u32);
+        g.write_data(0, (x & 0xffff) | (y << 16));
+        g.write_data(1, (245 + random(75)) as u32);
+        let word = 1 | SF | if i % 2 == 0 { LM } else { 0 };
+        let ([vertex, ..], _) = g.precise(word);
+        let _ = g.execute(word);
+        let packed = g.read_data(14);
+        assert!(
+            Tag::new(packed, vertex).vertex(packed).is_some(),
+            "{vertex:?} {packed:x}"
+        );
+        assert!(i % 2 != 0 || (vertex.x >= 0. && vertex.y >= 0.));
+    }
+}

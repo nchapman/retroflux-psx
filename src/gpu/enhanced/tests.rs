@@ -1,4 +1,6 @@
 use super::super::Gpu;
+use super::{Geometry, Settings};
+use crate::precision::{Precise, Tag};
 use retroflux_state::{State, decode, encode};
 
 const GP0: u32 = 0x1f80_1810;
@@ -27,12 +29,15 @@ fn send(gpu: &mut Gpu, words: &[u32]) {
 
 fn enhanced(shift: u32) -> Gpu {
     let mut gpu = Gpu::default();
-    gpu.enhance_resolution(shift);
+    gpu.enhance_picture(Settings {
+        shift,
+        ..Settings::default()
+    });
     gpu
 }
 
 fn scaled(gpu: &Gpu, x: usize, y: usize) -> u16 {
-    gpu.enhanced.as_ref().unwrap().surface.row(y)[x]
+    gpu.scaled(x, y)
 }
 
 /// The console's picture survives as the top-left subpixel of every pixel.
@@ -56,8 +61,8 @@ fn point(r: &mut Random) -> u32 {
     (x & 0xffff) | (y << 16)
 }
 
-// Draw only left of the texture pages: within one draw, the console's
-// texture cache can hold texels that the draw has already overwritten.
+// Draw only left of the texture pages and invalidate the texture cache, which
+// otherwise holds texels that a draw has already overwritten.
 fn random_command(r: &mut Random, gpu: &mut Gpu) {
     let page = 10 + r.below(3) + 16 * r.below(2);
     let mode = page | (r.below(4) << 5) | (r.below(3) << 7);
@@ -222,6 +227,81 @@ fn unscaled_sprites_keep_whole_texels_however_they_are_drawn() {
     }
 }
 
+/// Every pixel's block repeats its native pixel.
+fn assert_replicates_native(gpu: &Gpu, context: &str) {
+    let shift = gpu.enhanced.as_ref().unwrap().shift();
+    for y in 0..512 << shift {
+        for x in 0..1024 << shift {
+            let native = gpu.vram[(y >> shift) * 1024 + (x >> shift)];
+            assert_eq!(scaled(gpu, x, y), native, "{context}: ({x}, {y})");
+        }
+    }
+}
+
+#[test]
+fn fills_rectangles_and_lines_keep_the_shape_of_native_pixels() {
+    let mut gpu = enhanced(1);
+    fill_noise(&mut Random(5), &mut gpu);
+    send(
+        &mut gpu,
+        &[0xe400_0000 | 1023 | (511 << 10), 0xe100_0200 | 10],
+    );
+    send(&mut gpu, &[0x0212_3456, 0x1f8_03f0, 0x0010_0020]);
+    send(&mut gpu, &[0x62aa_3311, 0x0014_0015, 0x0009_000b]);
+    send(
+        &mut gpu,
+        &[0x6480_8080, 0x0020_0040, 0x7800_1020, 0x0013_0017],
+    );
+    // Shaded and dithered, in every direction, including upward and steep.
+    for end in [
+        0x0064_00c8,
+        0x0020_00c8,
+        0x0064_0068,
+        0x0010_0064,
+        0x0064_0010,
+    ] {
+        send(&mut gpu, &[0x5000_00ff, 0x0064_0064, 0x00ff_8000, end]);
+        send(&mut gpu, &[0x5220_ff00, end, 0x00ff_0040, 0x0064_0064]);
+    }
+    assert_replicates_native(&gpu, "axis-aligned draws");
+}
+
+#[test]
+fn scaled_pixels_match_the_reviewed_reference() {
+    // Update these only for an intended change to what is drawn.
+    for (shift, expected) in [(1, "d655c9291d6d1116"), (2, "adfaa45501adc570")] {
+        let mut r = Random(77);
+        let mut gpu = enhanced(shift);
+        fill_noise(&mut r, &mut gpu);
+        for _ in 0..200 {
+            random_command(&mut r, &mut gpu);
+        }
+        let mut hash = blake3::Hasher::new();
+        for y in 0..512 << shift {
+            let row = gpu.enhanced.as_ref().unwrap().surface.row(y);
+            let bytes: Vec<_> = row.iter().flat_map(|p| p.to_le_bytes()).collect();
+            hash.update(&bytes);
+        }
+        assert_eq!(&hash.finalize().to_hex()[..16], expected);
+    }
+}
+
+#[test]
+fn overwritten_textures_are_sampled_fresh() {
+    let mut gpu = enhanced(1);
+    send(&mut gpu, &[0xe400_0000 | 1023 | (511 << 10), 0xe100_010a]);
+    let sprite = [0x7d00_0000, 0, 0];
+    send(&mut gpu, &[0x0200_00ff, 640, 0x0010_0010]);
+    send(&mut gpu, &sprite);
+    send(&mut gpu, &[0x0200_ff00, 640, 0x0010_0010]);
+    send(&mut gpu, &sprite);
+    assert_eq!((gpu.vram[0], scaled(&gpu, 0, 0)), (0x001f, 0x03e0));
+    // Once the program invalidates the cache, both agree.
+    send(&mut gpu, &[0x0100_0000]);
+    send(&mut gpu, &sprite);
+    assert_eq!((gpu.vram[0], scaled(&gpu, 0, 0)), (0x03e0, 0x03e0));
+}
+
 #[test]
 fn copies_carry_detail_unless_they_overlap_themselves() {
     let mut gpu = enhanced(1);
@@ -237,7 +317,13 @@ fn copies_carry_detail_unless_they_overlap_themselves() {
             assert_eq!(copy, scaled(&gpu, 128 + x, y));
         }
     }
-    send(&mut gpu, &[0x8000_0000, 64, 65, 8 | (8 << 16)]);
+    // Reading ahead of the writes, up or left, cannot lose detail either.
+    let before = scaled(&gpu, 128, 1);
+    assert_ne!(scaled(&gpu, 143, 0), scaled(&gpu, 143, 1));
+    send(&mut gpu, &[0x8000_0000, 64, 63, 8 | (8 << 16)]);
+    assert_eq!(scaled(&gpu, 126, 1), before);
+    assert_ne!(scaled(&gpu, 141, 0), scaled(&gpu, 141, 1));
+    send(&mut gpu, &[0x8000_0000, 63, 64, 8 | (8 << 16)]);
     assert_contains_native(&gpu, "overlap");
 }
 
@@ -325,4 +411,166 @@ fn restore_and_reset_rebuild_the_picture_from_the_console() {
     gpu.reset();
     assert_contains_native(&gpu, "reset");
     assert_frame_contains_native(&gpu, 1);
+}
+
+fn corrected(shift: u32, geometry: Geometry) -> Gpu {
+    let mut gpu = Gpu::default();
+    gpu.enhance_picture(Settings { shift, geometry });
+    send(&mut gpu, &[0xe400_0000 | 1023 | (511 << 10)]);
+    gpu
+}
+
+/// Send a position that the GTE rounded down.
+fn send_vertex(gpu: &mut Gpu, x: f64, y: f64, z: f64) {
+    let word = (x.floor() as i32 as u32 & 0xffff) | ((y.floor() as i32 as u32) << 16);
+    gpu.tag(Tag::new(word, Precise { x, y, z }));
+    send(gpu, &[word]);
+}
+
+#[test]
+fn precise_corners_move_edges_by_subpixels() {
+    let mut gpu = corrected(2, Geometry::Precise);
+    // Offsets move the unrounded position too.
+    send(&mut gpu, &[0xe500_0000 | 100 | (50 << 11), 0x20ff_ffff]);
+    for (x, y) in [(10.5, 10.25), (40.5, 10.25), (10.5, 40.25)] {
+        send_vertex(&mut gpu, x, y, 100.);
+    }
+    let left = 4 * 110 + 2;
+    let top = 4 * 60 + 1;
+    assert_eq!(scaled(&gpu, left, top), 0x7fff);
+    assert_eq!(scaled(&gpu, left - 1, top), 0);
+    assert_eq!(scaled(&gpu, left, top - 1), 0);
+    assert_eq!(gpu.vram[60 * 1024 + 110], 0x7fff);
+}
+
+#[test]
+fn both_halves_of_a_quad_share_their_precise_edge() {
+    let mut gpu = corrected(2, Geometry::Precise);
+    send(&mut gpu, &[0x28ff_ffff]);
+    for (x, y) in [(10.5, 10.5), (90.75, 10.5), (10.5, 90.25), (90.75, 90.25)] {
+        send_vertex(&mut gpu, x, y, 100.);
+    }
+    for y in 42..361 {
+        for x in 42..363 {
+            assert_eq!(scaled(&gpu, x, y), 0x7fff, "({x}, {y})");
+        }
+    }
+    assert_eq!([scaled(&gpu, 41, 100), scaled(&gpu, 363, 100)], [0; 2]);
+}
+
+/// Texel halfway along the top of a triangle whose right corner is 4 times
+/// as far away as the others. Texels hold their own column.
+fn halfway(geometry: Geometry, far: f64) -> u16 {
+    let mut gpu = corrected(1, geometry);
+    for (i, texel) in gpu.vram.iter_mut().enumerate() {
+        *texel = (i % 1024).saturating_sub(640) as u16;
+    }
+    send(&mut gpu, &[0x2580_8080]);
+    send_vertex(&mut gpu, 0., 0., 100.);
+    send(&mut gpu, &[0]);
+    send_vertex(&mut gpu, 128., 0., far);
+    send(&mut gpu, &[0x010a_0000 | 128]);
+    send_vertex(&mut gpu, 0., 128., 100.);
+    send(&mut gpu, &[0]);
+    scaled(&gpu, 128, 0)
+}
+
+#[test]
+fn textures_follow_depth_only_when_asked() {
+    assert_eq!(halfway(Geometry::Precise, 400.), 64);
+    // (0 / 100 + 128 / 400) / (1 / 100 + 1 / 400) = 25.6
+    assert_eq!(halfway(Geometry::Perspective, 400.), 26);
+    assert_eq!(halfway(Geometry::Perspective, 100.), 64);
+}
+
+#[test]
+fn restored_commands_do_not_inherit_precise_corners() {
+    let mut saved = Gpu::default();
+    send(
+        &mut saved,
+        &[0xe400_0000 | 1023 | (511 << 10), 0x20ff_ffff, 0x000a_000a],
+    );
+    let mut gpu = corrected(1, Geometry::Precise);
+    send(&mut gpu, &[0x20ff_ffff]);
+    send_vertex(&mut gpu, 10.5, 10.5, 100.);
+    send_vertex(&mut gpu, 50.5, 10.5, 100.);
+    gpu.adopt(decode(&bytes(&saved)).unwrap());
+    // What a placeholder for an unknown word must not be mistaken for.
+    gpu.project(Tag::new(
+        0,
+        Precise {
+            x: 0.5,
+            y: 0.5,
+            z: 100.,
+        },
+    ));
+    send(&mut gpu, &[0x000a_0032, 0x0032_000a]);
+    assert_contains_native(&gpu, "restored command");
+    assert_eq!(scaled(&gpu, 20, 20), 0x7fff);
+}
+
+#[test]
+fn a_restored_quad_finishes_with_the_corners_of_its_first_half() {
+    let mut saved = Gpu::default();
+    let first = [0x28ff_ffff, 0x000a_000a, 0x000a_0032, 0x0032_000a];
+    send(&mut saved, &[0xe400_0000 | 1023 | (511 << 10)]);
+    send(&mut saved, &first);
+    let mut gpu = corrected(1, Geometry::Precise);
+    gpu.adopt(decode(&bytes(&saved)).unwrap());
+    gpu.project(Tag::new(
+        0,
+        Precise {
+            x: 0.5,
+            y: 0.5,
+            z: 100.,
+        },
+    ));
+    send(&mut gpu, &[0x0032_0032]);
+    assert_contains_native(&gpu, "restored quad");
+    assert_eq!(scaled(&gpu, 80, 80), 0x7fff);
+}
+
+#[test]
+fn any_precise_corners_leave_the_console_alone() {
+    let mut r = Random(4242);
+    let mut stock = Gpu::default();
+    let mut gpu = corrected(2, Geometry::Perspective);
+    send(&mut stock, &[0xe400_0000 | 1023 | (511 << 10)]);
+    fill_noise(&mut r, &mut gpu);
+    stock.vram = gpu.vram.clone();
+    for _ in 0..1500 {
+        let op = 0x20 | r.below(32);
+        let quad = usize::from(op & 8 != 0);
+        let mut words = vec![(op << 24) | (r.next() & 0xff_ffff)];
+        for i in 0..3 + quad {
+            if i > 0 && op & 16 != 0 {
+                words.push(r.next() & 0xff_ffff);
+            }
+            let packed = point(&mut r);
+            let mut near =
+                |word: u32| f64::from(word as i16) + f64::from(r.below(1024)) / 256. - 2.;
+            let vertex = Precise {
+                x: near(packed),
+                y: near(packed >> 16),
+                z: 0.,
+            };
+            let z = f64::from(1 + (r.next() >> r.below(24).max(16)));
+            let tag = Tag::new(packed, Precise { z, ..vertex });
+            if r.below(4) != 0 {
+                gpu.project(tag);
+            }
+            words.push(packed);
+            if op & 4 != 0 {
+                words.push(r.next() & 0x7fff_ffff);
+            }
+        }
+        for word in words {
+            // Recovery by position finds the projections.
+            send(&mut gpu, &[word]);
+            send(&mut stock, &[word]);
+        }
+        gpu.enhanced.as_mut().unwrap().vertices.next_frame();
+    }
+    assert!(gpu.vram == stock.vram);
+    assert!(bytes(&gpu) == bytes(&stock));
 }

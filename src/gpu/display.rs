@@ -1,5 +1,5 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
-use super::enhanced::{Enhanced, Line, LineSource};
+use super::enhanced::{Enhanced, Line, LineSource, Settings, Vertices};
 use super::{Gpu, Pending};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
@@ -171,9 +171,10 @@ impl Gpu {
         self.adopt(fresh);
     }
 
-    /// Draw an additional picture at `1 << shift` times the resolution.
-    pub(crate) fn enhance_resolution(&mut self, shift: u32) {
-        self.enhanced = (shift != 0).then(|| Box::new(Enhanced::new(shift)));
+    /// Draw an additional picture beside the console's.
+    pub(crate) fn enhance_picture(&mut self, settings: Settings) {
+        self.enhanced =
+            (settings != Settings::default()).then(|| Box::new(Enhanced::new(settings)));
         self.rebuild_enhanced();
     }
 
@@ -188,6 +189,7 @@ impl Gpu {
         if let Some(e) = &mut self.enhanced {
             let s = &self.scan;
             e.restore(&self.vram, &s.pixels, (&s.published, s.published_width));
+            e.vertices = Vertices::new(e.geometry, self.fifo.len());
         }
     }
 

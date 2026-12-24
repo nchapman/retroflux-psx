@@ -14,9 +14,11 @@ mod state;
 mod tests;
 mod transfer;
 
+use crate::precision::Tag;
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
 use enhanced::Enhanced;
+pub(crate) use enhanced::{Geometry, Settings};
 use transfer::Cursor;
 
 #[derive(Clone, Copy, Default)]
@@ -83,10 +85,39 @@ impl Gpu {
         match address & !3 {
             0x1f80_1810 if self.can_write() => {
                 self.fifo.push_back(word);
+                if let Some(e) = &mut self.enhanced {
+                    e.vertices.push(word);
+                }
                 self.issue();
             }
             0x1f80_1814 => self.control(word),
             _ => {}
+        }
+    }
+
+    /// Describe the vertex that the next GP0 word is a copy of.
+    pub(crate) fn tag(&mut self, tag: Tag) {
+        if let Some(e) = &mut self.enhanced {
+            e.vertices.next = tag;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scaled(&self, x: usize, y: usize) -> u16 {
+        self.enhanced.as_ref().unwrap().pixel(x, y)
+    }
+
+    /// The GTE projected a vertex, which may be drawn later.
+    pub(crate) fn project(&mut self, tag: Tag) {
+        if let Some(e) = &mut self.enhanced {
+            e.vertices.project(tag);
+        }
+    }
+
+    /// The next `words` queued words are leaving the FIFO.
+    fn popped(&mut self, words: usize) {
+        if let Some(e) = &mut self.enhanced {
+            e.vertices.pop(words);
         }
     }
 
@@ -160,6 +191,7 @@ impl Gpu {
         match word >> 24 {
             0 | 1 => {
                 self.enhance_upload();
+                self.popped(self.fifo.len());
                 self.fifo.clear();
                 self.pending = Pending::Command;
                 self.credit = self.credit.max(0);
@@ -231,6 +263,7 @@ impl Gpu {
         let op = match self.pending {
             Pending::Download(_) => return,
             Pending::Upload(cursor) => {
+                self.popped(1);
                 self.fifo.pop_front();
                 self.upload(cursor, first);
                 return;
@@ -248,6 +281,7 @@ impl Gpu {
             Pending::Quad(..) => 1 + shaded + textured,
             Pending::Polyline(..) if first & 0xf000_f000 == 0x5000_5000 => {
                 self.pending = Pending::Command;
+                self.popped(1);
                 self.fifo.pop_front();
                 return;
             }
@@ -272,6 +306,7 @@ impl Gpu {
             crate::profile::add(crate::profile::Counter::GpuGp0Commands, 1);
         }
         let mut packet = [0; 9];
+        self.popped(len);
         for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
             *dst = word;
         }

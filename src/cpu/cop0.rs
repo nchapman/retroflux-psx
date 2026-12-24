@@ -1,5 +1,6 @@
-use super::memory::{LoadTarget, Mem};
+use super::memory::{LoadTarget, Mem, physical};
 use super::{Bus, Cpu, Flow, Load, Outcome};
+use crate::precision::Move;
 use retroflux_cpu::decoder;
 
 pub(super) const SR: usize = 12;
@@ -140,7 +141,7 @@ impl Cpu {
         }
     }
 
-    pub(super) fn load_cop(&mut self, bus: &mut impl Bus, number: u32, mem: Mem) -> Outcome {
+    pub(super) fn load_cop<B: Bus>(&mut self, bus: &mut B, number: u32, mem: Mem) -> Outcome {
         let address = mem.address(self);
         let consecutive = self.load.is_some();
         self.commit_load(None);
@@ -156,11 +157,14 @@ impl Cpu {
         let (value, _) = self.read_data(bus, address, 4, consecutive, LoadTarget::Coprocessor);
         if number == 2 {
             self.gte.write_data(mem.rt, value);
+            if B::TRACKS_VERTICES {
+                bus.follow_vertex(Move::LoadGte(physical(address), mem.rt));
+            }
         }
         Ok(Flow::Next)
     }
 
-    pub(super) fn store_cop(&mut self, bus: &mut impl Bus, number: u32, mem: Mem) -> Outcome {
+    pub(super) fn store_cop<B: Bus>(&mut self, bus: &mut B, number: u32, mem: Mem) -> Outcome {
         let address = mem.address(self);
         // Only SWC2 retires the previous load after the store or fault.
         if number != 2 {
@@ -173,6 +177,9 @@ impl Cpu {
         } else {
             if number == 2 {
                 self.wait_gte();
+                if B::TRACKS_VERTICES {
+                    bus.follow_vertex(Move::StoreGte(mem.rt, physical(address)));
+                }
                 self.write_data(bus, address, 4, self.gte.read_data(mem.rt));
             }
             Ok(Flow::Next)

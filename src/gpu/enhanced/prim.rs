@@ -5,6 +5,7 @@
 //! With native vertices, the top-left subpixel of each native pixel evaluates
 //! exactly the stock rasterizer's coverage, color and texel.
 use super::super::draw::{Drawing, Paint, Vertex, leftmost};
+use crate::precision::Precise;
 
 /// Edge of the square that anchors perspective interpolation, in subpixels.
 pub(in crate::gpu) const TILE: i32 = 32;
@@ -142,15 +143,8 @@ pub(in crate::gpu) struct Prim {
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct Corner {
     pub vertex: Vertex,
+    /// Includes the drawing offset, so it is comparable to `vertex`.
     pub precise: Option<Precise>,
-}
-
-/// Unrounded screen position and view depth, including the drawing offset.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Precise {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
 }
 
 /// Registers that every kind of draw latches.
@@ -159,6 +153,8 @@ pub(in crate::gpu) struct Target<'a> {
     pub drawing: &'a Drawing,
     pub skip: Option<u32>,
     pub shift: u32,
+    /// Correct textures for depth where it is known.
+    pub perspective: bool,
 }
 
 impl Target<'_> {
@@ -270,7 +266,14 @@ impl Target<'_> {
             attr,
             native_color: false,
             native_uv,
-            texture: self.texture(op, perspective(points, area, corners)),
+            texture: self.texture(
+                op,
+                if self.perspective {
+                    perspective(points, area, corners)
+                } else {
+                    None
+                },
+            ),
         })
     }
 }

@@ -2,19 +2,28 @@
 //!
 //! The stock rasterizer stays the only source of VRAM, timing, readbacks and
 //! save states. This module receives the same resolved draws, never answers
-//! the guest, and rebuilds itself from native VRAM after a restore. Policies
-//! for scaling 2D and dithering follow Beetle PSX 0e58788 (gpu_polygon.c,
-//! gpu_uv_phase.h, gpu.c), GPL-2.0-or-later; see NOTICE-Beetle.
+//! the guest, and rebuilds itself from native VRAM after a restore. Until the
+//! game redraws, a restored picture therefore has only native detail.
+//!
+//! Textures sample native VRAM as it is when a draw starts. The console's
+//! texture cache can hold older texels if a program overwrites a texture
+//! without GP0(01); which ones depends on the order of native pixels, so
+//! there is no equivalent for scaled ones.
+//!
+//! Policies for scaling 2D and dithering follow Beetle PSX 0e58788
+//! (gpu_polygon.c, gpu_uv_phase.h, gpu.c), GPL-2.0-or-later; see NOTICE-Beetle.
 pub(super) mod prim;
 mod software;
 #[cfg(test)]
 mod tests;
+mod vertices;
 
 use super::display::{MAX_ROWS, STRIDE};
 use prim::Prim;
 use software::Software;
 pub(super) use software::Source;
 use std::ops::Range;
+pub(super) use vertices::Vertices;
 
 /// Left, top, width, height in native pixels, without wrapping.
 type Rect = [i32; 4];
@@ -30,13 +39,37 @@ pub(super) struct Copy {
 }
 
 impl Copy {
-    // Staged bursts are only observable if a copy reads what it wrote.
+    // The console reads ahead only a burst of 128 pixels at a time, in scan
+    // order. That shows if the destination overlaps the source ahead of it.
     fn feeds_back(&self) -> bool {
         let offset = |axis: usize, size: i32| (self.to[axis] - self.from[axis]) & (size - 1);
         let (dx, dy) = (offset(0, 1024), offset(1, 512));
         let [w, h] = self.size;
-        (dx, dy) != (0, 0) && (dx < w || 1024 - dx < w) && (dy < h || 512 - dy < h)
+        if dy == 0 {
+            dx != 0 && dx < w && w > 128
+        } else {
+            dy < h && (dx < w || 1024 - dx < w)
+        }
     }
+}
+
+/// Where the enhanced picture places polygon corners.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Geometry {
+    /// On the whole native pixels the console rounds them to.
+    #[default]
+    Console,
+    /// Where the GTE projected them.
+    Precise,
+    /// Also interpolate textures by depth, not across the screen.
+    Perspective,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Settings {
+    /// Draw at `1 << shift` times the native resolution.
+    pub shift: u32,
+    pub geometry: Geometry,
 }
 
 /// How the console scanned out one line.
@@ -62,6 +95,8 @@ pub(super) enum LineSource {
 
 #[derive(Clone)]
 pub(super) struct Enhanced {
+    pub geometry: Geometry,
+    pub vertices: Vertices,
     surface: Software,
     // Mirrors of the display's woven surface and its last presentation.
     woven: Vec<u32>,
@@ -85,14 +120,21 @@ fn unwrap([x, y, w, h]: Rect) -> impl Iterator<Item = Rect> {
 }
 
 impl Enhanced {
-    /// Render at `1 << shift` times the native resolution.
-    pub fn new(shift: u32) -> Self {
+    pub fn new(settings: Settings) -> Self {
+        let shift = settings.shift;
         Self {
+            geometry: settings.geometry,
+            vertices: Vertices::new(settings.geometry, 0),
             surface: Software::new(shift),
             woven: vec![0; (STRIDE * MAX_ROWS) << (2 * shift)],
             published: Vec::new(),
             published_width: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn pixel(&self, x: usize, y: usize) -> u16 {
+        self.surface.row(y)[x]
     }
 
     pub fn shift(&self) -> u32 {
@@ -189,6 +231,7 @@ impl Enhanced {
     pub fn publish(&mut self, x: usize, width: usize, height: usize) {
         let shift = self.shift();
         let stride = STRIDE << shift;
+        self.vertices.next_frame();
         self.published_width = width << shift;
         self.published.clear();
         for row in self.woven.chunks_exact(stride).take(height << shift) {

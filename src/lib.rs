@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod gte;
 pub mod mdec;
 pub mod media;
+pub mod precision;
 #[cfg(feature = "profile")]
 pub mod profile;
 pub mod spu;
@@ -166,6 +167,7 @@ const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
 const RESOLUTION: &str = "retroflux_psx_internal_resolution";
+const GEOMETRY: &str = "retroflux_psx_geometry_correction";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
@@ -175,11 +177,20 @@ fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     }
 }
 
-fn resolution_shift(options: &[(&str, &str)]) -> u32 {
-    ["2x", "4x"]
-        .iter()
-        .position(|scale| options.contains(&(RESOLUTION, scale)))
-        .map_or(0, |i| i as u32 + 1)
+fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
+    let chosen = |key: &str, values: &[&str]| {
+        values
+            .iter()
+            .position(|value| options.contains(&(key, value)))
+    };
+    gpu::Settings {
+        shift: chosen(RESOLUTION, &["2x", "4x"]).map_or(0, |i| i as u32 + 1),
+        geometry: match chosen(GEOMETRY, &["vertices", "textures"]) {
+            Some(0) => gpu::Geometry::Precise,
+            Some(_) => gpu::Geometry::Perspective,
+            None => gpu::Geometry::Console,
+        },
+    }
 }
 
 impl Emulator for Core {
@@ -212,6 +223,12 @@ impl Emulator for Core {
             values: &["1x", "2x", "4x"],
         },
         CoreOption {
+            key: GEOMETRY,
+            description: "Geometry correction (textures includes vertices, reload required)",
+            default: "disabled",
+            values: &["disabled", "vertices", "textures"],
+        },
+        CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
             default: "1",
@@ -225,6 +242,7 @@ impl Emulator for Core {
         PAD2,
         CARD2,
         RESOLUTION,
+        GEOMETRY,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -293,7 +311,7 @@ impl Emulator for Core {
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
-        system.enhance_resolution(resolution_shift(options));
+        system.enhance(enhancements(options));
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),

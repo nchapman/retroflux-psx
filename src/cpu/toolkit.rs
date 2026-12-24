@@ -130,7 +130,7 @@ impl Cpu {
             Lui(0x0f) => self.write_result([], rt, bits << 16),
             Cop0(0x10) => self.system(word),
             Cop1(0x11) => self.cop13(1, word),
-            Cop2(0x12) => self.cop2(word),
+            Cop2(0x12) => self.cop2(bus, word),
             Cop3(0x13) => self.cop13(3, word),
             Lb(0x20) => self.load_memory(bus, mem, SignedByte),
             Lh(0x21) => self.load_memory(bus, mem, SignedHalf),

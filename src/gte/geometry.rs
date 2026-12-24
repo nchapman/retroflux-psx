@@ -1,6 +1,7 @@
 //! Fixed-point matrix, projection, clipping and ordering-table operations.
 
 use super::{Gte, Mode};
+use crate::precision::Precise;
 
 // Four fixed-point refinement steps per bucket, evaluated only at compile
 // time. Rounding a normalized depth up can select one past the last bucket.
@@ -134,6 +135,42 @@ impl Gte {
         self.check_mac0(cue);
         self.data[24] = cue as i32;
         self.data[8] = self.limit((cue >> 12) as i32, 0, 4096, 12);
+    }
+
+    /// Where the vertices that a command is about to project would land
+    /// without rounding, oldest first, and how many there are. Like Beetle
+    /// 0e58788 `pgxp_gte.c`, this repeats the projection beside the console's.
+    pub(crate) fn precise(&self, word: u32) -> ([Precise; 3], usize) {
+        // Unshifted results do not leave usable coordinates in IR1 and IR2.
+        let count = match (word & 63, word >> 19 & 1) {
+            (0 | 1, 1) => 1,
+            (0x30, 1) => 3,
+            _ => 0,
+        };
+        // Bit 10 limits IR1 and IR2 to positive values.
+        let least = if word & 0x400 != 0 { 0. } else { -32768. };
+        let project = |vector: usize| {
+            if vector >= count {
+                return Precise::default();
+            }
+            let [x, y] = xy(self.data[vector * 2]);
+            let input = [x, y, i64::from(self.data[vector * 2 + 1])];
+            let view: [f64; 3] = std::array::from_fn(|row| {
+                let coeff = self.matrix_row(0, row);
+                let sum: i64 = (0..3).map(|i| coeff[i] * input[i]).sum();
+                sum as f64 / 4096. + f64::from(self.control[5 + row] as i32)
+            });
+            // The division saturates where depth is at most half of H.
+            let h = f64::from(self.control[26] as u16);
+            let z = view[2].clamp(h / 2., 65535.);
+            let [x, y] = [0, 1].map(|axis| {
+                let offset = f64::from(self.control[24 + axis] as i32) / 65536.;
+                let eye = view[axis].clamp(least, 32767.);
+                (offset + eye * h / z).clamp(-1024., 1023.)
+            });
+            Precise { x, y, z }
+        };
+        (std::array::from_fn(project), count)
     }
 
     pub(super) fn nclip(&mut self) {
