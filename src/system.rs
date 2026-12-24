@@ -143,6 +143,15 @@ impl System {
     pub fn frame(&self) -> (&[u32], usize, usize) {
         self.bus.devices.gpu.frame()
     }
+    /// Draw an additional picture at `1 << shift` times the resolution. The
+    /// console itself, including its RAM and save states, does not change.
+    pub(crate) fn enhance_resolution(&mut self, shift: u32) {
+        self.bus.devices.gpu.enhance_resolution(shift);
+    }
+    /// Last completed display from the enhanced renderer, if one is enabled.
+    pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
+        self.bus.devices.gpu.enhanced_frame()
+    }
     /// Presentation metadata can change without a pixel dimension change.
     pub fn display_timing(&self) -> (u32, bool) {
         let gpu = &self.bus.devices.gpu;

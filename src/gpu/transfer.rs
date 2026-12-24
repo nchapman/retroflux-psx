@@ -1,4 +1,5 @@
 //! GP0 rectangle transfers. Each axis wraps independently at the VRAM boundary.
+use super::enhanced::{Copy, Source};
 use super::{Gpu, Pending};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
@@ -12,6 +13,14 @@ pub(super) struct Cursor {
 }
 
 impl Cursor {
+    /// The whole rectangle, which can extend past VRAM's edges.
+    pub fn bounds(&self) -> [i32; 4] {
+        // The final row's count can already be zero.
+        let height = self.y + self.rows.max(1);
+        let [x, y] = position(self.origin);
+        [x, y, self.width as i32, height as i32]
+    }
+
     fn next(&mut self) -> usize {
         let index = address(self.origin, self.x, self.y);
         self.x += 1;
@@ -25,6 +34,10 @@ impl Cursor {
         }
         index
     }
+}
+
+fn position(word: u32) -> [i32; 2] {
+    [(word & 1023) as i32, (word >> 16 & 511) as i32]
 }
 
 fn address(origin: u32, x: u32, y: u32) -> usize {
@@ -59,6 +72,14 @@ impl Gpu {
         };
     }
 
+    // The enhanced picture adopts an upload once it completes, is aborted or
+    // is about to be displayed.
+    pub(super) fn enhance_upload(&mut self) {
+        if let (Some(e), Pending::Upload(cursor)) = (&mut self.enhanced, self.pending) {
+            e.seed(&self.vram, cursor.bounds());
+        }
+    }
+
     pub(super) fn store(&mut self, index: usize, value: u16) {
         if self.drawing.mask & 2 == 0 || self.vram[index] & 0x8000 == 0 {
             self.vram[index] = value | ((self.drawing.mask as u16 & 1) << 15);
@@ -71,6 +92,7 @@ impl Gpu {
             crate::profile::add(crate::profile::Counter::GpuUploadPixels, 1);
             self.store(cursor.next(), pixel);
             if cursor.rows == 0 {
+                self.enhance_upload();
                 self.pending = Pending::Command;
                 return;
             }
@@ -117,11 +139,32 @@ impl Gpu {
                 }
             }
         }
+        if let Some(e) = &mut self.enhanced {
+            let mask = self.drawing.mask as u16;
+            let copy = Copy {
+                from: position(src),
+                to: position(dst),
+                size: [width as i32, height as i32],
+                force: (mask & 1) << 15,
+                check: (mask & 2) << 14,
+            };
+            e.copy(copy, &self.vram);
+        }
     }
 
     pub(super) fn fill(&mut self, rgb: u32, origin: u32, size: u32) {
         let value = ((rgb >> 3) & 31) | ((rgb >> 6) & 0x3e0) | ((rgb >> 9) & 0x7c00);
         let width = (size & 1023).next_multiple_of(16);
+        let skip = self.skipped_rows();
+        if let Some(e) = &mut self.enhanced {
+            let [x, y] = position(origin & !15);
+            let rect = [x, y, width as i32, (size >> 16 & 511) as i32];
+            let source = Source {
+                vram: &self.vram,
+                palette: &self.drawing.palette,
+            };
+            e.fill(rgb, rect, skip, source);
+        }
         self.credit -= 46;
         for y in 0..((size >> 16) & 511) {
             if self.skip_row((origin >> 16) + y) {

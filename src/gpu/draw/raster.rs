@@ -39,12 +39,13 @@ impl Span {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Paint {
-    force: u16,
-    check: u16,
-    blend: Option<u32>,
-    dither: bool,
+/// How a draw merges with the pixels below it.
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu) struct Paint {
+    pub force: u16,
+    pub check: u16,
+    pub blend: Option<u32>,
+    pub dither: bool,
 }
 
 impl Paint {
@@ -59,7 +60,7 @@ impl Paint {
     }
 
     #[inline]
-    fn row(self, y: i32) -> [i32; 4] {
+    pub fn row(self, y: i32) -> [i32; 4] {
         if self.dither {
             DITHER[y as usize & 3]
         } else {
@@ -68,7 +69,7 @@ impl Paint {
     }
 
     #[inline]
-    fn write(self, dst: &mut u16, mut pixel: u16, blendable: bool) {
+    pub fn write(self, dst: &mut u16, mut pixel: u16, blendable: bool) {
         if *dst & self.check != 0 {
             return;
         }
@@ -88,13 +89,13 @@ impl Paint {
 }
 
 #[inline]
-fn color(rgb: [i32; 3], dither: i32) -> u16 {
+pub(in crate::gpu) fn color(rgb: [i32; 3], dither: i32) -> u16 {
     let [r, g, b] = rgb.map(|c| ((c + dither) >> 3).clamp(0, 31) as u16);
     r | g << 5 | b << 10
 }
 
 #[inline]
-fn modulate(tex: u16, rgb: [i32; 3], dither: i32) -> u16 {
+pub(in crate::gpu) fn modulate(tex: u16, rgb: [i32; 3], dither: i32) -> u16 {
     let scaled = std::array::from_fn(|i| (i32::from((tex >> (5 * i)) & 31) * rgb[i]) >> 4);
     color(scaled, dither) | (tex & 0x8000)
 }

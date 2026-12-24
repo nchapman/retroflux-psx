@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 mod display;
 mod draw;
+mod enhanced;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ mod transfer;
 
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
+use enhanced::Enhanced;
 use transfer::Cursor;
 
 #[derive(Clone, Copy, Default)]
@@ -41,6 +43,8 @@ pub struct Gpu {
     irq: bool,
     data: u32,
     latch: u32,
+    // Never part of a save state, and never read back by the console.
+    enhanced: Option<Box<Enhanced>>,
 }
 
 impl Default for Gpu {
@@ -57,6 +61,7 @@ impl Default for Gpu {
             irq: false,
             data: 0,
             latch: 0,
+            enhanced: None,
         }
     }
 }
@@ -154,6 +159,7 @@ impl Gpu {
     fn control(&mut self, word: u32) {
         match word >> 24 {
             0 | 1 => {
+                self.enhance_upload();
                 self.fifo.clear();
                 self.pending = Pending::Command;
                 self.credit = self.credit.max(0);

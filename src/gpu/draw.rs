@@ -1,16 +1,32 @@
 //! Native-resolution drawing; all primitives and GP0 transfers share VRAM.
 mod raster;
 
+use super::enhanced::{
+    Source,
+    prim::{Corner, Prim, Target},
+};
 use super::{Gpu, Pending};
-use raster::{Paint, Span};
+use raster::Span;
+pub(super) use raster::{Paint, color, modulate};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Vertex {
-    x: i32,
-    y: i32,
+    pub x: i32,
+    pub y: i32,
     // R, G, B, U, V before conversion to fixed point.
-    attr: [i32; 5],
+    pub attr: [i32; 5],
+}
+
+/// The vertex that anchors a triangle's attributes; later ones win ties.
+pub(super) fn leftmost([a, b, c]: [Vertex; 3]) -> Vertex {
+    if b.x <= a.x {
+        if c.x <= b.x { c } else { b }
+    } else if c.x < a.x {
+        c
+    } else {
+        a
+    }
 }
 
 #[derive(Clone)]
@@ -22,7 +38,7 @@ pub(super) struct Drawing {
     pub offset: u32,
     pub allow_disable: bool,
     palette_key: u32,
-    palette: [u16; 256],
+    pub palette: [u16; 256],
     tags: [u32; 256],
     // Four VRAM words, low word first, matching the state's byte order.
     texture: [u64; 256],
@@ -90,13 +106,34 @@ impl Drawing {
         }
     }
 
-    fn bounds(&self) -> [i32; 4] {
+    pub fn bounds(&self) -> [i32; 4] {
         let [a, b] = self.clip.map(|v| v as i32);
         [a & 1023, a >> 10, (b & 1023) + 1, ((b >> 10) + 1).min(512)]
     }
 }
 
 impl Gpu {
+    /// Issue the same draw to the enhanced picture. Call this before drawing
+    /// natively, while VRAM still holds what the primitive's texels read.
+    fn enhance(&mut self, resolve: impl FnOnce(&Target<'_>) -> Option<Prim>) {
+        let skip = self.skipped_rows();
+        let Some(enhanced) = &mut self.enhanced else {
+            return;
+        };
+        let target = Target {
+            drawing: &self.drawing,
+            skip,
+            shift: enhanced.shift(),
+        };
+        if let Some(prim) = resolve(&target) {
+            let source = Source {
+                vram: &self.vram,
+                palette: &self.drawing.palette,
+            };
+            enhanced.draw(&prim, source);
+        }
+    }
+
     fn palette(&mut self, clut: u32) {
         let d = &mut self.drawing;
         let key = (clut & 0x7fff) | (d.depth() << 16);
@@ -147,6 +184,18 @@ impl Gpu {
         } else {
             1
         };
+        self.enhance(|target| {
+            let step = |d: i32| i64::from(d) << 12;
+            let origin = Vertex {
+                x: x0,
+                y: y0,
+                attr: point.attr,
+            };
+            let mut slopes = [[0; 2]; 5];
+            slopes[3][0] = step(du);
+            slopes[4][1] = step(dv);
+            target.rectangle(op, origin, [w, h], slopes)
+        });
         let paint = Paint::new(&self.drawing, op);
         for y in top.max(y0)..bottom.min(y0 + h) {
             if self.skip_row(y as u32) {
@@ -199,12 +248,17 @@ impl Gpu {
         let paint = Paint::new(&self.drawing, op);
         let slopes: [i32; 3] =
             std::array::from_fn(|c| ((b.attr[c] - a.attr[c]) << 12) / len.max(1));
+        let point = |i: i32| {
+            let x = a.x + (((1_i64 << 31) - 1024 + step_x * i64::from(i)) >> 32) as i32;
+            let bias = 1024 * i64::from(dy < 0);
+            let y = a.y + (((1_i64 << 31) - bias + step_y * i64::from(i)) >> 32) as i32;
+            [x & 2047, y & 2047]
+        };
+        if self.enhanced.is_some() {
+            self.enhance_line(op, a.attr, slopes, (0..=len).map(point));
+        }
         for i in 0..=len {
-            let x = (a.x + (((1_i64 << 31) - 1024 + step_x * i64::from(i)) >> 32) as i32) & 2047;
-            let y = (a.y
-                + (((1_i64 << 31) - 1024 * i64::from(dy < 0) + step_y * i64::from(i)) >> 32)
-                    as i32)
-                & 2047;
+            let [x, y] = point(i);
             if x < left || x >= right || y < top || y >= bottom || self.skip_row(y as u32) {
                 continue;
             }
@@ -212,6 +266,29 @@ impl Gpu {
             crate::profile::add(crate::profile::Counter::GpuRasterPixels, 1);
             let rgb = std::array::from_fn(|c| a.attr[c] + ((2048 + slopes[c] * i) >> 12));
             paint.line_pixel(&mut self.vram[y as usize * 1024 + x as usize], x, y, rgb);
+        }
+    }
+
+    // Scaled lines keep the console's thickness and staircase. Each straight
+    // run of pixels is a rectangle whose color steps along its long side.
+    fn enhance_line(
+        &mut self,
+        op: u8,
+        color: [i32; 5],
+        slopes: [i32; 3],
+        points: impl Iterator<Item = [i32; 2]>,
+    ) {
+        let mut run: Option<Run> = None;
+        for (i, point) in (0..).zip(points) {
+            if run.as_mut().is_some_and(|run| run.extend(point)) {
+                continue;
+            }
+            if let Some(run) = run.replace(Run::new(i, point)) {
+                self.enhance(|target| run.resolve(target, op, color, slopes));
+            }
+        }
+        if let Some(run) = run {
+            self.enhance(|target| run.resolve(target, op, color, slopes));
         }
     }
 
@@ -263,19 +340,22 @@ impl Gpu {
     }
 
     fn triangle(&mut self, op: u8, mut v: [Vertex; 3]) {
-        let [a, b, c] = v;
-        let core = if b.x <= a.x {
-            if c.x <= b.x { c } else { b }
-        } else if c.x < a.x {
-            c
-        } else {
-            a
-        };
+        let core = leftmost(v);
+        let corners = v;
         v.sort_by_key(|p| p.y);
         let [a, b, c] = v;
         if c.y - a.y >= 512 || a.x.max(b.x).max(c.x) - core.x >= 1024 {
             return;
         }
+        self.enhance(|target| {
+            target.triangle(
+                op,
+                corners.map(|vertex| Corner {
+                    vertex,
+                    precise: None,
+                }),
+            )
+        });
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if area == 0 {
             return;
@@ -356,6 +436,73 @@ impl Gpu {
                 },
             );
         }
+    }
+}
+
+/// Consecutive line pixels along one axis.
+#[derive(Clone, Copy)]
+struct Run {
+    first: i32,
+    start: [i32; 2],
+    // Unit step, or zero for a single pixel.
+    step: [i32; 2],
+    len: i32,
+}
+
+impl Run {
+    fn new(first: i32, start: [i32; 2]) -> Self {
+        Self {
+            first,
+            start,
+            step: [0; 2],
+            len: 1,
+        }
+    }
+
+    fn extend(&mut self, [x, y]: [i32; 2]) -> bool {
+        let step = if self.len == 1 {
+            [x - self.start[0], y - self.start[1]]
+        } else {
+            self.step
+        };
+        // X never decreases along a line.
+        if !matches!(step, [1, 0] | [0, 1 | -1])
+            || [x, y] != [0, 1].map(|i| self.start[i] + step[i] * self.len)
+        {
+            return false;
+        }
+        self.step = step;
+        self.len += 1;
+        true
+    }
+
+    fn resolve(
+        self,
+        target: &Target<'_>,
+        op: u8,
+        color: [i32; 5],
+        slopes: [i32; 3],
+    ) -> Option<Prim> {
+        let last = self.len - 1;
+        let [dx, dy] = self.step;
+        // An upward run starts at its last pixel.
+        let first = self.first + if dy < 0 { last } else { 0 };
+        let origin = Vertex {
+            x: self.start[0],
+            y: self.start[1] + last * dy.min(0),
+            attr: [0; 5],
+        };
+        let mut steps = [[0; 2]; 5];
+        for (step, slope) in steps.iter_mut().zip(slopes) {
+            *step = [dx, dy].map(|d| i64::from(d * slope));
+        }
+        let size = [1 + last * dx, 1 + last * dy.abs()];
+        let mut prim = target.rectangle(op, origin, size, steps)?;
+        for i in 0..3 {
+            let value = (color[i] << 12) + slopes[i] * first;
+            prim.attr[i].base = prim.attr[i].base.wrapping_add((value as u32) << 12);
+        }
+        Some(prim)
     }
 }
 

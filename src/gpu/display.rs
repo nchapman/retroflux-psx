@@ -1,5 +1,6 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
-use super::Gpu;
+use super::enhanced::{Enhanced, Line, LineSource};
+use super::{Gpu, Pending};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const CLOCK_RATIO: u32 = 103_896;
@@ -167,7 +168,36 @@ impl Gpu {
         // PSX_Power clears GPU memory, not the frontend's software surface.
         let mut fresh = Self::default();
         std::mem::swap(&mut fresh.scan.pixels, &mut self.scan.pixels);
-        *self = fresh;
+        self.adopt(fresh);
+    }
+
+    /// Draw an additional picture at `1 << shift` times the resolution.
+    pub(crate) fn enhance_resolution(&mut self, shift: u32) {
+        self.enhanced = (shift != 0).then(|| Box::new(Enhanced::new(shift)));
+        self.rebuild_enhanced();
+    }
+
+    /// Replace the console's state and rebuild the enhanced picture from it.
+    pub(crate) fn adopt(&mut self, mut gpu: Self) {
+        gpu.enhanced = self.enhanced.take();
+        *self = gpu;
+        self.rebuild_enhanced();
+    }
+
+    pub(super) fn rebuild_enhanced(&mut self) {
+        if let Some(e) = &mut self.enhanced {
+            let s = &self.scan;
+            e.restore(&self.vram, &s.pixels, (&s.published, s.published_width));
+        }
+    }
+
+    /// Last complete enhanced picture, or [`Self::frame`] without one.
+    pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
+        let Some(e) = &self.enhanced else {
+            return self.frame();
+        };
+        let (pixels, width) = e.frame();
+        (pixels, width, pixels.len() / width.max(1))
     }
 
     // rhi_intf_set_display_mode suppresses timing changes for the first
@@ -353,6 +383,9 @@ impl Gpu {
             {
                 row[..if pal { 384 } else { 2 }].fill(0);
             }
+            if let Some(e) = &mut self.enhanced {
+                e.clear(s.height, if pal { 384 } else { 2 });
+            }
         }
         let entering = s.line == d.vertical[1] && !s.vblank;
         let high = d.mode & 0x24 == 0x24;
@@ -375,8 +408,14 @@ impl Gpu {
         }
         // Beetle requests presentation at line 256 but still scans that line.
         // Later visible lines update the surface for the next presentation.
-        if !pal {
-            Self::scan_row(s, d, &self.vram);
+        if !pal
+            && let Some(line) = Self::scan_row(s, d, &self.vram)
+            && let Some(e) = &mut self.enhanced
+        {
+            if let (LineSource::Vram { y, .. }, Pending::Upload(c)) = (&line.source, self.pending) {
+                e.seed_row(&self.vram, c.bounds(), *y as i32);
+            }
+            e.scan(&line, &s.pixels[line.y * STRIDE..][..line.width]);
         }
         if s.started && (s.line == 256 || (entering && s.line >= 232)) {
             // The software frontend trims the startup window at presentation,
@@ -403,31 +442,41 @@ impl Gpu {
                 s.published.len() as u64,
             );
             s.published_width = s.width;
+            if let Some(e) = &mut self.enhanced {
+                e.publish(x, s.width, height);
+            }
             s.count = s.count.wrapping_add(1);
             s.started = false;
         }
     }
 
-    fn scan_row(s: &mut Scan, d: &Display, vram: &[u16]) {
+    /// Scan a line into the woven surface and describe what it showed.
+    fn scan_row(s: &mut Scan, d: &Display, vram: &[u16]) -> Option<Line> {
         let (start, lines) = d.vertical_window();
         if !(start..start + lines).contains(&s.line) {
-            return;
+            return None;
         }
         if s.started && s.line == start {
             (s.crop_start, s.width) = d.crop();
         }
         let y = (((s.line - start) as usize) << s.interlace as usize) + usize::from(s.field);
         if y >= s.height {
-            return;
+            return None;
         }
         // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
         let dest = &mut s.pixels[y * STRIDE..][..(2800 / div) as usize];
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::GpuScanoutPixels, dest.len() as u64);
+        let mut line = Line {
+            y,
+            width: dest.len(),
+            visible: 0..0,
+            source: LineSource::Blank,
+        };
         if d.off || s.vblank {
             dest.fill(0);
-            return;
+            return Some(line);
         }
         let [left, right] = d.horizontal;
         let (from, to) = if left < 938 {
@@ -441,9 +490,11 @@ impl Gpu {
         let count = (end as usize).min(dest.len());
         dest[..skip].fill(0);
         dest[count..].fill(0);
+        line.visible = skip..count;
         let dest = &mut dest[skip..count];
         let row = &vram[s.read_y as usize * 1024..][..1024];
         if d.mode & 16 != 0 {
+            line.source = LineSource::Video;
             #[cfg(feature = "profile")]
             crate::profile::add(
                 crate::profile::Counter::GpuScanout24Pixels,
@@ -462,7 +513,12 @@ impl Gpu {
             );
             // A visible row is shorter than VRAM's stride. Split at its
             // only possible wrap so both RGB555 spans can vectorize.
-            let tail = &row[d.x as usize & 1023..];
+            let x = d.x as usize & 1023;
+            line.source = LineSource::Vram {
+                x,
+                y: s.read_y as usize,
+            };
+            let tail = &row[x..];
             let (first, wrapped) = dest.split_at_mut(tail.len().min(dest.len()));
             for (out, input) in [(first, tail), (wrapped, row)] {
                 for (pixel, &word) in out.iter_mut().zip(input) {
@@ -471,12 +527,23 @@ impl Gpu {
                 }
             }
         }
+        Some(line)
     }
 
     pub(super) fn skip_row(&self, y: u32) -> bool {
         self.display.mode & 0x24 == 0x24
             && self.drawing.mode & 0x400 == 0
-            && (y & 1) == ((self.display.y + u32::from(self.scan.read_field)) & 1)
+            && (y & 1) == self.displayed_parity()
+    }
+
+    fn displayed_parity(&self) -> u32 {
+        (self.display.y + u32::from(self.scan.read_field)) & 1
+    }
+
+    /// Row parity for which [`Self::skip_row`] holds, if any.
+    pub(super) fn skipped_rows(&self) -> Option<u32> {
+        let parity = self.displayed_parity();
+        self.skip_row(parity).then_some(parity)
     }
 }
 
@@ -518,8 +585,9 @@ impl State for Display {
 }
 
 // 2800 clocks at the fastest pixel rate, two fields of 240 lines.
-const STRIDE: usize = 700;
-const MAX_PIXELS: usize = STRIDE * 480;
+pub(super) const STRIDE: usize = 700;
+pub(super) const MAX_ROWS: usize = 480;
+const MAX_PIXELS: usize = STRIDE * MAX_ROWS;
 const FRAME_SIZE: usize = 2 * u16::SIZE + MAX_PIXELS * 3;
 
 fn write_frame(w: &mut Writer<'_>, width: usize, height: usize, pixels: &[u32]) -> Result<()> {

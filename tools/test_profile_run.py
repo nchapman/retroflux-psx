@@ -27,7 +27,7 @@ def row(**extra):
 class DriverTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(first=4, frames=None, case='probe', suite='ntsc',
-                                    base='main', trials=2, sample=False, timing_only=True,
+                                    base='main', options=None, trials=2, sample=False, timing_only=True,
                                     timeout=60)
 
     def test_firmware_route_uses_verified_lock_not_plan_duration(self):

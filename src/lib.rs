@@ -142,9 +142,16 @@ impl Core {
 
     fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
         frame.copy_save_ram_from(self.system.card())?;
-        let (pixels, width, height) = self.system.frame();
+        let (_, _, native_height) = self.system.frame();
+        let (pixels, width, height) = self.system.enhanced_frame();
         let (clocks, _) = self.system.display_timing();
-        let next = mode(width.try_into()?, height.try_into()?, clocks, interlaced);
+        let mut next = mode(
+            width.try_into()?,
+            native_height.try_into()?,
+            clocks,
+            interlaced,
+        );
+        next.geometry.height = height.try_into()?;
         if next != self.av {
             if !frame.configure(next) {
                 return Err("host rejected PlayStation display mode".into());
@@ -158,6 +165,7 @@ impl Core {
 const PAD1: &str = "retroflux_psx_pad1";
 const PAD2: &str = "retroflux_psx_pad2";
 const CARD2: &str = "retroflux_psx_card2";
+const RESOLUTION: &str = "retroflux_psx_internal_resolution";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
@@ -165,6 +173,13 @@ fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
         pad: options.contains(&(PAD2, "enabled")) || options.contains(&(PAD2, "dualshock")),
         card: options.contains(&(CARD2, "enabled")),
     }
+}
+
+fn resolution_shift(options: &[(&str, &str)]) -> u32 {
+    ["2x", "4x"]
+        .iter()
+        .position(|scale| options.contains(&(RESOLUTION, scale)))
+        .map_or(0, |i| i as u32 + 1)
 }
 
 impl Emulator for Core {
@@ -191,6 +206,12 @@ impl Emulator for Core {
         TOGGLE_OPTIONS[1],
         TOGGLE_OPTIONS[2],
         CoreOption {
+            key: RESOLUTION,
+            description: "Internal resolution (more demanding, reload required)",
+            default: "1x",
+            values: &["1x", "2x", "4x"],
+        },
+        CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
             default: "1",
@@ -203,6 +224,7 @@ impl Emulator for Core {
         PAD1,
         PAD2,
         CARD2,
+        RESOLUTION,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -271,6 +293,7 @@ impl Emulator for Core {
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
+        system.enhance_resolution(resolution_shift(options));
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),

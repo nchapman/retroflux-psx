@@ -134,7 +134,7 @@ impl System {
         bus.dma = dma;
         bus.dma_elapsed = dma_elapsed;
         bus.link = link;
-        bus.devices.gpu = gpu;
+        bus.devices.gpu.adopt(gpu);
         bus.devices.spu = spu;
         bus.devices.mdec = mdec;
         // The decoded drive already contains the tray/seek timers. Re-inserting

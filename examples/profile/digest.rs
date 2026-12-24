@@ -1,6 +1,5 @@
 //! Untimed full-route verification for path-backed content.
 use std::cell::{Cell, RefCell};
-use std::path::Path;
 
 use native_retroflux_psx::Core;
 use retroflux_core::{
@@ -10,14 +9,12 @@ use retroflux_recording::Frame;
 use retroflux_sdk::{CoreError, NativeSession, Step};
 
 pub(super) fn replay_digest(
-    disc: &Path,
-    bios: &[u8],
+    mut session: NativeSession<Core>,
     script: &[Frame],
 ) -> Result<String, CoreError> {
     if script.is_empty() {
         return Err("verification requires at least one frame".into());
     }
-    let mut session = NativeSession::<Core>::load_path(disc, &[], &[("scph5501.bin", bios)])?;
     let mut transcript = RefCell::new(blake3::Hasher::new());
     transcript.get_mut().update(b"retroflux.psx.profile.v1");
     for (index, mut input) in script.iter().copied().enumerate() {
