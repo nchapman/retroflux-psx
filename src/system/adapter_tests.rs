@@ -2,10 +2,11 @@ use super::{System, discs};
 use crate::{Core, DISC, mode};
 use retroflux_sdk::Emulator;
 
-fn mounted() -> Core {
+pub(crate) fn mounted() -> Core {
     let mut system = discs::make([1, 2]);
     Core {
         disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+        told: None,
         system,
         av: mode(320, 240, 2560, true),
     }
@@ -116,4 +117,22 @@ fn borrowed_audio_matches_standalone_even_after_rejected_submission() {
         direct.serialize(&mut actual).unwrap();
         assert!(actual == expected);
     }
+}
+
+#[test]
+fn a_player_who_chose_the_gpu_hears_once_that_it_is_missing() {
+    let mut core = mounted();
+    assert_eq!(core.gpu_notice(), None);
+    let settings = |hardware| crate::gpu::Settings {
+        shift: 1,
+        hardware,
+        ..Default::default()
+    };
+    core.system.enhance(settings(false));
+    assert_eq!(core.gpu_notice(), None);
+    assert!(!retroflux_sdk::Emulator::wants_hardware(&core));
+    core.system.enhance(settings(true));
+    assert!(retroflux_sdk::Emulator::wants_hardware(&core));
+    assert!(core.gpu_notice().is_some());
+    assert_eq!(core.gpu_notice(), None);
 }

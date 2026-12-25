@@ -49,7 +49,7 @@ run = "cargo test --locked --release --lib cpu::"
 [tasks."test:hardware"]
 depends = ["lock"]
 description = "Compare the GPU renderer with the software one on a physical GPU"
-run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored"
+run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored --test-threads=1"
 
 [tasks.audit]
 depends = ["lock"]
@@ -84,6 +84,8 @@ description = "Require the shared emulator lints on all targets, with default an
 run = [
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
   "cargo clippy --locked --workspace --all-features --all-targets -- -D warnings",
+  # The export turns the GPU renderer on, so check the core without it too.
+  "cargo clippy --locked -p retroflux-psx --all-targets -- -D warnings",
 ]
 
 [tasks."lint:complexity"]

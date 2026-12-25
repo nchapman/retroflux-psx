@@ -33,3 +33,32 @@ fn sampling_leaves_start_signal_unread_and_rejects_multiple_cases() {
     assert!(selection(&mut format!("{data}\n").as_bytes(), &options).is_err());
     assert!(selection(&mut data.to_string().as_bytes(), &options).is_err());
 }
+
+#[test]
+fn nothing_passes_for_a_renderer_or_scale_that_it_is_not() {
+    assert!(require_choices(true, true, None).is_ok());
+    assert!(require_choices(false, false, None).is_ok());
+    assert!(require_choices(true, false, None).is_err());
+    for (asked, opened) in [(true, true), (true, false), (false, false)] {
+        let e = require_choices(asked, opened, Some("drawing at 4x")).unwrap_err();
+        assert!(e.to_string().contains("4x"));
+    }
+}
+
+#[test]
+fn the_gpu_is_never_its_own_baseline() {
+    assert!(parity::require_software(false).is_ok());
+    let e = parity::require_software(true).unwrap_err();
+    assert!(e.to_string().contains("retroflux_psx_renderer=software"));
+}
+
+#[test]
+fn messages_to_the_player_are_heard_beside_other_sinks() {
+    let mut av = LatestAv::default();
+    let mut listener = Listener {
+        av: &mut av,
+        heard: None,
+    };
+    assert!(listener.message("drawing in software", 60));
+    assert_eq!(listener.heard.as_deref(), Some("drawing in software"));
+}

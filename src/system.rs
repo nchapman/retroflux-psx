@@ -1,7 +1,7 @@
 //! Stock NTSC-U power-on, CPU bus and device deadlines.
 
 #[cfg(test)]
-mod adapter_tests;
+pub(crate) mod adapter_tests;
 mod devices;
 mod discs;
 mod link;
@@ -155,11 +155,18 @@ impl System {
         devices.tracker = (settings.geometry != Geometry::Console).then(Tracker::default);
         devices.gpu.enhance_picture(settings);
     }
-    /// Last completed display from the enhanced renderer, if one is enabled.
-    pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
-        self.bus.devices.gpu.enhanced_frame()
+    pub(crate) fn gpu(&self) -> &crate::gpu::Gpu {
+        &self.bus.devices.gpu
     }
-    /// Enhanced picture dimensions relative to the console's.
+    #[cfg(feature = "hardware")]
+    pub(crate) fn gpu_mut(&mut self) -> &mut crate::gpu::Gpu {
+        &mut self.bus.devices.gpu
+    }
+    /// Last completed display from the enhanced renderer, if one is enabled.
+    pub(crate) fn picture(&self) -> crate::gpu::Picture<'_> {
+        self.bus.devices.gpu.picture()
+    }
+    /// Largest enhanced picture dimensions relative to the console's.
     pub fn video_scale(&self) -> u32 {
         self.bus.devices.gpu.video_scale()
     }

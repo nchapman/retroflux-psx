@@ -1,7 +1,8 @@
 //! Firmware-backed native capture. Implements the Retroflux Lab profile
 //! protocol used by retroflux-snes 4a19639, including the sampler handshake.
 use native_retroflux_psx::Core;
-use retroflux_core::{Host, Session};
+use retroflux_core::{AudioSink, AvInfo, AvSink, Host, Session, VideoSink};
+use retroflux_libretro::{HardwareApi, OffscreenVideo};
 use retroflux_recording::{Frame, Replay, content_id};
 use retroflux_sdk::{CoreError, NativeSession, Step};
 use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
@@ -95,6 +96,70 @@ impl Options {
     }
 }
 
+/// Lends sessions that ask for one a Vulkan device, like a frontend. It copies
+/// their pictures back to memory for the sink.
+type Screen<S> = OffscreenVideo<S>;
+
+fn screen<S>(sink: S) -> Screen<S> {
+    OffscreenVideo::with_api(sink, HardwareApi::Vulkan)
+}
+
+/// Passes on what a session tells its host, and remembers the last message.
+struct Listener<'a> {
+    av: &'a mut dyn AvSink,
+    heard: Option<String>,
+}
+
+impl AvSink for Listener<'_> {
+    fn configure(&mut self, info: AvInfo) -> bool {
+        self.av.configure(info)
+    }
+    fn message(&mut self, text: &str, _: u32) -> bool {
+        self.heard = Some(text.to_owned());
+        true
+    }
+}
+
+/// Run one frame. A session must get the renderer and scale that it asks for:
+/// never report on anything else as if it were that.
+fn step(
+    session: &mut NativeSession<Core>,
+    video: &mut Screen<impl VideoSink>,
+    audio: &mut dyn AudioSink,
+    av: &mut dyn AvSink,
+    mut input: Frame,
+) -> Result<(), CoreError> {
+    // It no longer asks once a step has gone without.
+    let asked = session.wants_hardware();
+    let mut av = Listener { av, heard: None };
+    let step = session.step(&mut Host {
+        input: &mut input,
+        video,
+        audio,
+        av: &mut av,
+    })?;
+    require_choices(asked, video.backend().is_some(), av.heard.as_deref())?;
+    match step {
+        Step::Continue => Ok(()),
+        _ => Err("unexpected shutdown".into()),
+    }
+}
+
+/// The core tells the player if it cannot draw as they chose.
+fn require_choices(asked: bool, opened: bool, heard: Option<&str>) -> Result<(), CoreError> {
+    match heard {
+        Some(message) => Err(message.into()),
+        None if asked && !opened => Err("the hardware renderer needs a Vulkan device".into()),
+        None => Ok(()),
+    }
+}
+
+/// A session and its screen, which keeps the GPU.
+struct Player {
+    session: NativeSession<Core>,
+    video: Screen<VideoCount>,
+}
+
 struct ReplayWindow<'a> {
     disc: &'a Path,
     bios: &'a [u8],
@@ -108,21 +173,24 @@ impl ReplayWindow<'_> {
         NativeSession::load_path(self.disc, options, &[("scph5501.bin", self.bios)])
     }
 
-    fn open(&self) -> Result<NativeSession<Core>, CoreError> {
-        let mut session = self.load(self.options)?;
+    fn open(&self) -> Result<Player, CoreError> {
+        let mut player = Player {
+            session: self.load(self.options)?,
+            video: screen(VideoCount::default()),
+        };
         for pad in &self.script[..self.range.start] {
-            issue(&mut session, *pad, false)?;
+            issue(&mut player, *pad, false)?;
         }
-        Ok(session)
+        Ok(player)
     }
 
     fn measure(&self, mode: &str) -> Result<Value, CoreError> {
-        let mut session = self.open()?;
+        let mut player = self.open()?;
         let pads = &self.script[self.range.clone()];
         if mode == "time" {
             let ns: Vec<u64> = pads
                 .iter()
-                .map(|pad| issue(&mut session, *pad, true))
+                .map(|pad| issue(&mut player, *pad, true))
                 .collect::<Result<_, _>>()?;
             return Ok(json!({"ns":ns}));
         }
@@ -132,7 +200,7 @@ impl ReplayWindow<'_> {
             let mut series = BTreeMap::<String, Vec<u64>>::new();
             profile::take(); // discard power-on and pre-roll
             for pad in pads {
-                issue(&mut session, *pad, false)?;
+                issue(&mut player, *pad, false)?;
                 let counts = if mode == "summary" {
                     profile::take().map(|(key, n)| (key.to_owned(), n)).into()
                 } else {
@@ -152,7 +220,7 @@ impl ReplayWindow<'_> {
     }
 
     fn sample(&self, repeat: usize, mut input: impl BufRead) -> Result<(), CoreError> {
-        let mut session = self.open()?;
+        let mut player = self.open()?;
         println!("READY");
         io::stdout().flush()?;
         let mut signal = [0];
@@ -162,41 +230,31 @@ impl ReplayWindow<'_> {
         }
         for pass in 0..repeat {
             if pass != 0 {
-                session = self.open()?;
+                player = self.open()?;
             }
-            profile_window(&mut session, &self.script[self.range.clone()])?;
+            profile_window(&mut player, &self.script[self.range.clone()])?;
         }
         println!("DONE");
         Ok(())
     }
 }
 
-fn issue(session: &mut NativeSession<Core>, mut pad: Frame, timed: bool) -> Result<u64, CoreError> {
-    let mut sinks = (
-        VideoCount::default(),
-        AudioCount::default(),
-        LatestAv::default(),
-    );
-    let mut host = std::hint::black_box(Host {
-        input: &mut pad,
-        video: &mut sinks.0,
-        audio: &mut sinks.1,
-        av: &mut sinks.2,
-    });
+/// With a GPU, the time includes waiting for it and copying the picture back.
+/// A frontend does neither, but this way no work goes missing.
+fn issue(player: &mut Player, pad: Frame, timed: bool) -> Result<u64, CoreError> {
+    let mut sinks = (AudioCount::default(), LatestAv::default());
+    let (audio, av) = std::hint::black_box((&mut sinks.0, &mut sinks.1));
     let start = timed.then(Instant::now);
-    let result = session.step(&mut host)?;
+    step(&mut player.session, &mut player.video, audio, av, pad)?;
     let elapsed = start.map_or(0, |t| t.elapsed().as_nanos());
-    if result != Step::Continue {
-        return Err("unexpected shutdown".into());
-    }
     Ok(elapsed.try_into()?)
 }
 
 // The sampler discards all stacks outside this symbol, including fresh pre-roll.
 #[inline(never)]
-fn profile_window(session: &mut NativeSession<Core>, pads: &[Frame]) -> Result<(), CoreError> {
+fn profile_window(player: &mut Player, pads: &[Frame]) -> Result<(), CoreError> {
     for pad in pads {
-        issue(session, *pad, false)?;
+        issue(player, *pad, false)?;
     }
     Ok(())
 }

@@ -48,9 +48,11 @@ change the reference pins to make an enhancement pass.
 
 - [x] Render at 2× and 4× in software without changing emulated state.
 - [x] Add PGXP geometry stabilization and perspective-correct textures.
-- [x] Render the same pixels on the GPU, and 8× (`hardware` feature).
-- [ ] Measure and tune on handheld devices. So far only one Mac was timed.
-- [ ] Show GPU pictures without copying them back (needs SDK support).
+- [x] Render the same pixels on the GPU, and 8×.
+- [x] Draw on the frontend's Vulkan device and show the image from there.
+- [ ] Measure and tune on handheld devices. So far only one
+  Mac was timed, and Linux ran on one Intel laptop.
+- [ ] Track more vertices in Tony Hawk and Tekken 3, where most lose precision.
 
 ## Stock acceptance contract
 

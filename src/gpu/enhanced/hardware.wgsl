@@ -43,6 +43,10 @@ const PERSPECTIVE: u32 = 1u << 13u;
 const NONE: u32 = 0xffffffffu;
 const TILE: u32 = 32u;
 
+// Where this work starts in each buffer that uploads share, in elements. See
+// each entry point.
+var<immediate> start: vec4u;
+
 @group(0) @binding(0) var<storage, read_write> surface: array<u32>;
 @group(0) @binding(1) var<storage, read> vram: array<u32>;
 @group(0) @binding(2) var<storage, read> prims: array<Prim>;
@@ -82,7 +86,7 @@ fn texel(prim: u32, uv: vec2u) -> u32 {
         index = (word >> ((u & 1u) * 8u)) & 255u;
     }
     let entry = prims[prim].palette + index;
-    return (palettes[entry >> 1u] >> (16u * (entry & 1u))) & 0xffffu;
+    return (palettes[start.w + (entry >> 1u)] >> (16u * (entry & 1u))) & 0xffffu;
 }
 
 fn corrected(prim: u32, link: u32, d: vec2i) -> vec2u {
@@ -196,18 +200,22 @@ fn apply(prim: u32, link: u32, old: u32, p: vec2u, d: vec2i) -> u32 {
     return pixel | force;
 }
 
-// Workgroup x is an 8x8 block of a tile, y an entry of the tile list.
+// Workgroup x is an 8x8 block of a tile, y an entry of the tile list. Starts
+// are those of primitives, links, tiles and palettes.
 @compute @workgroup_size(8, 8)
 fn draw(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u) {
     let d = vec2u(group.x % 4u, group.x / 4u) * 8u + local.xy;
-    let tile = tiles[group.y];
+    let tile = tiles[start.z + group.y];
     let columns = (1024u << SHIFT) / TILE;
     let p = vec2u(tile.x % columns, tile.x / columns) * TILE + d;
     let index = p.y * (1024u << SHIFT) + p.x;
     let before = surface[index];
     var pixel = before;
-    for (var link = tile.y; link != NONE; link = links[link].next) {
-        let prim = links[link].prim;
+    var next = tile.y;
+    while next != NONE {
+        let link = start.y + next;
+        next = links[link].next;
+        let prim = start.x + links[link].prim;
         if covered(prim, link, vec2i(p), vec2i(d)) {
             pixel = apply(prim, link, pixel, p, vec2i(d));
         }
@@ -217,35 +225,83 @@ fn draw(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local
     }
 }
 
-// Native x and y in VRAM, offset in `out`, and scaled width.
-@group(1) @binding(0) var<storage, read> lines: array<vec4u>;
-@group(1) @binding(1) var<storage, read_write> out: array<u32>;
+// Native x and y in VRAM, offset in `kept`, and scaled width.
+@group(0) @binding(7) var<storage, read> lines: array<vec4u>;
+@group(0) @binding(8) var<storage, read_write> kept: array<u32>;
 
-// Where a pixel of a line is on the surface and in `out`. Row y counts all
-// lines' scaled rows.
-fn line_pixel(id: vec2u) -> vec2u {
-    let line = lines[id.y >> SHIFT];
+// Keep lines that are about to be copied. Row y counts all lines' scaled rows.
+// They start at x.
+@compute @workgroup_size(64)
+fn keep(@builtin(global_invocation_id) id: vec3u) {
+    let line = lines[start.x + (id.y >> SHIFT)];
+    if id.x >= line.w {
+        return;
+    }
     let sub = id.y & ((1u << SHIFT) - 1u);
     let stride = 1024u << SHIFT;
     let x = ((line.x << SHIFT) + id.x) & (stride - 1u);
-    return vec2u(((line.y << SHIFT) + sub) * stride + x, line.z + sub * line.w + id.x);
+    kept[line.z + sub * line.w + id.x] = surface[((line.y << SHIFT) + sub) * stride + x];
 }
 
-// Convert displayed lines.
-@compute @workgroup_size(64)
-fn scan(@builtin(global_invocation_id) id: vec3u) {
-    if id.x < lines[id.y >> SHIFT].w {
-        let at = line_pixel(id.xy);
-        let p = surface[at.x];
-        out[at.y] = ((p & 31u) << 19u) | ((p & 0x3e0u) << 6u) | ((p & 0x7c00u) >> 7u);
-    }
+// In native pixels. `x` is an offset if the source is video.
+struct Shown {
+    source: u32,
+    x: u32,
+    y: u32,
+    row: u32,
+    width: u32,
+    start: u32,
+    end: u32,
+    unused: u32,
 }
 
-// Keep lines that are about to be copied.
+// Keep in step with `show` in hardware.rs.
+const FROM_VRAM: u32 = 1u;
+const FROM_VIDEO: u32 = 2u;
+// Columns of the display's surface.
+const STRIDE: u32 = 700u;
+
+@group(0) @binding(9) var<storage, read> shown: array<Shown>;
+@group(0) @binding(10) var<storage, read_write> woven: array<u32>;
+@group(0) @binding(11) var<storage, read> video: array<u32>;
+
+// Display lines, with black borders. Row y counts all lines' scaled rows.
+// They start at x, and their video at y.
 @compute @workgroup_size(64)
-fn keep(@builtin(global_invocation_id) id: vec3u) {
-    if id.x < lines[id.y >> SHIFT].w {
-        let at = line_pixel(id.xy);
-        out[at.y] = surface[at.x];
+fn show(@builtin(global_invocation_id) id: vec3u) {
+    let line = shown[start.x + (id.y >> SHIFT)];
+    if id.x >= line.width << SHIFT {
+        return;
     }
+    let sub = id.y & ((1u << SHIFT) - 1u);
+    let column = id.x >> SHIFT;
+    var color = 0u;
+    if column >= line.start && column < line.end {
+        if line.source == FROM_VRAM {
+            let stride = 1024u << SHIFT;
+            let x = (((line.x - line.start) << SHIFT) + id.x) & (stride - 1u);
+            let p = surface[((line.y << SHIFT) + sub) * stride + x];
+            color = ((p & 31u) << 19u) | ((p & 0x3e0u) << 6u) | ((p & 0x7c00u) >> 7u);
+        } else if line.source == FROM_VIDEO {
+            color = video[start.y + line.x + column - line.start];
+        }
+    }
+    woven[((line.row << SHIFT) + sub) * (STRIDE << SHIFT) + id.x] = color;
+}
+
+@group(0) @binding(0) var<storage, read> picture: array<u32>;
+
+// One triangle that covers the whole target.
+@vertex
+fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+// The picture starts at x and has y columns, some of them hidden.
+@fragment
+fn present(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = vec2u(at.xy);
+    let color = picture[p.y * start.y + start.x + p.x];
+    let rgb = (vec3u(color) >> vec3u(16u, 8u, 0u)) & vec3u(255u);
+    return vec4f(vec3f(rgb) / 255.0, 1.0);
 }

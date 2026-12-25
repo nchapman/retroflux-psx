@@ -1,5 +1,5 @@
 //! Native SDK adapter for the NTSC-U PlayStation.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "hardware"), forbid(unsafe_code))]
 
 pub mod bus;
 pub mod cd;
@@ -37,9 +37,14 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 
 use bus::BIOS_NAME;
 use controller::TOGGLE_OPTIONS;
+#[cfg(feature = "hardware")]
+use retroflux_graphics::vulkan::VkContext;
+#[cfg(feature = "hardware")]
+use retroflux_sdk::Output;
 use retroflux_sdk::{
     AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
-    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, Step,
+    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, PixelFormat,
+    Renderers, Step, Video,
 };
 use system::System;
 
@@ -121,6 +126,8 @@ pub struct Core {
     system: System,
     av: AvInfo,
     disc_menu: disc_menu::Menu,
+    /// What the player knows of a picture that is less than they chose.
+    told: Option<&'static str>,
 }
 
 impl Core {
@@ -143,8 +150,56 @@ impl Core {
 
     fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
         frame.copy_save_ram_from(self.system.card())?;
+        self.draw(frame)?;
+        if self.configure(frame, interlaced)? {
+            // The host may have replaced its GPU, and that may draw at
+            // another scale.
+            self.draw(frame)?;
+            self.configure(frame, interlaced)?;
+        }
+        #[cfg(feature = "hardware")]
+        if frame.output() == Output::Hardware {
+            return frame.render(&DISPLAY, self.system.gpu());
+        }
+        match self.system.picture() {
+            gpu::Picture::Pixels(pixels, width, height) => {
+                frame.present_xrgb8888(pixels, width.try_into()?, height.try_into()?, width)
+            }
+            #[cfg(feature = "hardware")]
+            gpu::Picture::Hardware(_) => Err("the picture is on a GPU that is gone".into()),
+        }
+    }
+
+    /// Hand the host's GPU, if we use one, everything up to this picture. Tell
+    /// the player if it turns out to be unable to.
+    fn draw(&mut self, frame: &mut FrameContext<'_>) -> Result<(), CoreError> {
+        #[cfg(feature = "hardware")]
+        if frame.output() == Output::Hardware {
+            frame.with_renderer(&DISPLAY, |mut access| {
+                let (renderer, context) = access
+                    .get::<VkContext, gpu::Vulkan>()
+                    .ok_or("expected the PlayStation's renderer")?;
+                self.system.gpu_mut().draw_on(renderer, context)
+            })?;
+        }
+        if let Some(notice) = self.gpu_notice() {
+            frame.message(notice, 300);
+        }
+        Ok(())
+    }
+
+    /// Announce the picture's size and rate. Returns whether they are new.
+    fn configure(
+        &mut self,
+        frame: &mut FrameContext<'_>,
+        interlaced: bool,
+    ) -> Result<bool, CoreError> {
         let (_, _, native_height) = self.system.frame();
-        let (pixels, width, height) = self.system.enhanced_frame();
+        let (width, height) = match self.system.picture() {
+            gpu::Picture::Pixels(_, width, height) => (width, height),
+            #[cfg(feature = "hardware")]
+            gpu::Picture::Hardware(shot) => (shot.width, shot.height),
+        };
         let (clocks, _) = self.system.display_timing();
         let mut next = mode(
             width.try_into()?,
@@ -153,13 +208,33 @@ impl Core {
             interlaced,
         );
         next.geometry.height = height.try_into()?;
-        if next != self.av {
-            if !frame.configure(next) {
-                return Err("host rejected PlayStation display mode".into());
-            }
-            self.av = next;
+        if next == self.av {
+            return Ok(false);
         }
-        frame.present_xrgb8888(pixels, next.geometry.width, next.geometry.height, width)
+        if !frame.configure(next) {
+            return Err("host rejected PlayStation display mode".into());
+        }
+        self.av = next;
+        Ok(true)
+    }
+
+    /// What to tell a player, once, whose choices have not worked out: the
+    /// frontend has no Vulkan for us, its GPU cannot do this, or software cannot.
+    fn gpu_notice(&mut self) -> Option<&'static str> {
+        let gpu = self.system.gpu();
+        let notice = if !gpu.wants_hardware() {
+            gpu.reduced()
+                .then_some("8x needs the GPU: drawing at 4x in software")
+        } else if !gpu.has_hardware() {
+            Some("No usable Vulkan GPU: drawing in software, up to 4x")
+        } else if gpu.reduced() {
+            Some("This GPU cannot draw at 8x: drawing at 4x")
+        } else {
+            None
+        };
+        let news = notice.filter(|_| notice != self.told);
+        self.told = notice;
+        news
     }
 }
 
@@ -187,16 +262,18 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
             .position(|value| options.contains(&(key, value)))
     };
     #[cfg(feature = "hardware")]
-    let hardware = options.contains(&(RENDERER, "hardware"));
+    let hardware = options.contains(&(RENDERER, "auto"));
     #[cfg(not(feature = "hardware"))]
     let hardware = false;
-    let mut shift = chosen(RESOLUTION, &["2x", "4x", "8x"]).map_or(0, |i| i as u32 + 1);
-    if !hardware && shift > gpu::MAX_SOFTWARE_SHIFT {
-        eprintln!("PSX: drawing at 4x, because 8x needs the hardware renderer");
-        shift = gpu::MAX_SOFTWARE_SHIFT;
-    }
+    let shift = chosen(RESOLUTION, &["2x", "4x", "8x"]).map_or(0, |i| i as u32 + 1);
+    let limited = !hardware && shift > gpu::MAX_SOFTWARE_SHIFT;
     gpu::Settings {
-        shift,
+        shift: if limited {
+            gpu::MAX_SOFTWARE_SHIFT
+        } else {
+            shift
+        },
+        limited,
         geometry: match chosen(GEOMETRY, &["vertices", "textures"]) {
             Some(0) => gpu::Geometry::Precise,
             Some(_) => gpu::Geometry::Perspective,
@@ -207,7 +284,15 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
     }
 }
 
+#[cfg(not(feature = "hardware"))]
+const DISPLAY: Renderers<gpu::Gpu> = Renderers::new().or_pixels(PixelFormat::Xrgb8888);
+#[cfg(feature = "hardware")]
+const DISPLAY: Renderers<gpu::Gpu> = Renderers::new()
+    .with::<VkContext, gpu::Vulkan>()
+    .or_pixels(PixelFormat::Xrgb8888);
+
 impl Emulator for Core {
+    const VIDEO: Video = DISPLAY.video();
     const OPTIONS: &'static [CoreOption] = &[
         CoreOption {
             key: PAD1,
@@ -243,9 +328,9 @@ impl Emulator for Core {
         #[cfg(feature = "hardware")]
         CoreOption {
             key: RENDERER,
-            description: "Renderer of enhanced pictures (reload required)",
-            default: "software",
-            values: &["software", "hardware"],
+            description: "Renderer of enhanced pictures (auto = GPU if usable, reload required)",
+            default: "auto",
+            values: &["auto", "software"],
         },
         CoreOption {
             key: GEOMETRY,
@@ -350,7 +435,12 @@ impl Emulator for Core {
             system,
             av: mode(320, 240, 2560, true),
             disc_menu,
+            told: None,
         })
+    }
+
+    fn wants_hardware(&self) -> bool {
+        self.system.gpu().wants_hardware()
     }
 
     fn set_option(&mut self, key: &str, value: &str) -> Result<(), CoreError> {
@@ -384,6 +474,8 @@ impl Emulator for Core {
         if let Some(message) = self.disc_menu.notice.take() {
             frame.message(&message, 180);
         }
+        // Before the console draws, so that it draws at the GPU's scale.
+        self.draw(frame)?;
         // The frontend may restore or edit its stable battery buffer between calls.
         frame.copy_save_ram_into(self.system.card_mut())?;
         #[cfg(feature = "profile")]
@@ -438,12 +530,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn eightfold_resolution_needs_the_hardware_renderer() {
-        let shift = |options: &[(&str, &str)]| enhancements(options).shift;
-        assert_eq!(shift(&[(RESOLUTION, "4x")]), 2);
-        assert_eq!(shift(&[(RESOLUTION, "8x")]), 2);
-        #[cfg(feature = "hardware")]
-        assert_eq!(shift(&[(RESOLUTION, "8x"), (RENDERER, "hardware")]), 3);
+    fn a_player_who_chose_eightfold_resolution_in_software_hears_that_it_is_less() {
+        let mut core = system::adapter_tests::mounted();
+        core.system.enhance(enhancements(&[(RESOLUTION, "4x")]));
+        assert_eq!(core.gpu_notice(), None);
+        core.system.enhance(enhancements(&[(RESOLUTION, "8x")]));
+        assert_eq!(core.system.video_scale(), 4);
+        assert!(core.gpu_notice().unwrap().contains("4x"));
+    }
+
+    #[cfg(feature = "hardware")]
+    #[test]
+    fn only_enhanced_pictures_ask_for_the_gpu_and_software_never_does() {
+        let default = Core::OPTIONS.iter().find(|o| o.key == RENDERER).unwrap();
+        let asks = |renderer, key, value| {
+            let mut gpu = gpu::Gpu::default();
+            gpu.enhance_picture(enhancements(&[(RENDERER, renderer), (key, value)]));
+            gpu.wants_hardware()
+        };
+        assert!(!asks(default.default, RESOLUTION, "1x"));
+        for (key, value) in [(RESOLUTION, "2x"), (GEOMETRY, "vertices")] {
+            assert!(asks(default.default, key, value));
+            assert!(!asks("software", key, value));
+        }
     }
 
     #[test]

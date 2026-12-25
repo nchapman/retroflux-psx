@@ -3,15 +3,17 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "4412634eab3f06c9723336bc46a94830741c5280" }
+retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-core = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-graphics = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "46ead132df781cbe992c475e8410b8760cedaff3" }
 
 [workspace.package]
 version = "0.2.1"
@@ -32,8 +34,8 @@ name = "native_retroflux_psx"
 [features]
 diagnostics = ["dep:retroflux-trace"]
 profile = []
-# Draw the enhanced picture on a GPU.
-hardware = ["dep:wgpu", "dep:pollster"]
+# Draw the enhanced picture on the frontend's Vulkan device.
+hardware = ["dep:naga", "dep:retroflux-graphics"]
 
 [dependencies]
 retroflux-cpu.workspace = true
@@ -43,13 +45,16 @@ chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true
 retroflux-trace = { workspace = true, optional = true }
 retroflux-sdk.workspace = true
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "metal", "vulkan", "wgsl"], optional = true }
-pollster = { version = "0.4", optional = true }
-bytemuck = "1.25"
+retroflux-graphics = { workspace = true, optional = true, features = ["vulkan"] }
+bytemuck = { version = "1.25", features = ["min_const_generics"] }
 wide = { version = "1.8", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+# Compiles our shaders.
+[build-dependencies]
+naga = { version = "31.0.1", features = ["wgsl-in", "spv-out"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -57,13 +62,16 @@ retroflux-recording.workspace = true
 retroflux-cpu = { workspace = true, features = ["record"] }
 retroflux-core.workspace = true
 retroflux-test-host.workspace = true
+# Opens a GPU for tests and replay tools.
+retroflux-libretro = { workspace = true, features = ["vulkan"] }
 serde_json = "1"
 
 [lints]
 workspace = true
 
 [workspace.lints.rust]
-# The native library additionally forbids local overrides in src/lib.rs.
+# Only src/gpu/enhanced/vulkan.rs overrides this. Without the hardware feature,
+# src/lib.rs forbids overrides.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"

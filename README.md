@@ -49,10 +49,12 @@ of the console.
   straightens warped textures (`textures`). It works at 1× too.
 - **Deinterlacing** is on for enhanced pictures. It shows 480i games as whole
   frames, without combing on moving objects, except in 24-bit video.
-- **Renderer** can move this work to the GPU through Metal or Vulkan and adds
-  8×. Cores built for macOS include it. Elsewhere, build with
-  `--features hardware`. Without a usable GPU it continues in software, at 4×
-  at most.
+- **Renderer** is `auto` by default: the GPU draws enhanced pictures, up to 8×,
+  and is left alone without any. It draws on the frontend's own Vulkan device;
+  RetroArch may switch to its Vulkan driver for this. Without a usable GPU the
+  core says so and continues in software, at 4× at most. A GPU that cannot do
+  8× draws at 4×. `software` never uses the GPU. Cores for macOS and 64-bit
+  Linux have this option; others always draw in software.
 
 The console's own picture is always drawn as well, so every enhancement
 costs extra time. Loading a state shows the console's picture until the game
@@ -78,7 +80,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/4412634eab3f06c9723336bc46a94830741c5280).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/46ead132df781cbe992c475e8410b8760cedaff3).
 These steps need no BIOS, disc or reference core:
 
 ```sh

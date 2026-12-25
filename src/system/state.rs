@@ -186,6 +186,7 @@ mod tests {
             system.bus.discs.push(disc);
             let mut core = Core {
                 disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+                told: None,
                 system,
                 av: mode(320, 240, 2560, true),
             };
@@ -214,6 +215,7 @@ mod tests {
                 .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
             Core {
                 disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+                told: None,
                 system,
                 av: mode(320, 240, 2560, true),
             }
