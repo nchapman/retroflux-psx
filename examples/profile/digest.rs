@@ -2,11 +2,9 @@
 use std::cell::{Cell, RefCell};
 
 use native_retroflux_psx::Core;
-use retroflux_core::{
-    AudioSink, AvInfo, AvSink, Host, PixelFormat, Session, StereoSample, VideoFrame, VideoSink,
-};
+use retroflux_core::{AudioSink, AvInfo, AvSink, PixelFormat, StereoSample, VideoFrame, VideoSink};
 use retroflux_recording::Frame;
-use retroflux_sdk::{CoreError, NativeSession, Step};
+use retroflux_sdk::{CoreError, NativeSession};
 
 pub(super) fn replay_digest(
     mut session: NativeSession<Core>,
@@ -15,20 +13,16 @@ pub(super) fn replay_digest(
     if script.is_empty() {
         return Err("verification requires at least one frame".into());
     }
-    let mut transcript = RefCell::new(blake3::Hasher::new());
-    transcript.get_mut().update(b"retroflux.psx.profile.v1");
-    for (index, mut input) in script.iter().copied().enumerate() {
-        transcript.get_mut().update(b"S");
-        let step = session.step(&mut Host {
-            input: &mut input,
-            video: &mut Output(&transcript),
-            audio: &mut Output(&transcript),
-            av: &mut Output(&transcript),
-        })?;
-        if step != Step::Continue {
-            return Err(format!("shutdown at verification frame {}", index + 1).into());
-        }
+    let transcript = RefCell::new(blake3::Hasher::new());
+    transcript.borrow_mut().update(b"retroflux.psx.profile.v1");
+    let mut video = super::screen(Output(&transcript));
+    for (index, input) in script.iter().copied().enumerate() {
+        transcript.borrow_mut().update(b"S");
+        let (audio, av) = (&mut Output(&transcript), &mut Output(&transcript));
+        super::step(&mut session, &mut video, audio, av, input)
+            .map_err(|e| format!("verification frame {}: {e}", index + 1))?;
     }
+    drop(video);
 
     let mut hash = transcript.into_inner();
     hash.update(b"F");

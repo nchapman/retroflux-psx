@@ -116,9 +116,19 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
   [primitives](src/gpu/enhanced/prim.rs) in integer math and must agree on
   every pixel. [`lanes.rs`](src/gpu/enhanced/lanes.rs) spreads the software one
   over up to four threads, each with its own rows, while the console continues.
-  The number of threads never changes a pixel. The GPU one collects a frame, bins it into tiles and runs a
-  compute shader. Emulated state never waits for it; only the finished
-  picture is read back. A GPU error switches to software for good.
+  The number of threads never changes a pixel. The GPU one collects a frame,
+  bins it into tiles and runs a compute shader.
+- The GPU is the frontend's, through the SDK's hardware video.
+  [`vulkan.rs`](src/gpu/enhanced/vulkan.rs) keeps scaled VRAM there, draws into
+  the image that the frontend shows and never reads it back. It submits draws
+  itself and leaves only the last pass to the frontend, which may drop a frame
+  with its commands. A new context starts over from the console's VRAM.
+- A frontend without Vulkan gets software pictures. A GPU that lacks what the
+  renderer needs shows software pictures through the same context, and one that
+  runs out of memory drops to a lower scale. Any other GPU error, such as a
+  lost device, ends the session.
+- [`build.rs`](build.rs) compiles the shaders to SPIR-V, so the core contains no
+  shader compiler. They need Vulkan 1.0 and no optional features.
 
 ## Design for branching from day one
 

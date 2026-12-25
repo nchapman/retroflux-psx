@@ -1,69 +1,74 @@
 //! Checks that enhancements change the picture and nothing else.
-use std::cell::{Cell, RefCell};
-
+use crate::{Screen, screen, step};
 use native_retroflux_psx::Core;
-use retroflux_core::{
-    AudioSink, AvInfo, AvSink, Host, Session, StereoSample, VideoFrame, VideoSink,
-};
+use retroflux_core::{AudioSink, StereoSample, VideoFrame, VideoSink};
 use retroflux_recording::Frame;
-use retroflux_sdk::{CoreError, NativeSession, Step};
+use retroflux_sdk::{CoreError, NativeSession};
+use retroflux_test_host::LatestAv;
 use serde_json::{Value, json};
 
 // RAM and saves are compared every frame. Whole save states would dominate
 // the replay.
 const STATE_INTERVAL: usize = 600;
 
+/// The last picture as XRGB8888.
 #[derive(Default)]
-struct Output {
-    pixels: RefCell<Vec<u8>>,
-    size: Cell<[usize; 2]>,
-    audio: RefCell<Vec<StereoSample>>,
+struct Image {
+    pixels: Vec<u8>,
+    size: [usize; 2],
 }
 
-impl VideoSink for &Output {
+impl VideoSink for Image {
     fn submit_frame(&mut self, frame: VideoFrame<'_>) {
         let row = frame.width as usize * 4;
-        let mut pixels = self.pixels.borrow_mut();
-        pixels.clear();
+        self.pixels.clear();
         for line in frame.data.chunks(frame.pitch) {
-            pixels.extend_from_slice(&line[..row]);
+            self.pixels.extend_from_slice(&line[..row]);
         }
-        self.size.set([frame.width as usize, frame.height as usize]);
+        // X can be anything.
+        for pixel in self.pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 0;
+        }
+        self.size = [frame.width as usize, frame.height as usize];
     }
 }
 
-impl AudioSink for &Output {
+#[derive(Default, PartialEq)]
+struct Audio(Vec<StereoSample>);
+
+impl AudioSink for Audio {
     fn write_samples(&mut self, samples: &[StereoSample]) -> usize {
-        self.audio.borrow_mut().extend_from_slice(samples);
+        self.0.extend_from_slice(samples);
         samples.len()
-    }
-}
-
-impl AvSink for &Output {
-    fn configure(&mut self, info: AvInfo) -> bool {
-        info.is_valid()
     }
 }
 
 struct Machine {
     session: NativeSession<Core>,
-    output: Output,
+    video: Screen<Image>,
+    audio: Audio,
+    av: LatestAv,
 }
 
 impl Machine {
-    fn step(&mut self, mut input: Frame) -> Result<(), CoreError> {
-        self.output.audio.get_mut().clear();
-        let output = &self.output;
-        let step = self.session.step(&mut Host {
-            input: &mut input,
-            video: &mut &*output,
-            audio: &mut &*output,
-            av: &mut &*output,
-        })?;
-        match step {
-            Step::Continue => Ok(()),
-            _ => Err("unexpected shutdown".into()),
+    fn new(session: NativeSession<Core>) -> Self {
+        Self {
+            session,
+            video: screen(Image::default()),
+            audio: Audio::default(),
+            av: LatestAv::default(),
         }
+    }
+
+    fn step(&mut self, input: Frame) -> Result<(), CoreError> {
+        self.audio.0.clear();
+        let Self {
+            session,
+            video,
+            audio,
+            av,
+        } = self;
+        step(session, video, audio, av, input)
     }
 
     /// Whether both have the same RAM and host-owned saves.
@@ -84,16 +89,14 @@ pub(super) fn picture(
     session: NativeSession<Core>,
     script: &[Frame],
 ) -> Result<Vec<u8>, CoreError> {
-    let mut machine = Machine {
-        session,
-        output: Output::default(),
-    };
+    let mut machine = Machine::new(session);
     for pad in script {
         machine.step(*pad)?;
     }
-    let [width, height] = machine.output.size.get();
+    let Image { pixels, size } = machine.video.into_inner();
+    let [width, height] = size;
     let mut image = format!("P6 {width} {height} 255\n").into_bytes();
-    for [b, g, r, _] in machine.output.pixels.get_mut().as_chunks().0 {
+    for [b, g, r, _] in pixels.as_chunks().0 {
         image.extend([r, g, b]);
     }
     Ok(image)
@@ -101,16 +104,17 @@ pub(super) fn picture(
 
 /// Pixels of the stock picture that are not the first subpixel of the
 /// enhanced one, or every pixel if the shapes are unrelated.
-fn differing(stock: &Output, enhanced: &Output) -> usize {
-    let [w, h] = stock.size.get();
-    let [width, height] = enhanced.size.get();
+fn differing(stock: &Image, enhanced: &Image) -> usize {
+    let [w, h] = stock.size;
+    let [width, height] = enhanced.size;
     let scale = width / w.max(1);
     if [w * scale, h * scale] != [width, height] {
         return w * h;
     }
-    let stock = stock.pixels.borrow();
-    let enhanced = enhanced.pixels.borrow();
-    let (stock, enhanced) = (stock.as_chunks::<4>().0, enhanced.as_chunks::<4>().0);
+    let (stock, enhanced) = (
+        stock.pixels.as_chunks::<4>().0,
+        enhanced.pixels.as_chunks::<4>().0,
+    );
     (0..h)
         .map(|y| {
             let row = &enhanced[y * scale * width..][..width];
@@ -124,6 +128,14 @@ fn differing(stock: &Output, enhanced: &Output) -> usize {
         .sum()
 }
 
+/// The baseline must be independent of the GPU renderer, which is the default.
+pub(super) fn require_software(baseline_wants_gpu: bool) -> Result<(), CoreError> {
+    if baseline_wants_gpu {
+        return Err("the baseline would use the GPU: add retroflux_psx_renderer=software".into());
+    }
+    Ok(())
+}
+
 /// Replay a stock (or otherwise simpler) and an enhanced machine side by side.
 /// Pictures of equal size are compared in full. Any difference in audio, RAM,
 /// saves or save states is an error. Picture differences are counted, since
@@ -133,15 +145,13 @@ pub(super) fn compare(
     enhanced: NativeSession<Core>,
     script: &[Frame],
 ) -> Result<Value, CoreError> {
-    let [mut a, mut b] = [stock, enhanced].map(|session| Machine {
-        session,
-        output: Output::default(),
-    });
+    require_software(stock.wants_hardware())?;
+    let [mut a, mut b] = [stock, enhanced].map(Machine::new);
     let (mut frames, mut pixels, mut first, mut worst) = (0, 0, None, (0, 0));
     for (i, pad) in script.iter().enumerate() {
         a.step(*pad)?;
         b.step(*pad)?;
-        if a.output.audio != b.output.audio {
+        if a.audio != b.audio {
             return Err(format!("audio differs at frame {}", i + 1).into());
         }
         if !a.remembers(&b) {
@@ -150,7 +160,7 @@ pub(super) fn compare(
         if ((i + 1) % STATE_INTERVAL == 0 || i + 1 == script.len()) && a.state()? != b.state()? {
             return Err(format!("console state differs at frame {}", i + 1).into());
         }
-        let count = differing(&a.output, &b.output);
+        let count = differing(a.video.inner(), b.video.inner());
         if count != 0 {
             frames += 1;
             pixels += count;

@@ -128,10 +128,11 @@ impl Gpu {
         };
         let target = Target {
             drawing: &self.drawing,
-            skip: skip.filter(|_| !enhanced.deinterlace),
+            skip: skip.filter(|_| !enhanced.settings.deinterlace),
             shift: enhanced.shift(),
             // Mapping one half of a quad differently would tear its texture.
-            perspective: enhanced.geometry == Geometry::Perspective && enhanced.vertices.whole,
+            perspective: enhanced.settings.geometry == Geometry::Perspective
+                && enhanced.vertices.whole,
         };
         if let Some(prim) = resolve(&target) {
             let source = Source {

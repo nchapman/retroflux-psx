@@ -18,6 +18,9 @@ use crate::precision::Tag;
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
 use enhanced::Enhanced;
+pub(crate) use enhanced::Picture;
+#[cfg(feature = "hardware")]
+pub(crate) use enhanced::vulkan::Vulkan;
 pub(crate) use enhanced::{Geometry, MAX_SOFTWARE_SHIFT, Settings};
 use transfer::Cursor;
 
@@ -107,9 +110,11 @@ impl Gpu {
         self.enhanced.as_mut().unwrap().pixel(x, y)
     }
 
-    /// Enhanced picture dimensions relative to the console's.
+    /// Largest dimensions of the enhanced picture relative to the console's.
+    /// The host asks before it lends a GPU, so this does not shrink if there
+    /// turns out to be none.
     pub fn video_scale(&self) -> u32 {
-        self.enhanced.as_ref().map_or(1, |e| 1 << e.shift())
+        self.enhanced.as_ref().map_or(1, |e| 1 << e.settings.shift)
     }
 
     /// The next `words` queued words are leaving the FIFO.

@@ -224,7 +224,6 @@ fn join(threads: impl Iterator<Item = Thread>) {
 
 pub(super) struct Lanes {
     pub shift: u32,
-    #[cfg(test)]
     shared: Arc<Shared>,
     workers: Workers,
     batch: Batch,
@@ -249,15 +248,15 @@ pub(super) fn default_threads() -> usize {
 
 impl Lanes {
     /// Without threads, or if there cannot be any, the caller does the work.
-    pub fn new(shift: u32, woven: &Woven, threads: usize) -> Self {
-        let mut shared = Self::shared(shift, woven, threads.max(1));
+    pub fn new(shift: u32, threads: usize) -> Self {
+        let mut shared = Self::shared(shift, threads.max(1));
         let threaded = if threads > 0 {
             Self::spawn(&shared)
         } else {
             None
         };
         let workers = threaded.unwrap_or_else(|| {
-            shared = Self::shared(shift, woven, 1);
+            shared = Self::shared(shift, 1);
             Workers::Inline(Lane {
                 index: 0,
                 copied: Vec::new(),
@@ -266,7 +265,6 @@ impl Lanes {
         });
         Self {
             shift,
-            #[cfg(test)]
             shared,
             workers,
             batch: Batch::default(),
@@ -279,14 +277,14 @@ impl Lanes {
         }
     }
 
-    fn shared(shift: u32, woven: &Woven, lanes: usize) -> Arc<Shared> {
+    fn shared(shift: u32, lanes: usize) -> Arc<Shared> {
         let surface = |lane| RwLock::new(Software::new(shift, lane, lanes));
         Arc::new(Shared {
             vram: std::iter::repeat_with(AtomicU16::default)
                 .take(1024 * 512)
                 .collect(),
             surfaces: (0..lanes).map(surface).collect(),
-            woven: woven.clone(),
+            woven: Woven::new(shift),
             gate: Gate {
                 lanes,
                 state: Mutex::default(),
@@ -328,6 +326,11 @@ impl Lanes {
             });
         }
         Some(Workers::Threads(threads))
+    }
+
+    /// The picture, which is complete after [`Self::finish`].
+    pub fn woven(&self) -> &Woven {
+        &self.shared.woven
     }
 
     /// Native pixels are about to change, or have.
@@ -506,7 +509,7 @@ mod tests {
     use super::*;
 
     fn reports_failure(lane: usize, others_wait: bool) -> bool {
-        let mut lanes = Lanes::new(1, &Woven::new(1), 3);
+        let mut lanes = Lanes::new(1, 3);
         lanes.push(Op::Fail(lane), 0);
         if others_wait {
             lanes.meet();

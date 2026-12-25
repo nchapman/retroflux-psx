@@ -1,6 +1,12 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
 use super::Gpu;
-use super::enhanced::{Enhanced, Line, LineSource, Settings, Vertices};
+#[cfg(feature = "hardware")]
+use super::enhanced::vulkan::Vulkan;
+use super::enhanced::{Enhanced, Line, LineSource, Picture, Settings, Vertices};
+#[cfg(feature = "hardware")]
+use retroflux_graphics::vulkan::VkContext;
+#[cfg(feature = "hardware")]
+use retroflux_sdk::{Generation, GraphicsError};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const CLOCK_RATIO: u32 = 103_896;
@@ -186,36 +192,65 @@ impl Gpu {
         self.rebuild_enhanced();
     }
 
-    // Show this frame at native resolution and the next ones from software.
-    #[cold]
-    fn give_up_hardware(&mut self) {
-        if let Some(e) = &mut self.enhanced {
-            e.give_up_hardware();
-        }
-        self.rebuild_enhanced();
+    /// Whether the settings ask for a GPU, even if there is none so far.
+    pub(crate) fn wants_hardware(&self) -> bool {
+        self.enhanced.as_ref().is_some_and(|e| e.settings.hardware)
     }
 
     /// Whether a GPU draws the enhanced picture.
-    #[cfg(all(test, feature = "hardware"))]
-    pub fn hardware_rendering(&self) -> bool {
+    pub(crate) fn has_hardware(&self) -> bool {
         self.enhanced.as_ref().is_some_and(|e| e.hardware())
+    }
+
+    /// Whether the picture is smaller than the player chose.
+    pub(crate) fn reduced(&self) -> bool {
+        let enhanced = self.enhanced.as_ref();
+        enhanced.is_some_and(|e| e.settings.limited || e.shift() < e.settings.shift)
+    }
+
+    #[cfg(feature = "hardware")]
+    pub(crate) fn renderer(&self) -> Option<Generation> {
+        self.enhanced.as_ref()?.renderer()
+    }
+
+    /// Have this renderer draw what the enhanced picture needs. If it is new,
+    /// it starts over from the console's state, or leaves drawing to software
+    /// if the GPU cannot do it.
+    #[cfg(feature = "hardware")]
+    pub(crate) fn draw_on(
+        &mut self,
+        renderer: &mut Vulkan,
+        context: &VkContext,
+    ) -> std::result::Result<(), GraphicsError> {
+        while let Some(e) = &mut self.enhanced {
+            if e.renderer() != Some(renderer.id()) {
+                let shift = renderer.open(context, e.settings.shift)?;
+                if e.attach(renderer.id(), shift) {
+                    self.rebuild_enhanced();
+                }
+            } else if e.submit(renderer, context)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn rebuild_enhanced(&mut self) {
         if let Some(e) = &mut self.enhanced {
             let s = &self.scan;
-            e.restore(&self.vram, &s.pixels, (&s.published, s.published_width));
+            let published = (&s.published[..], s.crop_origin(), s.published_width);
+            e.restore(&self.vram, &s.pixels, published);
             e.vertices = Vertices::new(self.fifo.len());
         }
     }
 
     /// Last complete enhanced picture, or [`Self::frame`] without one.
-    pub fn enhanced_frame(&self) -> (&[u32], usize, usize) {
-        let Some(e) = &self.enhanced else {
-            return self.frame();
-        };
-        let (pixels, width) = e.frame();
-        (pixels, width, pixels.len() / width.max(1))
+    pub(crate) fn picture(&self) -> Picture<'_> {
+        let enhanced = self.enhanced.as_ref().and_then(|e| e.picture());
+        enhanced.unwrap_or_else(|| {
+            let (pixels, width, height) = self.frame();
+            Picture::Pixels(pixels, width, height)
+        })
     }
 
     // rhi_intf_set_display_mode suppresses timing changes for the first
@@ -434,7 +469,7 @@ impl Gpu {
             if let LineSource::Vram { y, .. } = line.source {
                 e.adopt_row(&self.vram, y);
             }
-            if e.deinterlace && s.interlace {
+            if e.settings.deinterlace && s.interlace {
                 let other_row = high.then_some(((d.y + (y ^ 1)) & 511) as usize);
                 e.scan_pair(line, other_row, native);
             } else {
@@ -478,13 +513,6 @@ impl Gpu {
             }
             s.count = s.count.wrapping_add(1);
             s.started = false;
-            if self
-                .enhanced
-                .as_ref()
-                .is_some_and(|e| e.failure().is_some())
-            {
-                self.give_up_hardware();
-            }
         }
     }
 

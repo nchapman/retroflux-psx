@@ -1,30 +1,26 @@
-//! GPU renderer for resolved draws. It produces software.rs's exact pixels.
+//! Records resolved draws for a GPU, which produces software.rs's exact pixels.
 //!
-//! Draws are recorded and sorted into tiles here, then replayed by a compute
+//! Draws are sorted into tiles here, then vulkan.rs replays them with a compute
 //! shader. A batch ends where a later command needs something that it would
 //! overwrite: a texture whose native VRAM has changed, or scaled pixels that
-//! are to be copied or displayed. The console never waits for any of this;
-//! only the finished picture is read back, once per presented frame.
+//! are to be copied or displayed. Nothing here needs a device or waits for one.
 use super::cells::{Cells, texture_cells};
 use super::prim::{Prim, TILE};
-use super::{Copy, Rect, Source, Woven, unwrap};
+use super::{Copy, Line, LineSource, MAX_ROWS, Rect, Shot, Source, unwrap};
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant};
-use wgpu::BufferUsages as Usage;
 
 const MAX_PRIMS: usize = 4096;
-const MAX_LINKS: usize = 1 << 17;
+pub(super) const MAX_LINKS: usize = 1 << 17;
 const MAX_PALETTE_WORDS: usize = 1 << 16;
-// Give the GPU work while the console is still drawing.
-const EAGER_LINKS: usize = 1 << 14;
-// Both fields of the widest mode, plus lines after its presentation, so that
-// a frame needs only one wait for the GPU.
-const SCREEN_PIXELS: usize = 700 * 512;
+// Native pixels that the copies of a batch keep, unless one needs more.
+const MAX_SCRATCH: usize = 256 * 256;
+// Batches to reuse the memory of.
+const MAX_SPARE: usize = 64;
+/// And how many bytes, which a few unusual frames could otherwise exhaust.
+const MAX_SPARE_ROOM: usize = 16 << 20;
+// Enough for the whole display.
 const MAX_LINES: usize = 512;
 const NONE: u32 = u32::MAX;
-const TIMEOUT: Duration = Duration::from_secs(10);
 
 // Keep in step with hardware.wgsl.
 mod kind {
@@ -32,6 +28,13 @@ mod kind {
     pub const TEXTURED: u32 = 1;
     pub const SEED: u32 = 2;
     pub const COPY: u32 = 3;
+}
+
+/// Sources of displayed lines.
+mod show {
+    pub const BLANK: u32 = 0;
+    pub const VRAM: u32 = 1;
+    pub const VIDEO: u32 = 2;
 }
 
 mod flag {
@@ -52,8 +55,11 @@ mod flag {
 }
 
 /// Bounds, edges, flags, mode, window, palette, attributes, slopes, limits.
-type Record = [u32; 36];
-type Link = [u32; 8];
+pub(super) type Record = [u32; 36];
+pub(super) type Link = [u32; 8];
+/// Source, its x and y or offset in the video, row of the picture, width,
+/// visible columns, all in native pixels.
+pub(super) type Shown = [u32; 8];
 
 const EDGES: usize = 4;
 const FLAGS: usize = 10;
@@ -146,18 +152,19 @@ fn encode(prim: &Prim, palette: u32) -> Record {
     r
 }
 
-/// Work for one submission: copies and scanout of the surface as it is,
-/// then draws on top.
-struct Batch {
-    prims: Vec<Record>,
-    links: Vec<Link>,
+/// Copies and display of the surface as it is, then draws on top. The GPU can
+/// do the work of each of these two steps in any order.
+pub(super) struct Batch {
+    pub prims: Vec<Record>,
+    pub links: Vec<Link>,
     /// Tile number and first link.
-    tiles: Vec<[u32; 2]>,
+    pub tiles: Vec<[u32; 2]>,
     /// Last link of each entry in `tiles`.
     tails: Vec<u32>,
-    /// Entry in `tiles` of every tile of the surface.
+    /// Entry in `tiles` of every tile of the surface. Only the batch that
+    /// is being recorded has these.
     slots: Vec<u32>,
-    palettes: Vec<u32>,
+    pub palettes: Vec<u32>,
     palette: Range<usize>,
     /// Native VRAM that draws read, and native area of what they write in
     /// even and odd rows. An interlaced display shows one parity while the
@@ -165,19 +172,28 @@ struct Batch {
     reads: Cells,
     writes: [Cells; 2],
     /// Lines that copies read: native x and y, scratch offset, scaled width.
-    kept: Vec<[u32; 4]>,
-    scratch: usize,
-    lines: Vec<[u32; 4]>,
+    pub kept: Vec<[u32; 4]>,
+    pub scratch: usize,
+    /// Displayed lines, at most one for each row of the picture.
+    pub lines: Vec<Shown>,
+    shown: [bool; MAX_ROWS],
+    /// 24-bit pixels that lines show.
+    pub video: Vec<u32>,
+    /// Native VRAM to update before drawing: which cells, where each band of
+    /// them is in `native`, and that.
+    updates: Cells,
+    bands: [usize; 32],
+    pub native: Vec<u16>,
 }
 
 impl Batch {
-    fn new(shift: u32) -> Self {
+    fn new(slots: Vec<u32>) -> Self {
         Self {
             prims: Vec::new(),
             links: Vec::new(),
             tiles: Vec::new(),
             tails: Vec::new(),
-            slots: vec![NONE; ((1024 * 512) << (2 * shift)) / (TILE * TILE) as usize],
+            slots,
             palettes: Vec::new(),
             palette: 0..0,
             reads: Cells::default(),
@@ -185,17 +201,41 @@ impl Batch {
             kept: Vec::new(),
             scratch: 0,
             lines: Vec::new(),
+            shown: [false; MAX_ROWS],
+            video: Vec::new(),
+            updates: Cells::default(),
+            bands: [0; 32],
+            native: Vec::new(),
         }
+    }
+
+    fn unused_slots(shift: u32) -> Vec<u32> {
+        vec![NONE; ((1024 * 512) << (2 * shift)) / (TILE * TILE) as usize]
     }
 
     fn is_empty(&self) -> bool {
         self.prims.is_empty() && self.kept.is_empty() && self.lines.is_empty()
     }
 
-    fn clear(&mut self) {
-        for [tile, _] in self.tiles.drain(..) {
-            self.slots[tile as usize] = NONE;
+    /// Bytes that it holds on to when cleared.
+    fn room(&self) -> usize {
+        fn size<T>(elements: &Vec<T>) -> usize {
+            elements.capacity() * size_of::<T>()
         }
+        size(&self.prims)
+            + size(&self.links)
+            + size(&self.tiles)
+            + size(&self.tails)
+            + size(&self.palettes)
+            + size(&self.kept)
+            + size(&self.lines)
+            + size(&self.video)
+            + size(&self.native)
+    }
+
+    fn clear(&mut self) {
+        self.release_slots();
+        self.tiles.clear();
         self.prims.clear();
         self.links.clear();
         self.tails.clear();
@@ -206,6 +246,52 @@ impl Batch {
         self.kept.clear();
         self.scratch = 0;
         self.lines.clear();
+        self.shown.fill(false);
+        self.video.clear();
+        self.updates = Cells::default();
+        self.native.clear();
+    }
+
+    fn release_slots(&mut self) {
+        if !self.slots.is_empty() {
+            for &[tile, _] in &self.tiles {
+                self.slots[tile as usize] = NONE;
+            }
+        }
+    }
+
+    /// Snapshot these cells of a band of native VRAM. Draws that are already
+    /// in this batch must not read them, unless they have not changed.
+    fn update(&mut self, band: usize, mask: u64, pixels: &[u16; BAND]) {
+        if self.updates.0[band] == 0 {
+            self.bands[band] = self.native.len();
+            self.native.extend_from_slice(pixels);
+        } else {
+            let copy = &mut self.native[self.bands[band]..][..BAND];
+            for run in runs(mask) {
+                for row in 0..16 {
+                    let at = row * 1024 + run.start..row * 1024 + run.end;
+                    copy[at.clone()].copy_from_slice(&pixels[at]);
+                }
+            }
+        }
+        self.updates.0[band] |= mask;
+    }
+
+    /// Updates of native VRAM as offsets in `native` and VRAM, and lengths.
+    /// They do not overlap.
+    pub fn regions(&self) -> impl Iterator<Item = [usize; 3]> + '_ {
+        let bands = self.updates.0.iter().zip(self.bands).enumerate();
+        bands.flat_map(|(band, (&mask, from))| {
+            let whole = (mask == u64::MAX).then_some([from, band * BAND, BAND]);
+            let parts = runs(if whole.is_some() { 0 } else { mask }).flat_map(move |run| {
+                (0..16).map(move |row| {
+                    let at = row * 1024 + run.start;
+                    [from + at, band * BAND + at, run.len()]
+                })
+            });
+            whole.into_iter().chain(parts)
+        })
     }
 
     /// Entry number of the first color.
@@ -279,6 +365,22 @@ impl Batch {
     }
 }
 
+/// Pixels in 16 rows of native VRAM.
+const BAND: usize = 16 * 1024;
+
+/// Columns of pixels that these cells of a band cover.
+fn runs(mut mask: u64) -> impl Iterator<Item = Range<usize>> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let start = mask.trailing_zeros();
+        let length = (mask >> start).trailing_ones();
+        mask &= !((u64::MAX >> (64 - length)) << start);
+        Some(16 * start as usize..16 * (start + length) as usize)
+    })
+}
+
 /// Edge functions at a tile's corner and whether the whole tile is inside,
 /// or nothing if all of it is outside.
 fn tile_edges(prim: &Prim, x: i32, y: i32) -> Option<([i32; 3], bool)> {
@@ -298,40 +400,56 @@ fn tile_edges(prim: &Prim, x: i32, y: i32) -> Option<([i32; 3], bool)> {
     Some((values, inside))
 }
 
-/// Part of the woven surface that the GPU has yet to deliver.
-struct Pending {
-    y: usize,
-    columns: Range<usize>,
-    offset: usize,
-    /// Columns that the display has cleared since.
-    cleared: usize,
-}
-
 pub(super) struct Hardware {
     pub shift: u32,
-    gpu: Gpu,
     batch: Batch,
+    /// Earlier batches. The picture shows no more than the first `ready`.
+    queue: Vec<Batch>,
+    ready: usize,
+    spare: Vec<Batch>,
     /// Native VRAM that has changed since the GPU's copy of it.
     stale: Cells,
-    pending: Vec<Pending>,
-    screen: usize,
+    /// Columns of each row of the picture that the display has cleared and
+    /// that no line has covered since.
+    cleared: [usize; MAX_ROWS],
+    picture: Option<Shot>,
 }
 
 impl Hardware {
-    pub fn new(shift: u32) -> Outcome<Self> {
-        Ok(Self {
+    /// Record for a renderer that has nothing so far. [`Self::discard`]'s
+    /// conditions apply.
+    pub fn new(shift: u32) -> Self {
+        Self {
             shift,
-            gpu: guard(|| Gpu::new(shift))?,
-            batch: Batch::new(shift),
+            batch: Batch::new(Batch::unused_slots(shift)),
+            queue: Vec::new(),
+            ready: 0,
+            spare: Vec::new(),
             stale: Cells::ALL,
-            pending: Vec::new(),
-            screen: 0,
-        })
+            cleared: [0; MAX_ROWS],
+            picture: None,
+        }
     }
 
-    /// The first thing that went wrong. Every picture since is unusable.
-    pub fn failure(&self) -> Option<&str> {
-        self.gpu.failed.get().map(String::as_str)
+    /// What the picture needs, in order. Draw it, then call [`Self::drawn`].
+    pub fn ready(&self) -> &[Batch] {
+        &self.queue[..self.ready]
+    }
+
+    #[cfg(test)]
+    pub fn complete(&mut self) {
+        self.flush();
+        self.ready = self.queue.len();
+    }
+
+    pub fn drawn(&mut self) {
+        for mut batch in self.queue.drain(..std::mem::take(&mut self.ready)) {
+            let room: usize = self.spare.iter().map(Batch::room).sum();
+            if self.spare.len() < MAX_SPARE && room + batch.room() <= MAX_SPARE_ROOM {
+                batch.clear();
+                self.spare.push(batch);
+            }
+        }
     }
 
     /// Native pixels are about to change, or have.
@@ -339,11 +457,14 @@ impl Hardware {
         self.stale.insert(Cells::new(rect));
     }
 
-    /// Forget all work in progress. The whole surface must be seeded next.
+    /// Forget all work in progress. The whole surface must be seeded and all
+    /// of its picture shown next.
     pub fn discard(&mut self) {
         self.batch.clear();
-        self.pending.clear();
-        self.screen = 0;
+        self.ready = self.queue.len();
+        self.drawn();
+        self.cleared.fill(0);
+        self.picture = None;
         self.stale = Cells::ALL;
     }
 
@@ -383,10 +504,9 @@ impl Hardware {
             || self.batch.prims.len() + 4 > MAX_PRIMS
             || self.batch.links.len() > MAX_LINKS / 2
             || self.batch.kept.len() + h as usize > MAX_LINES
-            || self.batch.scratch + area > self.gpu.scratch_pixels()
+            || (self.batch.scratch != 0 && self.batch.scratch + area > MAX_SCRATCH << (2 * shift))
         {
             self.flush();
-            self.gpu.reserve_scratch(area);
         }
         let base = self.batch.scratch;
         self.batch.scratch += area;
@@ -418,74 +538,79 @@ impl Hardware {
         }
     }
 
-    /// Display a line's visible columns from the surface as it is now.
-    pub fn scan(&mut self, y: usize, columns: Range<usize>, [vx, vy]: [usize; 2], woven: &Woven) {
-        let shift = self.shift;
-        let width = columns.len() << shift;
-        let area = width << shift;
-        self.supersede(y);
-        if area == 0 {
-            return;
+    /// Display a line from the surface as it is now.
+    pub fn show(&mut self, line: &Line, native: &[u32]) {
+        self.blank(line.y, line.width);
+        let mut visible = line.visible.clone();
+        let (source, x, y) = match line.source {
+            LineSource::Vram { x, y } if !visible.is_empty() => {
+                let area = [x as i32, y as i32, visible.len() as i32, 1];
+                if Cells::new(area).overlaps(self.batch.writes[y & 1]) {
+                    self.flush();
+                }
+                (show::VRAM, x, y)
+            }
+            LineSource::Video => (show::VIDEO, 0, 0),
+            _ => {
+                visible = 0..0;
+                (show::BLANK, 0, 0)
+            }
+        };
+        let to = [line.y, line.width, visible.start, visible.end].map(|v| v as u32);
+        self.reserve_row(line.y);
+        let mut from = [x, y].map(|v| v as u32);
+        if source == show::VIDEO {
+            from[0] = self.batch.video.len() as u32;
+            self.batch.video.extend_from_slice(&native[visible]);
         }
-        let source = [vx as i32, vy as i32, columns.len() as i32, 1];
-        if self.screen + area > SCREEN_PIXELS << (2 * shift) {
-            self.collect(woven);
+        self.push_line(source, from, to);
+    }
+
+    /// The display clears these columns, but its next line may cover them.
+    pub fn clear(&mut self, rows: usize, columns: usize) {
+        for cleared in &mut self.cleared[..rows] {
+            *cleared = columns.max(*cleared);
         }
-        if Cells::new(source).overlaps(self.batch.writes[vy & 1])
-            || self.batch.lines.len() == MAX_LINES
-        {
+    }
+
+    /// Carry out what the display has cleared in a row, unless it is covered.
+    fn blank(&mut self, y: usize, covered: usize) {
+        let width = std::mem::take(&mut self.cleared[y]);
+        if width > covered {
+            self.reserve_row(y);
+            self.push_line(show::BLANK, [0; 2], [y as u32, width as u32, 0, 0]);
+        }
+    }
+
+    /// The lines of a batch are drawn at once.
+    fn reserve_row(&mut self, y: usize) {
+        if self.batch.shown[y] || self.batch.lines.len() == MAX_LINES {
             self.flush();
         }
+        self.batch.shown[y] = true;
+    }
+
+    fn push_line(&mut self, source: u32, [x, y]: [u32; 2], [row, width, start, end]: [u32; 4]) {
         self.batch
             .lines
-            .push([vx, vy, self.screen, width].map(|v| v as u32));
-        self.pending.push(Pending {
-            y,
-            columns: columns.start << shift..columns.end << shift,
-            offset: self.screen,
-            cleared: 0,
-        });
-        self.screen += area;
+            .push([source, x, y, row, width, start, end, 0]);
     }
 
-    /// Something else now fills a line that may still be pending.
-    pub fn supersede(&mut self, y: usize) {
-        self.pending.retain(|p| p.y != y);
-    }
-
-    pub fn clear(&mut self, rows: usize, columns: usize) {
-        for p in self.pending.iter_mut().filter(|p| p.y < rows) {
-            p.cleared = p.cleared.max(columns << self.shift);
+    /// Hand this part of the picture to the frontend.
+    pub fn publish(&mut self, x: usize, width: usize, height: usize) {
+        for y in 0..height {
+            self.blank(y, 0);
         }
-    }
-
-    /// Wait for all displayed lines and put them where they belong.
-    pub fn collect(&mut self, woven: &Woven) {
         self.flush();
-        let words = std::mem::take(&mut self.screen);
-        let shift = self.shift;
-        let stride = super::STRIDE << shift;
-        let pending = std::mem::take(&mut self.pending);
-        if words == 0 || pending.is_empty() || self.failure().is_some() {
-            return;
-        }
-        let gpu = &self.gpu;
-        let result = guard(|| {
-            gpu.read([&gpu.screen, &gpu.staging], words, |pixels| {
-                for p in &pending {
-                    let width = p.columns.len();
-                    let mut rows = woven.row(p.y);
-                    for (sub, row) in rows.chunks_exact_mut(stride).enumerate() {
-                        row[p.columns.clone()]
-                            .copy_from_slice(&pixels[p.offset + sub * width..][..width]);
-                        row[..p.cleared].fill(0);
-                    }
-                }
-            })
+        self.ready = self.queue.len();
+        self.picture = (width != 0 && height != 0).then(|| {
+            let [x, width, height] = [x, width, height].map(|v| v << self.shift);
+            Shot { x, width, height }
         });
-        if let Err(e) = result {
-            self.gpu.fail(e.to_string());
-        }
+    }
+
+    pub fn picture(&self) -> Option<Shot> {
+        self.picture
     }
 
     fn fits(&self, [x0, y0, x1, y1]: [i32; 4]) -> bool {
@@ -496,7 +621,7 @@ impl Hardware {
     }
 
     fn reserve(&mut self, bounds: [i32; 4]) {
-        if self.batch.links.len() >= EAGER_LINKS || !self.fits(bounds) {
+        if !self.fits(bounds) {
             self.flush();
         }
     }
@@ -522,19 +647,13 @@ impl Hardware {
                 self.flush();
             }
             for (band, &mask) in needed.0.iter().enumerate().filter(|(_, mask)| **mask != 0) {
-                let pixels = &vram[band * 16 * 1024..][..16 * 1024];
-                if self.stale.0[band] & self.batch.reads.0[band] == 0 {
-                    self.gpu.update_native(band * 16 * 1024, pixels);
-                    self.stale.0[band] = 0;
-                    continue;
-                }
-                for column in (0..64).filter(|c| mask & (1 << c) != 0) {
-                    for row in 0..16 {
-                        let at = row * 1024 + column * 16;
-                        self.gpu
-                            .update_native(band * 16 * 1024 + at, &pixels[at..at + 16]);
-                    }
-                }
+                // One large update is cheaper than many small ones.
+                let mask = if self.stale.0[band] & self.batch.reads.0[band] == 0 {
+                    u64::MAX
+                } else {
+                    mask
+                };
+                self.batch.update(band, mask, &vram.as_chunks().0[band]);
                 self.stale.0[band] &= !mask;
             }
         }
@@ -542,371 +661,19 @@ impl Hardware {
     }
 
     fn flush(&mut self) {
-        if !self.batch.is_empty() && self.failure().is_none() {
-            let (gpu, batch) = (&self.gpu, &self.batch);
-            if let Err(e) = guard(|| gpu.submit(batch, self.shift)) {
-                gpu.fail(e.to_string());
-            }
+        if self.batch.is_empty() {
+            return self.batch.clear();
         }
-        self.batch.clear();
-    }
-
-    #[cfg(test)]
-    pub fn pixels(&mut self) -> Vec<u16> {
-        self.flush();
-        let words = (1024 * 512) << (2 * self.shift);
-        let mut out = Vec::new();
-        let staging = staging(&self.gpu.device, words);
-        self.gpu
-            .read([&self.gpu.surface, &staging], words, |pixels| {
-                out.extend(pixels.iter().map(|&p| p as u16));
-            })
-            .unwrap();
-        out
-    }
-
-    /// Take the device away, as a driver reset would.
-    #[cfg(test)]
-    pub fn lose_device(&mut self) {
-        self.gpu.device.destroy();
-    }
-}
-
-type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
-
-/// Run GPU work. wgpu panics on some errors of the driver, such as a device
-/// that is lost during a wait.
-fn guard<T>(work: impl FnOnce() -> Outcome<T>) -> Outcome<T> {
-    // The caller abandons whatever a panic leaves behind.
-    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
-        let text = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied());
-        Err(text.unwrap_or("the graphics driver failed").into())
-    })
-}
-
-/// Only what the renderer uses at this scale, because small GPUs offer less
-/// than the defaults.
-fn limits(shift: u32) -> wgpu::Limits {
-    let surface = (4 * 1024 * 512) << (2 * shift);
-    let links = MAX_LINKS * size_of::<Link>();
-    let largest = surface.max(links) as u64;
-    wgpu::Limits {
-        max_storage_buffers_per_shader_stage: 7,
-        max_storage_buffer_binding_size: largest,
-        max_buffer_size: largest,
-        ..wgpu::Limits::downlevel_defaults()
-    }
-}
-
-/// Copies lines out of the surface.
-struct Reader {
-    pipeline: wgpu::ComputePipeline,
-    lines: wgpu::Buffer,
-    groups: [wgpu::BindGroup; 2],
-}
-
-impl Reader {
-    fn new(
-        device: &wgpu::Device,
-        pipeline: wgpu::ComputePipeline,
-        surface: &wgpu::Buffer,
-        out: &wgpu::Buffer,
-    ) -> Self {
-        let lines = storage(device, MAX_LINES * 4, Usage::COPY_DST);
-        let groups = [
-            bind(device, &pipeline, 0, &[surface]),
-            bind(device, &pipeline, 1, &[&lines, out]),
-        ];
-        Self {
-            pipeline,
-            lines,
-            groups,
-        }
-    }
-
-    fn redirect(&mut self, device: &wgpu::Device, out: &wgpu::Buffer) {
-        self.groups[1] = bind(device, &self.pipeline, 1, &[&self.lines, out]);
-    }
-}
-
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    draw: wgpu::ComputePipeline,
-    scan: Reader,
-    keep: Reader,
-    surface: wgpu::Buffer,
-    vram: wgpu::Buffer,
-    prims: wgpu::Buffer,
-    links: wgpu::Buffer,
-    tiles: wgpu::Buffer,
-    palettes: wgpu::Buffer,
-    scratch: wgpu::Buffer,
-    screen: wgpu::Buffer,
-    /// Where the CPU reads `screen`.
-    staging: wgpu::Buffer,
-    draw_group: wgpu::BindGroup,
-    /// The first error. Nothing after it can be trusted.
-    failed: Arc<OnceLock<String>>,
-}
-
-fn storage(device: &wgpu::Device, words: usize, usage: Usage) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 4 * words as u64,
-        usage: Usage::STORAGE | usage,
-        mapped_at_creation: false,
-    })
-}
-
-fn staging(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 4 * words as u64,
-        usage: Usage::MAP_READ | Usage::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-fn bind(
-    device: &wgpu::Device,
-    pipeline: &wgpu::ComputePipeline,
-    group: u32,
-    buffers: &[&wgpu::Buffer],
-) -> wgpu::BindGroup {
-    let entries: Vec<_> = (0..)
-        .zip(buffers)
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        })
-        .collect();
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: None,
-        layout: &pipeline.get_bind_group_layout(group),
-        entries: &entries,
-    })
-}
-
-fn pipeline(
-    device: &wgpu::Device,
-    module: &wgpu::ShaderModule,
-    entry: &str,
-    shift: u32,
-) -> wgpu::ComputePipeline {
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: None,
-        module,
-        entry_point: Some(entry),
-        compilation_options: wgpu::PipelineCompilationOptions {
-            constants: &[("SHIFT", f64::from(shift))],
-            ..Default::default()
-        },
-        cache: None,
-    })
-}
-
-/// The queue waits for the GPU without a limit when it is dropped, and aborts
-/// the process on some errors. Leak it if the GPU has failed.
-impl Drop for Gpu {
-    fn drop(&mut self) {
-        if self.failed.get().is_some() {
-            std::mem::forget((self.device.clone(), self.queue.clone()));
-        }
-    }
-}
-
-impl Gpu {
-    fn new(shift: u32) -> Outcome<Self> {
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        // A GPU that is emulated on the CPU is slower than software.rs.
-        if !matches!(
-            adapter.get_info().device_type,
-            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::DiscreteGpu
-        ) {
-            return Err("no physical GPU".into());
-        }
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                required_limits: limits(shift),
-                ..Default::default()
-            }))?;
-        // By default an error would panic. Mark the renderer as lost instead.
-        let failed = Arc::new(OnceLock::new());
-        let lost = Arc::clone(&failed);
-        device.set_device_lost_callback(move |_, reason| {
-            let _ = lost.set(reason);
-        });
-        let errors = Arc::clone(&failed);
-        device.on_uncaptured_error(Arc::new(move |e| {
-            let _ = errors.set(e.to_string());
-        }));
-        let module = device.create_shader_module(wgpu::include_wgsl!("hardware.wgsl"));
-        let draw = pipeline(&device, &module, "draw", shift);
-        let scan = pipeline(&device, &module, "scan", shift);
-        let keep = pipeline(&device, &module, "keep", shift);
-
-        let pixels = |native: usize| native << (2 * shift);
-        let surface = storage(&device, pixels(1024 * 512), Usage::COPY_SRC);
-        let vram = storage(&device, 1024 * 512 / 2, Usage::COPY_DST);
-        let prims = storage(
-            &device,
-            MAX_PRIMS * size_of::<Record>() / 4,
-            Usage::COPY_DST,
-        );
-        let links = storage(&device, MAX_LINKS * size_of::<Link>() / 4, Usage::COPY_DST);
-        let tiles = storage(&device, pixels(1024), Usage::COPY_DST);
-        let palettes = storage(&device, MAX_PALETTE_WORDS, Usage::COPY_DST);
-        let scratch = storage(&device, pixels(128 * 128), Usage::empty());
-        let screen = storage(&device, pixels(SCREEN_PIXELS), Usage::COPY_SRC);
-        let staging = staging(&device, pixels(SCREEN_PIXELS));
-        let inputs = [&surface, &vram, &prims, &links, &tiles, &palettes, &scratch];
-        let draw_group = bind(&device, &draw, 0, &inputs);
-        let scan = Reader::new(&device, scan, &surface, &screen);
-        let keep = Reader::new(&device, keep, &surface, &scratch);
-        // Creation errors arrive no later than this.
-        device.poll(wgpu::PollType::Poll)?;
-        if let Some(error) = failed.get() {
-            return Err(error.clone().into());
-        }
-        Ok(Self {
-            device,
-            queue,
-            draw,
-            scan,
-            keep,
-            surface,
-            vram,
-            prims,
-            links,
-            tiles,
-            palettes,
-            scratch,
-            screen,
-            staging,
-            draw_group,
-            failed,
-        })
-    }
-
-    fn fail(&self, reason: String) {
-        // Keep the first reason, which explains the others.
-        let _ = self.failed.set(reason);
-    }
-
-    fn scratch_pixels(&self) -> usize {
-        self.scratch.size() as usize / 4
-    }
-
-    fn reserve_scratch(&mut self, pixels: usize) {
-        if pixels <= self.scratch_pixels() {
-            return;
-        }
-        self.scratch = storage(&self.device, pixels.next_power_of_two(), Usage::empty());
-        self.keep.redirect(&self.device, &self.scratch);
-        let inputs = [
-            &self.surface,
-            &self.vram,
-            &self.prims,
-            &self.links,
-            &self.tiles,
-            &self.palettes,
-            &self.scratch,
-        ];
-        self.draw_group = bind(&self.device, &self.draw, 0, &inputs);
-    }
-
-    fn update_native(&self, start: usize, pixels: &[u16]) {
-        self.queue
-            .write_buffer(&self.vram, 2 * start as u64, bytemuck::cast_slice(pixels));
-    }
-
-    fn submit(&self, batch: &Batch, shift: u32) -> Outcome<()> {
-        let mut commands = self.device.create_command_encoder(&Default::default());
-        let write = |buffer, bytes| self.queue.write_buffer(buffer, 0, bytes);
-        let mut pass = commands.begin_compute_pass(&Default::default());
-        for (reader, lines) in [(&self.keep, &batch.kept), (&self.scan, &batch.lines)] {
-            if let Some(width) = lines.iter().map(|line| line[3]).max() {
-                write(&reader.lines, bytemuck::cast_slice(lines));
-                pass.set_pipeline(&reader.pipeline);
-                pass.set_bind_group(0, &reader.groups[0], &[]);
-                pass.set_bind_group(1, &reader.groups[1], &[]);
-                pass.dispatch_workgroups(width.div_ceil(64), (lines.len() as u32) << shift, 1);
-            }
-        }
-        if !batch.tiles.is_empty() {
-            write(&self.prims, bytemuck::cast_slice(&batch.prims));
-            write(&self.links, bytemuck::cast_slice(&batch.links));
-            write(&self.tiles, bytemuck::cast_slice(&batch.tiles));
-            write(&self.palettes, bytemuck::cast_slice(&batch.palettes));
-            pass.set_pipeline(&self.draw);
-            pass.set_bind_group(0, &self.draw_group, &[]);
-            pass.dispatch_workgroups(16, batch.tiles.len() as u32, 1);
-        }
-        drop(pass);
-        self.queue.submit([commands.finish()]);
-        Ok(())
-    }
-
-    /// Wait for the first `words` of a buffer to arrive in another.
-    fn read(
-        &self,
-        [buffer, staging]: [&wgpu::Buffer; 2],
-        words: usize,
-        receive: impl FnOnce(&[u32]),
-    ) -> Outcome<()> {
-        let size = 4 * words as u64;
-        let mut commands = self.device.create_command_encoder(&Default::default());
-        commands.copy_buffer_to_buffer(buffer, 0, staging, 0, size);
-        self.queue.submit([commands.finish()]);
-        let (sender, mapped) = mpsc::channel();
-        staging.map_async(wgpu::MapMode::Read, ..size, move |result| {
-            let _ = sender.send(result);
-        });
-        let start = Instant::now();
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(TIMEOUT),
-        })?;
-        // Another thread may still be delivering the callback.
-        mapped.recv_timeout(TIMEOUT.saturating_sub(start.elapsed()))??;
-        if let Some(error) = self.failed.get() {
-            return Err(error.clone().into());
-        }
-        receive(bytemuck::cast_slice(&staging.get_mapped_range(..size)?));
-        staging.unmap();
-        Ok(())
+        self.batch.release_slots();
+        let mut next = self.spare.pop().unwrap_or_else(|| Batch::new(Vec::new()));
+        next.slots = std::mem::take(&mut self.batch.slots);
+        self.queue.push(std::mem::replace(&mut self.batch, next));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shader_is_valid_without_a_gpu() {
-        use wgpu::naga::{front::wgsl, valid};
-        let source = include_str!("hardware.wgsl");
-        let module =
-            wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        let mut validator =
-            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
-        if let Err(e) = validator.validate(&module) {
-            panic!("{}", e.emit_to_string(source));
-        }
-    }
-
-    #[test]
-    fn a_panic_of_the_driver_becomes_an_error() {
-        let error = guard::<()>(|| panic!("lost {}", 1)).unwrap_err();
-        assert_eq!(error.to_string(), "lost 1");
-        assert_eq!(guard(|| Ok(2)).unwrap(), 2);
-    }
 
     #[test]
     fn cells_cover_wrapped_rectangles() {
@@ -934,7 +701,7 @@ mod tests {
 
     #[test]
     fn tiles_keep_order_and_drop_what_an_opaque_primitive_hides() {
-        let mut batch = Batch::new(0);
+        let mut batch = Batch::new(Batch::unused_slots(0));
         let mut push = |bounds, flags| {
             let prim = Prim::area(bounds);
             let mut record = encode(&prim, 0);
@@ -954,7 +721,7 @@ mod tests {
 
     #[test]
     fn interlaced_draws_write_one_parity_of_rows() {
-        let mut batch = Batch::new(0);
+        let mut batch = Batch::new(Batch::unused_slots(0));
         let prim = Prim {
             skip: Some(1),
             ..Prim::area([0, 0, 64, 32])
@@ -963,9 +730,76 @@ mod tests {
         assert!(batch.writes == [Cells::new([0, 0, 64, 32]), Cells::default()]);
     }
 
+    fn native(value: u16) -> Vec<u16> {
+        vec![value; 1024 * 512]
+    }
+
+    /// Native VRAM after a batch's updates, from all zeros.
+    fn updated(batch: &Batch) -> Vec<u16> {
+        let mut vram = native(0);
+        for [from, to, length] in batch.regions() {
+            vram[to..to + length].copy_from_slice(&batch.native[from..][..length]);
+        }
+        vram
+    }
+
+    #[test]
+    fn updates_do_not_overlap_and_the_last_one_counts() {
+        let mut batch = Batch::new(Vec::new());
+        let [one, two] = [1, 2].map(native);
+        let band = |vram: &Vec<u16>| vram.as_chunks::<BAND>().0[3];
+        batch.update(3, 0b1101, &band(&one));
+        batch.update(3, 0b0100, &band(&two));
+        assert_eq!(batch.regions().count(), 32);
+        let vram = updated(&batch);
+        let row = &vram[(3 * 16 + 15) * 1024..][..80];
+        for (cell, value) in row.as_chunks::<16>().0.iter().zip([1, 0, 2, 1, 0]) {
+            assert_eq!(cell, &[value; 16]);
+        }
+        batch.update(3, u64::MAX, &band(&two));
+        assert_eq!(batch.regions().collect::<Vec<_>>(), [[0, 3 * BAND, BAND]]);
+        assert!(updated(&batch)[3 * BAND..][..BAND].iter().all(|&p| p == 2));
+    }
+
+    #[test]
+    fn a_draw_keeps_native_pixels_that_change_after_it() {
+        let mut gpu = Hardware::new(0);
+        let rect = [0, 0, 16, 16];
+        gpu.seed(&native(1), rect);
+        gpu.touch(rect);
+        gpu.seed(&native(2), rect);
+        gpu.publish(0, 1, 1);
+        let [first, second] = gpu.ready() else {
+            panic!("expected two batches");
+        };
+        assert_eq!(updated(first)[0], 1);
+        assert_eq!(updated(second)[0], 2);
+    }
+
+    #[test]
+    fn work_after_a_picture_waits_for_the_next() {
+        let mut gpu = Hardware::new(1);
+        gpu.seed(&native(1), [0, 0, 16, 16]);
+        gpu.publish(3, 320, 240);
+        let shot = gpu.picture().unwrap();
+        assert_eq!([shot.x, shot.width, shot.height], [6, 640, 480]);
+        let ready = gpu.ready().len();
+        for _ in 0..3 {
+            gpu.seed(&native(1), [0, 0, 1024, 512]);
+            gpu.flush();
+        }
+        assert_eq!(gpu.ready().len(), ready);
+        gpu.drawn();
+        assert!(gpu.ready().is_empty());
+        gpu.publish(3, 320, 240);
+        assert_eq!(gpu.ready().len(), 3);
+        gpu.discard();
+        assert!(gpu.ready().is_empty() && gpu.picture().is_none());
+    }
+
     #[test]
     fn a_cleared_batch_forgets_its_tiles() {
-        let mut batch = Batch::new(0);
+        let mut batch = Batch::new(Batch::unused_slots(0));
         let prim = Prim::area([0, 0, 64, 32]);
         batch.push(&prim, encode(&prim, 0), 0);
         batch.clear();

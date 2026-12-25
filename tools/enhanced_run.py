@@ -28,8 +28,8 @@ def command(binary, mode, args):
 def check(binary, data, case, args):
     done = subprocess.run(command(binary, 'parity', args), input=compact(dict(data, cases=[case])) + b'\n',
                           capture_output=True, timeout=args.timeout)
-    # A renderer that gives up says so and continues, which would test nothing.
-    if done.returncode or done.stderr:
+    # This includes a hardware renderer that did not get its GPU or its scale.
+    if done.returncode:
         return case, None, done.stderr.decode(errors='replace').strip() or f'exit code {done.returncode}'
     return case, json.loads(done.stdout), None
 
@@ -49,8 +49,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--options', default='retroflux_psx_internal_resolution=2x',
                         help='comma-separated core options, as key=value')
-    parser.add_argument('--against', default='', help='options of the baseline (default: stock). With --exact '
-                        'and the same resolution, such as of another renderer, every pixel must match')
+    parser.add_argument('--against', default='', help='options of the baseline (default: stock), which may not '
+                        'use the GPU. With --exact and the same resolution, such as of another renderer, every pixel must match')
     parser.add_argument('--suite', action='append', choices=['ntsc', 'ntsc-wipeout'])
     parser.add_argument('--case')
     parser.add_argument('--frames', type=int, help='stop after this many frames')

@@ -104,7 +104,7 @@ revision. That revision accepts `chd|cue|bin|m3u` on macOS and Linux, and
 `.info` on each target.
 
 [`libretro/Cargo.toml`](../libretro/Cargo.toml) lists the platforms that include
-the GPU renderer, currently only macOS. The others draw enhanced pictures in
+the GPU renderer: macOS and 64-bit Linux. The others draw enhanced pictures in
 software and offer no renderer option.
 
 ## Public checks
@@ -340,8 +340,18 @@ establishes a gameplay win.
 ## Checking enhanced pictures
 
 `mise run check` covers the software renderer. `mise run test:hardware`
-compares it with the GPU one on this machine. To replay every frozen route
-beside the stock machine, and fail if RAM, audio, saves or states differ:
+compares it with the GPU one on this machine, and needs a Vulkan driver. On
+macOS that is MoltenVK (`brew install molten-vk`). Tests and tools run the GPU
+renderer on the SDK's `OffscreenVideo`, which stands in for a frontend and
+copies pictures back to compare them. An export never does.
+
+After changing `vulkan.rs`, also run them under the Khronos validation layer
+with `validate_sync` and `syncval_shader_accesses_heuristic` on in a
+`vk_layer_settings.txt`. It says nothing if synchronization checks are off, so
+first remove a barrier and see it complain.
+
+To replay every frozen route beside the stock machine, and fail if RAM, audio,
+saves or states differ:
 
 ```sh
 python3 -B tools/enhanced_run.py --exact \
@@ -354,12 +364,18 @@ enhanced picture. To require that both renderers agree on every pixel:
 ```sh
 scaled=retroflux_psx_internal_resolution=2x,retroflux_psx_geometry_correction=textures
 python3 -B tools/enhanced_run.py --exact --features hardware \
-  --against "$scaled" --options "$scaled,retroflux_psx_renderer=hardware"
+  --against "$scaled,retroflux_psx_renderer=software" --options "$scaled"
 ```
 
-These replays fail if the GPU gives up. `profile_run.py --options` times a
-window with enhancements; add `--features hardware` for the GPU. Rates on one machine say little about another, so
-test handheld performance on the device.
+These replays fail without a GPU. `profile_run.py --options` times a window
+with enhancements. With `--features hardware` it times the GPU, and fails
+without one, unless the options choose the software renderer. Each GPU time
+includes waiting for it and copying the picture back, which play avoids. Rates
+on one machine say little about another, so test handheld performance on the
+device.
+
+Neither covers the frontend's side. After changing what the core shares with
+it, play a game in RetroArch at 2× and 8×.
 
 ## Profiling frozen gameplay
 
