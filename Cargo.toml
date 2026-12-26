@@ -2,6 +2,11 @@
 members = ["libretro"]
 resolver = "3"
 
+# A play profile needs one module per crate. See the SDK's docs/pgo.md.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 [workspace.dependencies]
 retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "e82706cbab7a088ec7b9acd411016e72897aaff4" }
 retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "e82706cbab7a088ec7b9acd411016e72897aaff4" }

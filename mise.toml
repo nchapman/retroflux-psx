@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.99.0", components = ["rustfmt", "clippy"] }
+rust = { version = "1.99.0", components = ["rustfmt", "clippy", "llvm-tools"] }
 
 # Bootstrap once, then require an up-to-date, committed lockfile.
 [tasks.lock]
@@ -15,9 +15,19 @@ depends = ["lock"]
 run = "cargo build --locked --workspace"
 
 [tasks."build:export"]
-description = "Build the native core and libretro candidate in target/release"
+description = "Build the libretro core in target/release as releases do, with its play profile"
 depends = ["lock"]
-run = "cargo build --release --locked --workspace"
+run = "sh tools/pgo.sh build"
+
+[tasks."pgo:record"]
+description = "Replay trusted local suites and replace the play profile (libretro/pgo.txt.gz)"
+depends = ["lock"]
+run = "sh tools/pgo.sh record"
+
+[tasks."pgo:check"]
+description = "Fail if the source has changed too much for its play profile"
+depends = ["lock"]
+run = "sh tools/pgo.sh check"
 
 [tasks."bench:suite"]
 description = "Time a frozen suite with Lab (workload v1 lacks required PSX firmware)"
