@@ -1,5 +1,6 @@
 //! Fixed-width continuation records. The enclosing machine versions the layout.
-use super::{Display, Drawing, Gpu, Pending, Scan, Vertex};
+use super::canvas::Cache;
+use super::{Canvas, Display, Drawing, Gpu, Pending, Scan, Vertex, Worker};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const FIFO_WORDS: usize = 16 + 3;
@@ -98,6 +99,7 @@ impl State for Gpu {
         + 4 * u32::SIZE
         + bool::SIZE
         + Drawing::SIZE
+        + Cache::SIZE
         + Display::SIZE
         + Scan::SIZE
         + VRAM_WORDS * u16::SIZE;
@@ -115,9 +117,10 @@ impl State for Gpu {
         w.write(&self.data)?;
         w.write(&self.latch)?;
         w.write(&self.drawing)?;
+        self.canvas.cache.encode(w)?;
         w.write(&self.display)?;
-        w.write(&self.scan)?;
-        for row in self.vram.as_chunks::<1024>().0 {
+        self.scan.encode(&self.canvas, w)?;
+        for row in self.canvas.vram.as_chunks::<1024>().0 {
             w.bytes(row.map(u16::to_le_bytes).as_flattened())?;
         }
         Ok(())
@@ -156,26 +159,42 @@ impl State for Gpu {
                 Kind::Invariant("invalid GPU credit or DMA mode"),
             ));
         }
+        let irq = r.read()?;
+        let data = r.read()?;
+        let latch = r.read()?;
+        let drawing = r.read()?;
+        let cache = Cache::decode(r, &drawing)?;
+        let display = r.read()?;
+        let (scan, pixels, published) = Scan::decode(r)?;
+        let vram = r
+            .bytes(VRAM_WORDS * 2)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let canvas = Canvas {
+            vram,
+            cache,
+            pixels,
+            published,
+            enhanced: None,
+        };
         Ok(Self {
             pending,
             fifo,
             credit,
             dma,
-            irq: r.read()?,
-            data: r.read()?,
-            latch: r.read()?,
-            drawing: r.read()?,
-            display: r.read()?,
-            scan: r.read()?,
-            vram: r
-                .bytes(VRAM_WORDS * 2)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes)
-                .collect(),
-            enhanced: None,
+            irq,
+            data,
+            latch,
+            drawing,
+            display,
+            scan,
+            canvas: canvas.into(),
+            worker: Worker::default(),
+            enhancement: None,
         })
     }
 }

@@ -48,10 +48,13 @@ change the reference pins to make an enhancement pass.
 
 - [x] Render at 2× and 4× in software without changing emulated state.
 - [x] Add PGXP geometry stabilization and perspective-correct textures.
-- [x] Render the same pixels on the GPU, and 8×.
+- [x] Render on the GPU too, and at 8×.
 - [x] Draw on the frontend's Vulkan device and show the image from there.
-- [ ] Measure and tune on handheld devices. So far only one
-  Mac was timed, and Linux ran on one Intel laptop.
+- [x] Draw through OpenGL ES 3.0 too, for handhelds without a Vulkan driver.
+- [x] Time and tune OpenGL ES on small GPUs: a Mali-G31 board and a TrimUI
+  Brick.
+- [ ] Time Vulkan on a handheld. Its shaders run at full precision, since the
+  shader compiler drops `mediump`.
 - [ ] Track more vertices in Tony Hawk and Tekken 3, where most lose precision.
 
 ## Stock acceptance contract

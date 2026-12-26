@@ -96,12 +96,20 @@ impl Options {
     }
 }
 
-/// Lends sessions that ask for one a Vulkan device, like a frontend. It copies
+/// Lends sessions that ask for one a GPU, like a frontend: a Vulkan device, or
+/// an OpenGL ES context if PSX_GPU is `gles`. It copies
 /// their pictures back to memory for the sink.
 type Screen<S> = OffscreenVideo<S>;
 
 fn screen<S>(sink: S) -> Screen<S> {
-    OffscreenVideo::with_api(sink, HardwareApi::Vulkan)
+    let api = match std::env::var("PSX_GPU").as_deref() {
+        #[cfg(target_os = "linux")]
+        Ok("gles") => HardwareApi::OffscreenGles,
+        Err(_) | Ok("vulkan") => HardwareApi::Vulkan,
+        // Measuring another one instead would mislead.
+        Ok(other) => panic!("cannot use {other} here"),
+    };
+    OffscreenVideo::with_api(sink, api)
 }
 
 /// Passes on what a session tells its host, and remembers the last message.
@@ -149,7 +157,7 @@ fn step(
 fn require_choices(asked: bool, opened: bool, heard: Option<&str>) -> Result<(), CoreError> {
     match heard {
         Some(message) => Err(message.into()),
-        None if asked && !opened => Err("the hardware renderer needs a Vulkan device".into()),
+        None if asked && !opened => Err("the hardware renderer needs a GPU".into()),
         None => Ok(()),
     }
 }

@@ -1,8 +1,8 @@
 //! Spreads software.rs over threads.
 //!
 //! Draws are recorded in batches, which every lane replays in order for its
-//! own rows of the surface. The console goes on in the meantime and waits only
-//! for a finished frame. Lanes wait for each other where one needs what the
+//! own rows of the surface. The canvas' thread, or the console if it has none,
+//! goes on in the meantime and waits only for a finished frame. Lanes wait for each other where one needs what the
 //! others have done: before their copy of native VRAM changes, around copies
 //! within the surface, and before a line of the picture is shown again.
 use super::cells::{Cells, texture_cells};
@@ -19,7 +19,7 @@ const MAX_LANES: usize = 4;
 // more than drawing small batches.
 const MAX_OPS: usize = 1024;
 const MAX_AREA: usize = 1 << 16;
-// The console waits rather than get further ahead, which bounds memory.
+// The caller waits rather than get further ahead, which bounds memory.
 const MAX_QUEUED: usize = 16;
 
 #[expect(
@@ -240,10 +240,15 @@ pub(super) struct Lanes {
     shown: [bool; super::MAX_ROWS],
 }
 
-/// Leave a core to the console.
+/// Leave a core to the console and one to its canvas, whose thread issues the
+/// work. Have one lane even where they share cores, since the canvas may stay
+/// with the console, which would then do everything itself.
 pub(super) fn default_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    (cores - 1).min(MAX_LANES)
+    match cores {
+        1 => 0,
+        _ => (cores - 2).clamp(1, MAX_LANES),
+    }
 }
 
 impl Lanes {

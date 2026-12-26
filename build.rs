@@ -1,4 +1,4 @@
-//! Compiles the GPU renderer's shaders, if it is part of the build.
+//! Compiles the GPU renderers' shaders, if they are part of the build.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -8,119 +8,134 @@ fn main() {
 
 #[cfg(feature = "hardware")]
 mod shaders {
-    use naga::ShaderStage::{Compute, Fragment, Vertex};
-    use naga::back::pipeline_constants::process_overrides;
-    use naga::back::spv;
-    use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
+    use naga::ShaderStage::{Fragment, Vertex};
+    use naga::back::{glsl, spv};
+    use naga::compact::{KeepUnused, compact};
+    use naga::proc::BoundsCheckPolicies;
     use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
     use naga::{Module, ShaderStage};
     use std::path::PathBuf;
     use std::{env, fs};
 
-    const SOURCE: &str = "src/gpu/enhanced/hardware.wgsl";
-    const SHIFTS: u32 = 4;
+    const SCENE: &str = "src/gpu/enhanced/scene.glsl";
+    const PRESENT: &str = "src/gpu/enhanced/present.wgsl";
 
-    /// Write a SPIR-V module for each entry point, and for each scale if the
-    /// scale matters to it.
-    pub fn compile() {
-        println!("cargo:rerun-if-changed={SOURCE}");
-        let source = fs::read_to_string(SOURCE).unwrap();
-        let module = naga::front::wgsl::parse_str(&source)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
-            .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
-        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-        let write = |name: String, stage, entry, shift| {
-            let bytes: Vec<u8> = translate(&module, &info, stage, entry, shift)
-                .into_iter()
-                .flat_map(u32::to_le_bytes)
-                .collect();
-            fs::write(out.join(name + ".spv"), bytes).unwrap();
-        };
-        for entry in ["draw", "keep", "show"] {
-            for shift in 0..SHIFTS {
-                write(format!("{entry}{shift}"), Compute, entry, shift);
-            }
-        }
-        write("corner".into(), Vertex, "corner", 0);
-        write("present".into(), Fragment, "present", 0);
+    fn output(name: &str) -> PathBuf {
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name)
     }
 
-    fn translate(
-        module: &Module,
-        info: &ModuleInfo,
-        stage: ShaderStage,
-        entry: &str,
-        shift: u32,
-    ) -> Vec<u32> {
-        let constants = [("SHIFT".to_owned(), f64::from(shift))]
-            .into_iter()
-            .collect();
-        let (module, info) =
-            process_overrides(module, info, Some((stage, entry)), &constants).unwrap();
+    pub fn compile() {
+        scene();
+        present();
+    }
+
+    /// Compile scene.glsl for Vulkan. OpenGL ES drivers take it as it is. The
+    /// result is a list of definitions and their module, for each stage.
+    fn scene() {
+        println!("cargo:rerun-if-changed={SCENE}");
+        let source = format!("#version 450\n{}", fs::read_to_string(SCENE).unwrap());
+        let modules = |name: &str, stage, variants: Vec<String>| {
+            let mut list = format!("pub const {name}: &[(&str, &[u8])] = &[");
+            for (i, definitions) in variants.iter().enumerate() {
+                let mut options = naga::front::glsl::Options::from(stage);
+                let vertex = (stage == Vertex).then_some("VERTEX");
+                for name in definitions
+                    .split_whitespace()
+                    .chain(["VULKAN"])
+                    .chain(vertex)
+                {
+                    options.defines.insert(name.into(), String::new());
+                }
+                let mut module = naga::front::glsl::Frontend::default()
+                    .parse(&options, &source)
+                    .unwrap_or_else(|e| panic!("{definitions}: {}", e.emit_to_string(&source)));
+                // Not every device has the types that the frontend adds.
+                compact(&mut module, KeepUnused::No);
+                let info = validate(&module, &source);
+                let file = output(&format!("{name}{i}.spv"));
+                fs::write(&file, spirv(&module, &info, stage, "main")).unwrap();
+                list += &format!("({definitions:?}, include_bytes!({file:?})),\n");
+            }
+            list + "];\n"
+        };
+        let vertex = modules("VERTEX", Vertex, vec!["".into(), "IMAGE".into()]);
+        let fragment = modules("FRAGMENT", Fragment, fragments());
+        fs::write(output("scene.rs"), vertex + &fragment).unwrap();
+    }
+
+    /// All that passes.rs can ask for.
+    fn fragments() -> Vec<String> {
+        let mut variants: Vec<_> = ["IMAGE", "IMAGE SURFACE", "IMAGE VIDEO"]
+            .map(String::from)
+            .into();
+        for kind in ["", "OPAQUE_PART", "MIXED", "BLENDED", "CAREFUL"] {
+            for switches in 0..8 {
+                let names = ["DITHER", "SOLID", "SKIP"].into_iter().enumerate();
+                let names = names.filter(|(bit, _)| switches >> bit & 1 != 0);
+                let names: Vec<_> = [kind].into_iter().chain(names.map(|(_, n)| n)).collect();
+                variants.push(names.join(" ").trim().into());
+            }
+        }
+        variants
+    }
+
+    fn present() {
+        println!("cargo:rerun-if-changed={PRESENT}");
+        let source = fs::read_to_string(PRESENT).unwrap();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        let info = validate(&module, &source);
+        for (stage, entry) in [(Vertex, "corner"), (Fragment, "present")] {
+            let bytes = spirv(&module, &info, stage, entry);
+            fs::write(output(&format!("{entry}.spv")), bytes).unwrap();
+        }
+        for (stage, entry) in [(Vertex, "corner"), (Fragment, "present_flipped")] {
+            let text = essl(&module, &info, stage, entry);
+            fs::write(output(&format!("{entry}.glsl")), text).unwrap();
+        }
+    }
+
+    fn validate(module: &Module, source: &str) -> ModuleInfo {
+        Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+            .validate(module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)))
+    }
+
+    fn essl(module: &Module, info: &ModuleInfo, stage: ShaderStage, entry: &str) -> String {
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: false,
+            },
+            writer_flags: glsl::WriterFlags::empty(),
+            ..Default::default()
+        };
+        let pipeline = glsl::PipelineOptions {
+            shader_stage: stage,
+            entry_point: entry.to_owned(),
+            multiview: None,
+        };
+        let policies = BoundsCheckPolicies::default();
+        let mut text = String::new();
+        glsl::Writer::new(&mut text, module, info, &options, &pipeline, policies)
+            .and_then(|mut writer| writer.write())
+            .unwrap();
+        text
+    }
+
+    fn spirv(module: &Module, info: &ModuleInfo, stage: ShaderStage, entry: &str) -> Vec<u8> {
         let options = spv::Options {
             lang_version: (1, 0),
             flags: spv::WriterFlags::empty(),
             // All that Vulkan 1.0 has without optional features.
             capabilities: Some([spv::Capability::Shader].into_iter().collect()),
-            bounds_check_policies: BoundsCheckPolicies {
-                index: BoundsCheckPolicy::Restrict,
-                buffer: BoundsCheckPolicy::Restrict,
-                ..Default::default()
-            },
             ..Default::default()
         };
         let pipeline = spv::PipelineOptions {
             shader_stage: stage,
             entry_point: entry.to_owned(),
         };
-        without_extension(&spv::write_vec(&module, &info, &options, Some(&pipeline)).unwrap())
-    }
-
-    /// Declare storage buffers as Vulkan 1.0 does. The storage class that naga
-    /// uses needs an extension there. We have no uniform buffers to confuse
-    /// them with.
-    fn without_extension(words: &[u32]) -> Vec<u32> {
-        const EXTENSION: u32 = 10;
-        const TYPE_POINTER: u32 = 32;
-        const VARIABLE: u32 = 59;
-        const DECORATE: u32 = 71;
-        const UNIFORM: u32 = 2;
-        const STORAGE_BUFFER: u32 = 12;
-        const BLOCK: u32 = 2;
-        const BUFFER_BLOCK: u32 = 3;
-        const NAME: &[u8] = b"SPV_KHR_storage_buffer_storage_class\0";
-
-        let (header, mut rest) = words.split_at(5);
-        let mut instructions = Vec::new();
-        while let Some(&first) = rest.first() {
-            let (instruction, others) = rest.split_at((first >> 16) as usize);
-            instructions.push(instruction.to_vec());
-            rest = others;
-        }
-        instructions.retain(|i| {
-            let bytes: Vec<u8> = i[1..].iter().flat_map(|w| w.to_le_bytes()).collect();
-            i[0] & 0xffff != EXTENSION || !bytes.starts_with(NAME)
-        });
-        // A pointer has its result, class and pointee. Collect every pointee,
-        // though only the structures of whole buffers have the decoration.
-        let mut buffers = Vec::new();
-        for i in &mut instructions {
-            match i[0] & 0xffff {
-                TYPE_POINTER if i[2] == STORAGE_BUFFER => {
-                    i[2] = UNIFORM;
-                    buffers.push(i[3]);
-                }
-                VARIABLE if i[3] == STORAGE_BUFFER => i[3] = UNIFORM,
-                _ => (),
-            }
-        }
-        for i in &mut instructions {
-            if i[0] & 0xffff == DECORATE && i[2] == BLOCK && buffers.contains(&i[1]) {
-                i[2] = BUFFER_BLOCK;
-            }
-        }
-        [header.to_vec(), instructions.concat()].concat()
+        let words = spv::write_vec(module, info, &options, Some(&pipeline)).unwrap();
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
     }
 }

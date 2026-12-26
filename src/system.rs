@@ -207,6 +207,14 @@ impl System {
     }
 
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
+        // The frontend and save states expect the canvas in its place.
+        self.bus.devices.gpu.lend();
+        let result = self.run_frame_events(buttons);
+        self.bus.devices.gpu.settle();
+        result
+    }
+
+    fn run_frame_events(&mut self, buttons: [u16; 2]) -> io::Result<()> {
         self.motor_output = [0, 1].map(|port| self.bus.serial.motors(port));
         self.bus.serial.set_buttons(buttons[0]);
         self.bus.serial.set_second_buttons(buttons[1]);
@@ -488,10 +496,8 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
 
     #[inline(always)]
     fn follow_vertex(&mut self, step: Move) {
-        if let Some(tracker) = &mut self.bus.devices.tracker
-            && let Some(tag) = tracker.follow(step)
-        {
-            self.vertex = Some(tag);
+        if let Some(tracker) = &mut self.bus.devices.tracker {
+            tracker.track(step, &mut self.vertex);
         }
     }
 

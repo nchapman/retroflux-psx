@@ -159,11 +159,12 @@ fn same_half(a: u32, b: u32) -> bool {
     a as u16 == b as u16
 }
 
-/// A CPU register as an instruction reads it.
+/// A CPU register as an instruction reads it. Small enough to pass in one of
+/// the host's.
 #[derive(Clone, Copy, Debug)]
 pub struct Source {
     /// Its number.
-    pub register: usize,
+    pub register: u8,
     /// What the instruction sees in it.
     pub value: u32,
     /// The previous instruction loads this register, so `value` is still
@@ -259,82 +260,179 @@ impl Tracker {
         self.screen = [self.screen[1], self.screen[2], tag];
     }
 
-    /// Follow a copy. Returns the tag of a word that goes to the GPU.
+    /// Follow a copy. A word that goes to the GPU leaves its tag in `sent`.
     // Inlined, so that each instruction is left with one of these checks.
+    // Nearly all copies are of other things. The rest go to functions whose
+    // arguments fit in registers: anything passed through the stack would keep
+    // each instruction from ending in a jump to the next, see cpu/dispatch.rs.
     #[inline(always)]
-    pub fn follow(&mut self, step: Move) -> Option<Tag> {
-        // Nearly all of them are of other things.
+    pub fn track(&mut self, step: Move, sent: &mut Option<Tag>) {
         match step {
-            Move::Load(address, to) | Move::LoadHalf(address, to, _) if !self.tagged(address) => {
-                self.load(to, Tag::default());
-                None
+            Move::FromGte(from, to) => self.read_gte(from, to),
+            Move::ToGte(from, to) => self.write_gte(from, to),
+            Move::Load(address, to) => {
+                if self.tagged(address) {
+                    self.load_word(address, to);
+                } else {
+                    self.load_other(to);
+                }
             }
-            Move::LoadOther(to) => {
-                self.load(to, Tag::default());
-                None
+            Move::LoadHalf(address, to, value) => {
+                if self.tagged(address) {
+                    self.load_half(address, to, value);
+                } else {
+                    self.load_other(to);
+                }
             }
-            Move::Cancel(to) => {
-                let before = self.delayed.take().filter(|(r, _)| *r == to & 31);
-                self.set(to, before.map_or_else(Tag::default, |(_, tag)| tag));
-                None
+            Move::LoadOther(to) => self.load_other(to),
+            Move::Cancel(to) => self.cancel(to),
+            Move::Store(from, address) => {
+                if address == GP0 || self.holds(from) {
+                    self.store_word(from, address, sent);
+                } else {
+                    self.overwrite(address);
+                }
             }
-            Move::StoreOther(address) => self.store(address, Tag::default()),
-            Move::Store(from, address) if address != GP0 && !self.holds(from) => {
-                self.store(address, Tag::default())
+            Move::StoreHalf(from, address) => {
+                if self.holds(from) || self.tagged(address) {
+                    self.store_half(from, address);
+                }
             }
-            Move::StoreHalf(from, address) if !self.holds(from) && !self.tagged(address) => None,
-            Move::Copy(from, to)
-            | Move::ShiftLeft(from, to, ..)
-            | Move::ShiftRight(from, to, ..)
-                if !self.holds(from) =>
-            {
-                self.set(to, Tag::default());
-                None
+            Move::StoreOther(address) => {
+                if address == GP0 {
+                    *sent = Some(Tag::default());
+                } else {
+                    self.overwrite(address);
+                }
             }
-            Move::And(a, b, to) | Move::Or(a, b, to) if !self.holds(a) && !self.holds(b) => {
-                self.set(to, Tag::default());
-                None
+            Move::Copy(from, to) => {
+                if self.holds(from) {
+                    self.copy(from, to);
+                } else {
+                    self.forget(to);
+                }
             }
-            _ => self.follow_vertex(step),
+            Move::And(a, b, to) => {
+                if self.holds(a) || self.holds(b) {
+                    self.and(a, b, to);
+                } else {
+                    self.forget(to);
+                }
+            }
+            Move::Or(a, b, to) => {
+                if self.holds(a) || self.holds(b) {
+                    self.or(a, b, to);
+                } else {
+                    self.forget(to);
+                }
+            }
+            Move::ShiftLeft(from, to, by) => {
+                if self.holds(from) {
+                    self.shift_left(from, to, by);
+                } else {
+                    self.forget(to);
+                }
+            }
+            Move::ShiftRight(from, to, by) => {
+                if self.holds(from) {
+                    self.shift_right(from, to, by);
+                } else {
+                    self.forget(to);
+                }
+            }
+            Move::LoadGte(address, to) => self.load_gte(address, to),
+            Move::StoreGte(from, address) => self.store_gte(from, address, sent),
         }
     }
 
     #[inline(never)]
-    fn follow_vertex(&mut self, step: Move) -> Option<Tag> {
-        match step {
-            Move::FromGte(from, to) => self.load(to, self.gte(from)),
-            Move::ToGte(from, to) => self.set_gte(to, self.register(from)),
-            Move::Load(address, to) => self.load(to, self.memory(address)),
-            Move::LoadHalf(address, to, value) => {
-                self.load(to, self.memory(address).half(address & 2 != 0, value));
-            }
-            Move::LoadGte(address, to) => self.set_gte(to, self.memory(address)),
-            Move::Store(from, address) => return self.store(address, self.register(from)),
-            Move::StoreHalf(from, address) => {
-                let value = from.value;
-                let from = self.register(from);
-                let high = address & 2 != 0;
-                self.store(address, self.memory(address).with_half(high, from, value));
-            }
-            Move::Copy(from, to) => self.set(to, self.register(from)),
-            Move::And(a, b, to) => {
-                let keeps = |mask: Source| mask.value & POSITION == POSITION;
-                self.set(to, self.masked(a, b, keeps, a.value & b.value));
-            }
-            Move::Or(a, b, to) => {
-                let keeps = |mask: Source| mask.value & POSITION == 0;
-                self.set(to, self.masked(a, b, keeps, a.value | b.value));
-            }
-            Move::ShiftLeft(from, to, by) => {
-                self.set(to, self.register(from).shifted(by, from.value));
-            }
-            Move::ShiftRight(from, to, by) => {
-                self.set(to, self.register(from).unshifted(by));
-            }
-            Move::LoadOther(_) | Move::Cancel(_) | Move::StoreOther(_) => {}
-            Move::StoreGte(from, address) => return self.store(address, self.gte(from)),
+    fn read_gte(&mut self, from: usize, to: usize) {
+        self.load(to, self.gte(from));
+    }
+
+    #[inline(never)]
+    fn write_gte(&mut self, from: Source, to: usize) {
+        self.set_gte(to, self.register(from));
+    }
+
+    #[inline(never)]
+    fn load_word(&mut self, address: u32, to: usize) {
+        self.load(to, self.memory(address));
+    }
+
+    #[inline(never)]
+    fn load_half(&mut self, address: u32, to: usize, value: u32) {
+        self.load(to, self.memory(address).half(address & 2 != 0, value));
+    }
+
+    #[inline(always)]
+    fn load_other(&mut self, to: usize) {
+        if self.held >> (to & 31) & 1 != 0 {
+            self.load_over(to);
+        } else {
+            self.delayed = None;
         }
-        None
+    }
+
+    #[inline(never)]
+    fn load_over(&mut self, to: usize) {
+        self.load(to, Tag::default());
+    }
+
+    #[inline(never)]
+    fn cancel(&mut self, to: usize) {
+        let before = self.delayed.take().filter(|(r, _)| *r == to & 31);
+        self.set(to, before.map_or_else(Tag::default, |(_, tag)| tag));
+    }
+
+    #[inline(never)]
+    fn store_word(&mut self, from: Source, address: u32, sent: &mut Option<Tag>) {
+        self.send(self.register(from), address, sent);
+    }
+
+    #[inline(never)]
+    fn store_gte(&mut self, from: usize, address: u32, sent: &mut Option<Tag>) {
+        self.send(self.gte(from), address, sent);
+    }
+
+    #[inline(never)]
+    fn store_half(&mut self, from: Source, address: u32) {
+        let value = from.value;
+        let from = self.register(from);
+        let high = address & 2 != 0;
+        self.store(address, self.memory(address).with_half(high, from, value));
+    }
+
+    #[inline(never)]
+    fn load_gte(&mut self, address: u32, to: usize) {
+        self.set_gte(to, self.memory(address));
+    }
+
+    #[inline(never)]
+    fn copy(&mut self, from: Source, to: usize) {
+        self.set(to, self.register(from));
+    }
+
+    #[inline(never)]
+    fn and(&mut self, a: Source, b: Source, to: usize) {
+        let keeps = |mask: Source| mask.value & POSITION == POSITION;
+        self.set(to, self.masked(a, b, keeps, a.value & b.value));
+    }
+
+    #[inline(never)]
+    fn or(&mut self, a: Source, b: Source, to: usize) {
+        let keeps = |mask: Source| mask.value & POSITION == 0;
+        self.set(to, self.masked(a, b, keeps, a.value | b.value));
+    }
+
+    #[inline(never)]
+    fn shift_left(&mut self, from: Source, to: usize, by: u32) {
+        self.set(to, self.register(from).shifted(by, from.value));
+    }
+
+    #[inline(never)]
+    fn shift_right(&mut self, from: Source, to: usize, by: u32) {
+        self.set(to, self.register(from).unshifted(by));
     }
 
     /// The tag beside a word of RAM or scratchpad at a physical address.
@@ -348,7 +446,9 @@ impl Tracker {
     /// Something other than the CPU wrote a word at a physical address.
     #[inline]
     pub fn overwrite(&mut self, address: u32) {
-        self.store(address, Tag::default());
+        if let Some(i) = slot(address) {
+            self.tagged[i / 64] &= !(1 << (i % 64));
+        }
     }
 
     #[inline]
@@ -382,26 +482,29 @@ impl Tracker {
     #[inline]
     fn holds(&self, from: Source) -> bool {
         if from.loading {
-            self.delayed.is_some_and(|(r, _)| r == from.register)
+            self.delayed
+                .is_some_and(|(r, _)| r == usize::from(from.register))
         } else {
             self.held >> (from.register & 31) & 1 != 0
         }
     }
 
     /// Register zero never holds anything.
-    #[inline]
     fn set(&mut self, register: usize, tag: Tag) {
         let register = register & 31;
-        let bit = (1 << register) & !1;
         if tag.z > 0. {
             self.registers[register] = tag;
-            self.held |= bit;
+            self.held |= (1 << register) & !1;
         } else {
-            self.held &= !bit;
+            self.forget(register);
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn forget(&mut self, register: usize) {
+        self.held &= !(1 << (register & 31));
+    }
+
     fn load(&mut self, register: usize, tag: Tag) {
         let register = register & 31;
         let held = self.held >> register & 1 != 0;
@@ -413,7 +516,7 @@ impl Tracker {
         let tag = match self.delayed {
             _ if !self.holds(from) => return Tag::default(),
             Some((_, before)) if from.loading => before,
-            _ => self.registers[from.register & 31],
+            _ => self.registers[usize::from(from.register & 31)],
         };
         if tag.matches(from.value) {
             tag
@@ -422,18 +525,21 @@ impl Tracker {
         }
     }
 
-    #[inline]
-    fn store(&mut self, address: u32, tag: Tag) -> Option<Tag> {
-        if let Some(i) = slot(address) {
-            let bit = 1 << (i % 64);
-            if tag.z > 0. {
-                self.memory[i] = tag;
-                self.tagged[i / 64] |= bit;
-            } else {
-                self.tagged[i / 64] &= !bit;
-            }
+    fn send(&mut self, tag: Tag, address: u32, sent: &mut Option<Tag>) {
+        self.store(address, tag);
+        if address == GP0 {
+            *sent = Some(tag);
         }
-        (address == GP0).then_some(tag)
+    }
+
+    fn store(&mut self, address: u32, tag: Tag) {
+        match slot(address) {
+            Some(i) if tag.z > 0. => {
+                self.memory[i] = tag;
+                self.tagged[i / 64] |= 1 << (i % 64);
+            }
+            _ => self.overwrite(address),
+        }
     }
 
     fn gte(&self, register: usize) -> Tag {
@@ -469,7 +575,7 @@ mod tests {
 
     fn cpu(register: usize, value: u32) -> Source {
         Source {
-            register,
+            register: register as u8,
             value,
             loading: false,
         }
@@ -479,6 +585,15 @@ mod tests {
         Source {
             loading: true,
             ..cpu(register, value)
+        }
+    }
+
+    impl Tracker {
+        /// Follow a copy. Returns the tag of a word that goes to the GPU.
+        pub(crate) fn follow(&mut self, step: Move) -> Option<Tag> {
+            let mut sent = None;
+            self.track(step, &mut sent);
+            sent
         }
     }
 
@@ -799,6 +914,173 @@ mod tests {
         assert_eq!(tracker.screen, [tags[2], tags[0], tags[1]]);
         tracker.clear();
         assert_eq!(tracker.gte(14), Tag::default());
+    }
+
+    /// Nothing counts in a tag that is empty.
+    fn blank(tag: Tag) -> Tag {
+        if tag.z > 0. { tag } else { Tag::default() }
+    }
+
+    /// The rules without any shortcuts.
+    #[derive(Default)]
+    struct Plain {
+        memory: std::collections::HashMap<usize, Tag>,
+        registers: [Tag; 32],
+        delayed: Option<(usize, Tag)>,
+        screen: [Tag; 3],
+    }
+
+    impl Plain {
+        fn register(&self, from: Source) -> Tag {
+            let register = usize::from(from.register);
+            let tag = match self.delayed {
+                _ if !from.loading => self.registers[register],
+                Some((r, tag)) if r == register => tag,
+                _ => Tag::default(),
+            };
+            if tag.z > 0. && tag.matches(from.value) {
+                tag
+            } else {
+                Tag::default()
+            }
+        }
+
+        fn at(&self, address: u32) -> Tag {
+            let slot = slot(address);
+            slot.and_then(|i| self.memory.get(&i).copied())
+                .unwrap_or_default()
+        }
+
+        fn set(&mut self, to: usize, tag: Tag) {
+            if to != 0 {
+                self.registers[to] = tag;
+            }
+        }
+
+        fn load(&mut self, to: usize, tag: Tag) {
+            self.delayed = Some((to, self.registers[to]));
+            self.set(to, tag);
+        }
+
+        fn store(&mut self, address: u32, tag: Tag) -> Option<Tag> {
+            if let Some(i) = slot(address) {
+                self.memory.insert(i, blank(tag));
+            }
+            (address == GP0).then_some(tag)
+        }
+
+        fn follow(&mut self, step: Move) -> Option<Tag> {
+            match step {
+                Move::FromGte(from, to) => self.load(to, self.screen[from - 12]),
+                Move::ToGte(from, to) => self.screen[to - 12] = self.register(from),
+                Move::Load(address, to) => self.load(to, self.at(address)),
+                Move::LoadHalf(address, to, value) => {
+                    self.load(to, self.at(address).half(address & 2 != 0, value));
+                }
+                Move::LoadOther(to) => self.load(to, Tag::default()),
+                Move::Cancel(to) => {
+                    let before = self.delayed.take().filter(|(r, _)| *r == to);
+                    self.set(to, before.map_or_else(Tag::default, |(_, tag)| tag));
+                }
+                Move::Store(from, address) => return self.store(address, self.register(from)),
+                Move::StoreHalf(from, address) => {
+                    let tag = self.register(from);
+                    let half = self.at(address);
+                    let half = half.with_half(address & 2 != 0, tag, from.value);
+                    self.store(address, half);
+                }
+                Move::StoreOther(address) => return self.store(address, Tag::default()),
+                Move::Copy(from, to) => self.set(to, self.register(from)),
+                Move::ShiftLeft(from, to, by) => {
+                    self.set(to, self.register(from).shifted(by, from.value));
+                }
+                Move::ShiftRight(from, to, by) => self.set(to, self.register(from).unshifted(by)),
+                Move::LoadGte(address, to) => self.screen[to - 12] = self.at(address),
+                Move::StoreGte(from, address) => {
+                    return self.store(address, self.screen[from - 12]);
+                }
+                Move::And(..) | Move::Or(..) => unreachable!("have tests of their own"),
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn shortcuts_never_change_where_a_vertex_goes() {
+        let mut state = 0x2545_f491_u32;
+        let mut below = |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) % n
+        };
+        // Places that share a bit in some table, and the GPU's port.
+        let places = [
+            0,
+            4,
+            0xfc,
+            0x100,
+            0x1800,
+            0x1f_fffc,
+            0x20_0004,
+            0x1f80_0000,
+            0x1f80_0004,
+            0x1f80_0100,
+            0x1f80_1800,
+            GP0,
+            0x1f80_1814,
+            0x1f00_0000,
+        ];
+        let (mut tracker, mut plain) = (Tracker::default(), Plain::default());
+        let mut arrived = 0;
+        for step in 0..200_000 {
+            // Two vertices on the same pixel, so that words tell them apart
+            // from neither each other nor from what is there by chance.
+            if below(8) == 0 {
+                let tag = Tag {
+                    x: 52. + below(4) as f32 / 4.,
+                    ..tag()
+                };
+                tracker.project(tag);
+                plain.screen = [plain.screen[1], plain.screen[2], tag];
+            }
+            let address = places[below(places.len() as u32) as usize];
+            let half = address | (below(2) * 2);
+            let [to, gte] = [below(4) as usize, 12 + below(3) as usize];
+            let shifted = below(4) == 0;
+            let from = Source {
+                register: below(4) as u8,
+                value: if shifted { WORD << 5 } else { WORD },
+                loading: plain.delayed.is_some() && below(4) == 0,
+            };
+            let next = match below(13) {
+                0 => Move::FromGte(gte, to),
+                1 => Move::ToGte(from, gte),
+                2 | 3 => Move::Load(address, to),
+                4 => Move::LoadHalf(half, to, WORD >> (8 * (half & 2)) & 0xffff),
+                5 => Move::LoadOther(to),
+                6 => match plain.delayed {
+                    Some((r, _)) => Move::Cancel(r),
+                    None => continue,
+                },
+                7 => Move::Store(from, address),
+                8 => Move::StoreHalf(from, half),
+                9 => Move::StoreOther(address),
+                10 => Move::Copy(from, to),
+                11 if shifted => Move::ShiftRight(from, to, 5),
+                11 => Move::ShiftLeft(from, to, 5),
+                _ if shifted => Move::LoadGte(address, gte),
+                _ => Move::StoreGte(gte, address),
+            };
+            let sent = [tracker.follow(next), plain.follow(next)].map(|s| s.map(blank));
+            assert_eq!(sent[0], sent[1], "step {step}: {next:?}");
+            arrived += u32::from(sent[0].is_some_and(|tag| tag.z > 0.));
+            for address in places {
+                let there = [tracker.memory(address), plain.at(address)].map(blank);
+                assert_eq!(there[0], there[1], "step {step}: {next:?} at {address:#x}");
+            }
+        }
+        assert!(arrived > 500, "only {arrived} vertices reached the GPU");
     }
 
     #[test]

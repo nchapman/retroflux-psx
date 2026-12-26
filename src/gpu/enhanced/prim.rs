@@ -1,10 +1,11 @@
 //! Resolved draws for the enhanced picture, independent of who rasterizes them.
 //!
-//! Everything a pixel needs is integer arithmetic on 32-bit lanes relative to
-//! a [`TILE`], so every renderer of a [`Prim`] produces the same bits.
+//! Everything a pixel needs in software is integer arithmetic on 32-bit lanes
+//! relative to a [`TILE`], so any CPU and number of threads produces the same
+//! bits. The GPU takes the vertices instead; see scene.rs.
 //! With native vertices, the top-left subpixel of each native pixel evaluates
 //! exactly the stock rasterizer's coverage, color and texel.
-use super::super::draw::{Drawing, Paint, Vertex, leftmost};
+use super::super::draw::{Paint, Style, Vertex, leftmost};
 use crate::precision::Precise;
 use std::ops::Range;
 
@@ -118,6 +119,18 @@ impl Attribute {
     }
 }
 
+/// A triangle's corner for GPUs, which interpolate from there.
+#[cfg(feature = "hardware")]
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct Point {
+    /// Scaled pixels.
+    pub at: [f32; 2],
+    /// Relative to the others, or 1 without a depth to follow.
+    pub depth: f32,
+    /// R, G, B, U, V.
+    pub attr: [i32; 5],
+}
+
 /// One ordered write to the scaled picture.
 #[derive(Clone)]
 pub(in crate::gpu) struct Prim {
@@ -133,6 +146,12 @@ pub(in crate::gpu) struct Prim {
     pub native_color: bool,
     pub native_uv: bool,
     pub texture: Option<Texture>,
+    /// Corners of a triangle, or nothing for a rectangle.
+    #[cfg(feature = "hardware")]
+    pub corners: Option<[Point; 3]>,
+    /// The drawing area if it cuts off a part of the triangle.
+    #[cfg(feature = "hardware")]
+    pub clip: Option<[i32; 4]>,
 }
 
 /// A vertex at its native position, with the position the GTE computed
@@ -147,7 +166,7 @@ pub(in crate::gpu) struct Corner {
 /// Registers that every kind of draw latches.
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct Target<'a> {
-    pub drawing: &'a Drawing,
+    pub style: &'a Style,
     pub skip: Option<u32>,
     pub shift: u32,
     /// Correct textures for depth where it is known.
@@ -156,67 +175,61 @@ pub(in crate::gpu) struct Target<'a> {
 
 impl Target<'_> {
     fn clip(&self, [x0, y0, x1, y1]: [i32; 4]) -> Option<[i32; 4]> {
-        let [left, top, right, bottom] = self.drawing.bounds().map(|v| v << self.shift);
+        let [left, top, right, bottom] = self.style.bounds.map(|v| v << self.shift);
         let bounds = [x0.max(left), y0.max(top), x1.min(right), y1.min(bottom)];
         (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some(bounds)
     }
 
-    fn texture(
-        &self,
-        op: u8,
-        perspective: Option<Perspective>,
-        corners: [[i32; 2]; 2],
-    ) -> Option<Texture> {
+    fn texture(&self, perspective: Option<Perspective>, corners: [[i32; 2]; 2]) -> Option<Texture> {
         // Coordinates wrap at 8 bits, before the window rearranges them.
         let reach = corners.map(|[low, high]| {
-            if low < 0 || high > 255 || self.drawing.window & 0xf_ffff != 0 {
+            if low < 0 || high > 255 || self.style.window & 0xf_ffff != 0 {
                 [0, 255]
             } else {
                 [low, high]
             }
         });
-        (op & 4 != 0).then_some(Texture {
-            mode: self.drawing.mode,
-            window: self.drawing.window,
-            raw: op & 1 != 0,
+        (self.style.op & 4 != 0).then_some(Texture {
+            mode: self.style.mode,
+            window: self.style.window,
+            raw: self.style.op & 1 != 0,
             perspective,
             reach,
         })
     }
 
     /// An unrotated rectangle whose attributes step once per native pixel.
-    pub fn rectangle(
-        &self,
-        op: u8,
-        origin: Vertex,
-        size: [i32; 2],
-        slopes: [[i64; 2]; 5],
-    ) -> Option<Prim> {
+    pub fn rectangle(&self, origin: Vertex, size: [i32; 2], slopes: [[i64; 2]; 5]) -> Option<Prim> {
         let Vertex { x, y, attr } = origin;
         let bounds = [x, y, x + size[0], y + size[1]].map(|v| v << self.shift);
         Some(Prim {
             bounds: self.clip(bounds)?,
             edges: Default::default(),
-            paint: Paint::new(self.drawing, op),
+            paint: self.style.paint,
             skip: self.skip,
             attr: std::array::from_fn(|i| Attribute::native(attr[i], slopes[i], [x, y], 0)),
             native_color: true,
             native_uv: true,
             // Bit 2 of a line's opcode does not select a texture.
-            texture: if op >= 0x60 {
+            texture: if self.style.op >= 0x60 {
                 let last = |axis: usize| (size[axis] - 1) * (slopes[3 + axis][axis] >> 12) as i32;
                 let reach = [0, 1].map(|axis| {
                     let (a, b) = (attr[3 + axis], attr[3 + axis] + last(axis));
                     [a.min(b), a.max(b)]
                 });
-                self.texture(op, None, reach)
+                self.texture(None, reach)
             } else {
                 None
             },
+            #[cfg(feature = "hardware")]
+            corners: None,
+            #[cfg(feature = "hardware")]
+            clip: None,
         })
     }
 
-    pub fn triangle(&self, op: u8, corners: [Corner; 3]) -> Option<Prim> {
+    pub fn triangle(&self, corners: [Corner; 3]) -> Option<Prim> {
+        let op = self.style.op;
         let native = corners.map(|c| c.vertex);
         let image = image(native);
         let points = corners.map(|c| {
@@ -297,12 +310,23 @@ impl Target<'_> {
         Some(Prim {
             bounds,
             edges: edges(points, area),
-            paint: Paint::new(self.drawing, op),
+            paint: self.style.paint,
             skip: self.skip,
             attr,
             native_color: false,
             native_uv,
-            texture: self.texture(op, perspective, reach),
+            texture: self.texture(perspective, reach),
+            #[cfg(feature = "hardware")]
+            corners: Some(std::array::from_fn(|i| Point {
+                at: points[i].map(|p| p as f32 / SUB as f32),
+                depth: match (perspective, corners[i].precise) {
+                    (Some(_), Some(p)) => p.z as f32,
+                    _ => 1.,
+                },
+                attr: native[i].attr,
+            })),
+            #[cfg(feature = "hardware")]
+            clip: (bounds != [x0, y0, x1, y1]).then(|| self.style.bounds.map(|v| v << self.shift)),
         })
     }
 }
@@ -475,6 +499,10 @@ impl Prim {
             native_color: true,
             native_uv: true,
             texture: None,
+            #[cfg(feature = "hardware")]
+            corners: None,
+            #[cfg(feature = "hardware")]
+            clip: None,
         }
     }
 

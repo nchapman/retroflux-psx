@@ -37,8 +37,11 @@ macro_rules! row {
 
 impl Cpu {
     pub(crate) fn run_chunk(&mut self, bus: &mut impl BatchBus, deadline: u64) {
+        // Handlers rely on these to go on to a successor. Only the few that can
+        // change them check again.
+        let chains = self.cache_enabled() && self.next & 3 == 0;
         if let Some(word) = self.begin_step(bus) {
-            self.dispatch(bus, deadline, CHUNK, word);
+            self.dispatch(bus, deadline, if chains { CHUNK } else { 1 }, word);
         }
     }
 
@@ -97,18 +100,20 @@ impl Cpu {
 
         // Stop before fetching on any boundary. The next begin_step handles
         // misalignment, fills and IRQ arbitration (including COP2 deferral).
-        // Only memory operations can synchronize the bus. Only COP0
-        // can enable an interrupt here, and only COP2 may have deferred one.
+        // Only memory operations can synchronize the bus or turn off the
+        // instruction cache. Only COP0 can enable an interrupt here, and only
+        // COP2 may have deferred one. Only JR and JALR can queue a misaligned
+        // PC, and stop before their delay slot.
         let primary = instruction >> 26;
         if self.cycles >= deadline
             || left == 1
-            || (primary >= 0x20 && bus.accessed())
-            || self.pc & 3 != 0
+            || (primary >= 0x20 && (bus.accessed() || !self.cache_enabled()))
+            || (matches!(KEY, 0x08 | 0x09) && self.next & 3 != 0)
             || (matches!(primary, 0x10 | 0x12) && self.irq_pending())
         {
             return;
         }
-        let Some(word) = self.cached_word(self.pc) else {
+        let Some(word) = self.valid_word(self.pc) else {
             return;
         };
         self.tick();

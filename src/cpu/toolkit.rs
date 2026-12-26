@@ -14,15 +14,13 @@ impl Cpu {
     // overlap *before* the previous load can install its own latency.
     #[inline(always)]
     fn issue<const N: usize>(&mut self, dependencies: [usize; N]) {
-        for reg in dependencies {
-            self.end_overlap(reg);
-        }
+        self.end_overlaps(dependencies);
         self.commit_load(None);
     }
 
     #[inline(always)]
     fn issue_writer<const N: usize>(&mut self, sources: [usize; N], dst: usize) {
-        self.end_overlap(dst);
+        self.end_overlaps([dst]);
         self.issue(sources);
     }
 

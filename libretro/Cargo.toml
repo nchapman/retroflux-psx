@@ -10,7 +10,11 @@ crate-type = ["cdylib"]
 
 [features]
 # Build the GPU renderer on a platform that leaves it out below.
-hardware = ["native_core/hardware", "retroflux-libretro-export/vulkan"]
+hardware = [
+    "native_core/hardware",
+    "retroflux-libretro-export/gles",
+    "retroflux-libretro-export/vulkan",
+]
 
 [dependencies]
 native_core = { package = "retroflux-psx", path = ".." }
@@ -18,10 +22,10 @@ retroflux-libretro-export.workspace = true
 
 # Platforms whose cores include the GPU renderer. Releases build this package
 # without flags, so this list decides. Leave out 32-bit ARM: those handhelds
-# have no Vulkan GPU to use it.
+# draw in software only.
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_pointer_width = "64")))'.dependencies]
 native_core = { package = "retroflux-psx", path = "..", features = ["hardware"] }
-retroflux-libretro-export = { workspace = true, features = ["vulkan"] }
+retroflux-libretro-export = { workspace = true, features = ["gles", "vulkan"] }
 
 [lints]
 workspace = true

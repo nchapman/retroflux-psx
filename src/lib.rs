@@ -38,14 +38,14 @@ fn earliest_countdown(a: u32, b: u32, c: u32) -> Option<u32> {
 use bus::BIOS_NAME;
 use controller::TOGGLE_OPTIONS;
 #[cfg(feature = "hardware")]
-use retroflux_graphics::vulkan::VkContext;
-#[cfg(feature = "hardware")]
-use retroflux_sdk::Output;
+use retroflux_graphics::{gles::GlesContext, vulkan::VkContext};
 use retroflux_sdk::{
     AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
     FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, PixelFormat,
     Renderers, Step, Video,
 };
+#[cfg(feature = "hardware")]
+use retroflux_sdk::{Output, RendererAccess};
 use system::System;
 
 // Beetle PSX input.c (see NOTICE-Beetle): descriptor order is the active-high
@@ -176,10 +176,8 @@ impl Core {
         #[cfg(feature = "hardware")]
         if frame.output() == Output::Hardware {
             frame.with_renderer(&DISPLAY, |mut access| {
-                let (renderer, context) = access
-                    .get::<VkContext, gpu::Vulkan>()
-                    .ok_or("expected the PlayStation's renderer")?;
-                self.system.gpu_mut().draw_on(renderer, context)
+                let gpu = self.system.gpu_mut();
+                with_drawer(&mut access, |renderer| gpu.draw_on(renderer))?
             })?;
         }
         if let Some(notice) = self.gpu_notice() {
@@ -219,14 +217,14 @@ impl Core {
     }
 
     /// What to tell a player, once, whose choices have not worked out: the
-    /// frontend has no Vulkan for us, its GPU cannot do this, or software cannot.
+    /// frontend has no GPU for us, it cannot do this, or software cannot.
     fn gpu_notice(&mut self) -> Option<&'static str> {
         let gpu = self.system.gpu();
         let notice = if !gpu.wants_hardware() {
             gpu.reduced()
                 .then_some("8x needs the GPU: drawing at 4x in software")
         } else if !gpu.has_hardware() {
-            Some("No usable Vulkan GPU: drawing in software, up to 4x")
+            Some("No usable GPU: drawing in software, up to 4x")
         } else if gpu.reduced() {
             Some("This GPU cannot draw at 8x: drawing at 4x")
         } else {
@@ -235,6 +233,21 @@ impl Core {
         let news = notice.filter(|_| notice != self.told);
         self.told = notice;
         news
+    }
+}
+
+/// Lend the frontend's renderer, whichever API it uses.
+#[cfg(feature = "hardware")]
+fn with_drawer<T>(
+    access: &mut RendererAccess<'_, gpu::Gpu>,
+    visit: impl FnOnce(&mut dyn gpu::Drawer) -> T,
+) -> Result<T, CoreError> {
+    if let Some(mut vulkan) = access.get::<VkContext, gpu::Vulkan>() {
+        Ok(visit(&mut vulkan))
+    } else if let Some(mut gles) = access.get::<GlesContext, gpu::Gles>() {
+        Ok(visit(&mut gles))
+    } else {
+        Err("expected the PlayStation's renderer".into())
     }
 }
 
@@ -286,8 +299,10 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
 
 #[cfg(not(feature = "hardware"))]
 const DISPLAY: Renderers<gpu::Gpu> = Renderers::new().or_pixels(PixelFormat::Xrgb8888);
+// The SDK ranks these by what the frontend prefers. This order breaks ties.
 #[cfg(feature = "hardware")]
 const DISPLAY: Renderers<gpu::Gpu> = Renderers::new()
+    .with::<GlesContext, gpu::Gles>()
     .with::<VkContext, gpu::Vulkan>()
     .or_pixels(PixelFormat::Xrgb8888);
 
@@ -528,6 +543,8 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hardware")]
+    use retroflux_sdk::Api;
 
     #[test]
     fn a_player_who_chose_eightfold_resolution_in_software_hears_that_it_is_less() {
@@ -553,6 +570,16 @@ mod tests {
             assert!(asks(default.default, key, value));
             assert!(!asks("software", key, value));
         }
+    }
+
+    /// A frontend may name no driver, or a version of OpenGL ES that we don't
+    /// ask for. Then our order decides, and Vulkan could be a slow software
+    /// driver on a system with OpenGL ES.
+    #[cfg(feature = "hardware")]
+    #[test]
+    fn opengl_es_comes_before_vulkan_when_the_frontend_leaves_it_open() {
+        let apis: Vec<_> = Core::VIDEO.apis().collect();
+        assert!(matches!(apis[..], [Api::Gles(_), Api::Vulkan(_)]));
     }
 
     #[test]

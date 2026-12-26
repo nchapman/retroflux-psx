@@ -264,9 +264,18 @@ impl Cpu {
     }
 
     fn end_overlap(&mut self, reg: usize) {
-        if reg != 0 {
-            self.overlap[reg] = 0;
+        self.end_overlaps([reg]);
+    }
+
+    // Register zero never ends its overlap. Putting that back is cheaper than
+    // a branch, which would depend on each instruction's operands.
+    #[inline(always)]
+    fn end_overlaps<const N: usize>(&mut self, registers: [usize; N]) {
+        let zero = self.overlap[0];
+        for reg in registers {
+            self.overlap[reg & 31] = 0;
         }
+        self.overlap[0] = zero;
     }
 
     // A second load to the same destination cancels writeback; LWL/LWR
@@ -283,7 +292,7 @@ impl Cpu {
     #[inline(always)]
     fn source(&self, register: usize) -> Source {
         Source {
-            register,
+            register: register as u8,
             value: self.gpr[register],
             loading: self.load.as_ref().is_some_and(|load| load.reg == register),
         }

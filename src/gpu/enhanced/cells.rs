@@ -44,3 +44,19 @@ pub(super) fn texture_cells(t: &Texture) -> Cells {
     let page = [(t.mode & 15) as i32 * 64, (t.mode & 16) as i32 * 16];
     Cells::new([page[0] + x0, page[1] + v0, x1 - x0 + 1, v1 - v0 + 1])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_cover_wrapped_rectangles() {
+        let cells = Cells::new([1020, 500, 10, 20]);
+        assert_eq!(cells.0[31], 1 << 63 | 1);
+        assert_eq!(cells.0[0], 1 << 63 | 1);
+        assert!(cells.0[1..31].iter().all(|&row| row == 0));
+        assert!(Cells::new([0, 0, 1024, 512]).0 == [u64::MAX; 32]);
+        assert!(Cells::new([16, 16, 16, 16]).0[1] == 2);
+        assert!(!Cells::new([0, 0, 16, 16]).overlaps(Cells::new([16, 0, 16, 16])));
+    }
+}

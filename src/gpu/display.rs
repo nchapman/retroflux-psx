@@ -1,10 +1,10 @@
 //! Scanout on an NTSC console, with Beetle's smart overscan crop and weave.
 use super::Gpu;
+use super::canvas::{Canvas, Crop, Op, Row};
+pub(super) use super::canvas::{MAX_ROWS, STRIDE};
 #[cfg(feature = "hardware")]
-use super::enhanced::vulkan::Vulkan;
-use super::enhanced::{Enhanced, Line, LineSource, Picture, Settings, Vertices};
-#[cfg(feature = "hardware")]
-use retroflux_graphics::vulkan::VkContext;
+use super::enhanced::hardware::{Drawer, largest_software_shift};
+use super::enhanced::{Enhanced, Enhancement, Line, LineSource, Picture, Settings, Vertices};
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Generation, GraphicsError};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
@@ -103,9 +103,8 @@ pub(super) struct Scan {
     crop_start: u32,
     width: usize,
     height: usize,
-    pixels: Vec<u32>,
-    published: Vec<u32>,
     published_width: usize,
+    published_height: usize,
 }
 
 impl Default for Scan {
@@ -134,9 +133,8 @@ impl Default for Scan {
             crop_start: 608,
             width: 0,
             height: 0,
-            pixels: vec![0; MAX_PIXELS],
-            published: Vec::new(),
             published_width: 0,
+            published_height: 0,
         }
     }
 }
@@ -173,44 +171,52 @@ impl Gpu {
     pub(crate) fn reset(&mut self) {
         // PSX_Power clears GPU memory, not the frontend's software surface.
         let mut fresh = Self::default();
-        std::mem::swap(&mut fresh.scan.pixels, &mut self.scan.pixels);
+        std::mem::swap(&mut fresh.canvas.pixels, &mut self.canvas.pixels);
         self.adopt(fresh);
     }
 
     /// Draw an additional picture beside the console's.
     pub(crate) fn enhance_picture(&mut self, settings: Settings) {
-        self.enhanced = settings
-            .enhances()
-            .then(|| Box::new(Enhanced::new(settings)));
+        let enhances = settings.enhances();
+        self.enhancement = enhances.then(|| {
+            Box::new(Enhancement {
+                settings,
+                vertices: Vertices::new(0),
+            })
+        });
+        self.canvas.enhanced = enhances.then(|| Box::new(Enhanced::new(settings)));
         self.rebuild_enhanced();
     }
 
     /// Replace the console's state and rebuild the enhanced picture from it.
     pub(crate) fn adopt(&mut self, mut gpu: Self) {
-        gpu.enhanced = self.enhanced.take();
+        gpu.enhancement = self.enhancement.take();
+        gpu.canvas.enhanced = self.canvas.enhanced.take();
+        gpu.worker = std::mem::take(&mut self.worker);
         *self = gpu;
         self.rebuild_enhanced();
     }
 
     /// Whether the settings ask for a GPU, even if there is none so far.
     pub(crate) fn wants_hardware(&self) -> bool {
-        self.enhanced.as_ref().is_some_and(|e| e.settings.hardware)
+        let enhancement = self.enhancement.as_ref();
+        enhancement.is_some_and(|e| e.settings.hardware)
     }
 
     /// Whether a GPU draws the enhanced picture.
     pub(crate) fn has_hardware(&self) -> bool {
-        self.enhanced.as_ref().is_some_and(|e| e.hardware())
+        self.canvas.enhanced.as_ref().is_some_and(|e| e.hardware())
     }
 
     /// Whether the picture is smaller than the player chose.
     pub(crate) fn reduced(&self) -> bool {
-        let enhanced = self.enhanced.as_ref();
+        let enhanced = self.canvas.enhanced.as_ref();
         enhanced.is_some_and(|e| e.settings.limited || e.shift() < e.settings.shift)
     }
 
     #[cfg(feature = "hardware")]
     pub(crate) fn renderer(&self) -> Option<Generation> {
-        self.enhanced.as_ref()?.renderer()
+        self.canvas.enhanced.as_ref()?.renderer()
     }
 
     /// Have this renderer draw what the enhanced picture needs. If it is new,
@@ -219,16 +225,16 @@ impl Gpu {
     #[cfg(feature = "hardware")]
     pub(crate) fn draw_on(
         &mut self,
-        renderer: &mut Vulkan,
-        context: &VkContext,
+        renderer: &mut dyn Drawer,
     ) -> std::result::Result<(), GraphicsError> {
-        while let Some(e) = &mut self.enhanced {
+        while let Some(e) = &mut self.canvas.enhanced {
             if e.renderer() != Some(renderer.id()) {
-                let shift = renderer.open(context, e.settings.shift)?;
-                if e.attach(renderer.id(), shift) {
+                let shift = renderer.open(e.settings.shift)?;
+                let largest = largest_software_shift(renderer.limits().image_size);
+                if e.attach(renderer, shift, largest) {
                     self.rebuild_enhanced();
                 }
-            } else if e.submit(renderer, context)? {
+            } else if e.submit(renderer)? {
                 break;
             }
         }
@@ -236,17 +242,20 @@ impl Gpu {
     }
 
     pub(super) fn rebuild_enhanced(&mut self) {
-        if let Some(e) = &mut self.enhanced {
-            let s = &self.scan;
-            let published = (&s.published[..], s.crop_origin(), s.published_width);
-            e.restore(&self.vram, &s.pixels, published);
+        if let Some(e) = &mut self.enhancement {
             e.vertices = Vertices::new(self.fifo.len());
+        }
+        let (s, c) = (&self.scan, &mut *self.canvas);
+        if let Some(e) = &mut c.enhanced {
+            let published = (&c.published[..], s.crop_origin(), s.published_width);
+            e.restore(&c.vram, &c.pixels, published);
         }
     }
 
     /// Last complete enhanced picture, or [`Self::frame`] without one.
     pub(crate) fn picture(&self) -> Picture<'_> {
-        let enhanced = self.enhanced.as_ref().and_then(|e| e.picture());
+        let enhanced = self.canvas.enhanced.as_ref();
+        let enhanced = enhanced.and_then(|e| e.picture());
         enhanced.unwrap_or_else(|| {
             let (pixels, width, height) = self.frame();
             Picture::Pixels(pixels, width, height)
@@ -256,12 +265,11 @@ impl Gpu {
     // rhi_intf_set_display_mode suppresses timing changes for the first
     // twenty mode notifications (including GP1 reset and repeated writes).
     pub(super) fn update_display_timing(&mut self) {
-        let height = self.frame().2;
         let s = &mut self.scan;
         if s.startup_updates < 20 {
             s.startup_updates += 1;
         } else {
-            s.timing_interlaced = self.display.mode & 0x24 == 0x24 || height > 240;
+            s.timing_interlaced = self.display.mode & 0x24 == 0x24 || s.published_height > 240;
         }
     }
 
@@ -281,13 +289,24 @@ impl Gpu {
         self.scan.count
     }
 
+    /// Let another thread fill in the canvas, until [`Self::settle`]. A
+    /// download settles too, so the rest of such a frame is drawn here.
+    pub(crate) fn lend(&mut self) {
+        self.worker.lend(&mut self.canvas);
+    }
+
+    /// Have the canvas back, up to date.
+    pub(crate) fn settle(&mut self) {
+        self.worker.retrieve(&mut self.canvas);
+    }
+
     /// Last complete picture as tightly packed XRGB8888, width, height.
     pub fn frame(&self) -> (&[u32], usize, usize) {
         let s = &self.scan;
         (
-            &s.published,
+            &self.canvas.published,
             s.published_width,
-            s.published.len() / s.published_width.max(1),
+            s.published_height,
         )
     }
 
@@ -427,19 +446,11 @@ impl Gpu {
             }
             // GPU_Update clears only the line-width sentinel columns. The
             // remainder, including rows outside the current mode, can reappear.
-            for row in s
-                .pixels
-                .as_chunks_mut::<STRIDE>()
-                .0
-                .iter_mut()
-                .take(s.height)
-            {
-                row[..if pal { 384 } else { 2 }].fill(0);
-            }
-            if let Some(e) = &mut self.enhanced {
-                e.clear(s.height, if pal { 384 } else { 2 });
-            }
+            let (rows, columns) = (s.height, if pal { 384 } else { 2 });
+            self.perform(Op::Clear(rows, columns), (rows * columns) as i32);
         }
+        let d = &self.display;
+        let s = &mut self.scan;
         let entering = s.line == d.vertical[1] && !s.vblank;
         let high = d.mode & 0x24 == 0x24;
         if entering {
@@ -461,28 +472,18 @@ impl Gpu {
         }
         // Beetle requests presentation at line 256 but still scans that line.
         // Later visible lines update the surface for the next presentation.
-        if !pal
-            && let Some(line) = Self::scan_row(s, d, &self.vram)
-            && let Some(e) = &mut self.enhanced
-        {
-            let native = &s.pixels[line.y * STRIDE..][..line.width];
-            if let LineSource::Vram { y, .. } = line.source {
-                e.adopt_row(&self.vram, y);
-            }
-            if e.settings.deinterlace && s.interlace {
-                let other_row = high.then_some(((d.y + (y ^ 1)) & 511) as usize);
-                e.scan_pair(line, other_row, native);
-            } else {
-                e.scan(&line, native);
-            }
+        if !pal && let Some(mut row) = Self::scan_row(s, d) {
+            row.other = high.then_some(((d.y + (y ^ 1)) & 511) as usize);
+            let width = row.line.width as i32;
+            self.perform(Op::Row(row), width);
         }
+        let s = &self.scan;
         let presents = s.started && (s.line == 256 || (entering && s.line >= 232));
-        // Games start on the next frame at vertical blank.
-        if (entering || presents)
-            && let Some(e) = &mut self.enhanced
-        {
-            e.show_deferred(&self.vram);
+        if (entering || presents) && self.enhancement.is_some() {
+            self.perform(Op::Vblank, 0);
         }
+        let d = &self.display;
+        let s = &mut self.scan;
         if presents {
             // The software frontend trims the startup window at presentation,
             // testing the live range against the height latched at line zero.
@@ -497,27 +498,17 @@ impl Gpu {
                     s.height
                 };
             // Hidden rows still belong to the weave buffer for the next field.
-            s.published.clear();
-            let x = s.crop_origin();
-            for row in s.pixels.as_chunks::<STRIDE>().0.iter().take(height) {
-                s.published.extend_from_slice(&row[x..x + s.width]);
-            }
-            #[cfg(feature = "profile")]
-            crate::profile::add(
-                crate::profile::Counter::GpuPublishedPixels,
-                s.published.len() as u64,
-            );
-            s.published_width = s.width;
-            if let Some(e) = &mut self.enhanced {
-                e.publish(x, s.width, height);
-            }
+            let (x, width) = (s.crop_origin(), s.width);
+            s.published_width = width;
+            s.published_height = if width == 0 { 0 } else { height };
             s.count = s.count.wrapping_add(1);
             s.started = false;
+            self.perform(Op::Publish(Crop { x, width, height }), 0);
         }
     }
 
-    /// Scan a line into the woven surface and describe what it showed.
-    fn scan_row(s: &mut Scan, d: &Display, vram: &[u16]) -> Option<Line> {
+    /// What the line shows in the woven surface, if anything.
+    fn scan_row(s: &mut Scan, d: &Display) -> Option<Row> {
         let (start, lines) = d.vertical_window();
         if !(start..start + lines).contains(&s.line) {
             return None;
@@ -531,69 +522,36 @@ impl Gpu {
         }
         // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
-        let dest = &mut s.pixels[y * STRIDE..][..(2800 / div) as usize];
-        #[cfg(feature = "profile")]
-        crate::profile::add(crate::profile::Counter::GpuScanoutPixels, dest.len() as u64);
         let mut line = Line {
             y,
-            width: dest.len(),
+            width: (2800 / div) as usize,
             visible: 0..0,
             source: LineSource::Blank,
         };
-        if d.off || s.vblank {
-            dest.fill(0);
-            return Some(line);
-        }
-        let [left, right] = d.horizontal;
-        let (from, to) = if left < 938 {
-            (s.crop_start, s.crop_start + right.saturating_sub(left))
-        } else {
-            (left, right.saturating_sub(1))
-        };
-        let first = from / div - 488 / div;
-        let end = to.max(from) / div - 488 / div;
-        let skip = (first as usize).min(dest.len());
-        let count = (end as usize).min(dest.len());
-        dest[..skip].fill(0);
-        dest[count..].fill(0);
-        line.visible = skip..count;
-        let dest = &mut dest[skip..count];
-        let row = &vram[s.read_y as usize * 1024..][..1024];
-        if d.mode & 16 != 0 {
-            line.source = LineSource::Video;
-            #[cfg(feature = "profile")]
-            crate::profile::add(
-                crate::profile::Counter::GpuScanout24Pixels,
-                dest.len() as u64,
-            );
-            let byte = |i: usize| u32::from((row[(i / 2) & 1023] >> (8 * (i & 1))) & 255);
-            for (x, pixel) in dest.iter_mut().enumerate() {
-                let i = 2 * d.x as usize + 3 * x;
-                *pixel = (byte(i) << 16) | (byte(i + 1) << 8) | byte(i + 2);
-            }
-        } else {
-            #[cfg(feature = "profile")]
-            crate::profile::add(
-                crate::profile::Counter::GpuScanout15Pixels,
-                dest.len() as u64,
-            );
-            // A visible row is shorter than VRAM's stride. Split at its
-            // only possible wrap so both RGB555 spans can vectorize.
-            let x = d.x as usize & 1023;
-            line.source = LineSource::Vram {
-                x,
-                y: s.read_y as usize,
+        let [x, y] = [d.x as usize & 1023, s.read_y as usize];
+        if !d.off && !s.vblank {
+            let [left, right] = d.horizontal;
+            let (from, to) = if left < 938 {
+                (s.crop_start, s.crop_start + right.saturating_sub(left))
+            } else {
+                (left, right.saturating_sub(1))
             };
-            let tail = &row[x..];
-            let (first, wrapped) = dest.split_at_mut(tail.len().min(dest.len()));
-            for (out, input) in [(first, tail), (wrapped, row)] {
-                for (pixel, &word) in out.iter_mut().zip(input) {
-                    let p = u32::from(word);
-                    *pixel = ((p & 31) << 19) | ((p & 0x3e0) << 6) | ((p & 0x7c00) >> 7);
-                }
-            }
+            let first = from / div - 488 / div;
+            let end = to.max(from) / div - 488 / div;
+            line.visible = (first as usize).min(line.width)..(end as usize).min(line.width);
+            line.source = if d.mode & 16 != 0 {
+                LineSource::Video
+            } else {
+                LineSource::Vram { x, y }
+            };
         }
-        Some(line)
+        Some(Row {
+            line,
+            x,
+            y,
+            interlaced: s.interlace,
+            other: None,
+        })
     }
 
     pub(super) fn skip_row(&self, y: u32) -> bool {
@@ -650,9 +608,6 @@ impl State for Display {
     }
 }
 
-// 2800 clocks at the fastest pixel rate, two fields of 240 lines.
-pub(super) const STRIDE: usize = 700;
-pub(super) const MAX_ROWS: usize = 480;
 const MAX_PIXELS: usize = STRIDE * MAX_ROWS;
 const FRAME_SIZE: usize = 2 * u16::SIZE + MAX_PIXELS * 3;
 
@@ -695,10 +650,11 @@ fn read_frame(r: &mut Reader<'_>, surface: bool) -> Result<(usize, usize, Vec<u3
     Ok((width, height, pixels))
 }
 
-impl State for Scan {
-    const SIZE: usize = 10 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
+impl Scan {
+    pub const SIZE: usize =
+        10 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
 
-    fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+    pub fn encode(&self, canvas: &Canvas, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.remaining)?;
         w.write(&self.fraction)?;
         w.write(&self.grid)?;
@@ -718,18 +674,19 @@ impl State for Scan {
         w.write(&self.count)?;
         w.write(&self.interlace)?;
         w.write(&self.crop_start)?;
-        write_frame(w, self.width, self.height, &self.pixels)?;
+        write_frame(w, self.width, self.height, &canvas.pixels)?;
         w.write(&self.startup_updates)?;
         w.write(&self.timing_interlaced)?;
         write_frame(
             w,
             self.published_width,
-            self.published.len() / self.published_width.max(1),
-            &self.published,
+            self.published_height,
+            &canvas.published,
         )
     }
 
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+    /// Also returns the woven surface and the last picture.
+    pub fn decode(r: &mut Reader<'_>) -> Result<(Self, Vec<u32>, Vec<u32>)> {
         let offset = r.position();
         let mut s = Self {
             remaining: r.read()?,
@@ -774,11 +731,11 @@ impl State for Scan {
                 Kind::Invariant("invalid GPU scan timing"),
             ));
         }
-        (s.width, s.height, s.pixels) = read_frame(r, true)?;
+        let (pixels, published);
+        (s.width, s.height, pixels) = read_frame(r, true)?;
         s.startup_updates = r.read()?;
         s.timing_interlaced = r.read()?;
-        let published_height;
-        (s.published_width, published_height, s.published) = read_frame(r, false)?;
+        (s.published_width, s.published_height, published) = read_frame(r, false)?;
         // Even between presentations and line zero, later scanlines can
         // change the working pixels independently of the published image.
         let x = s.crop_origin();
@@ -788,8 +745,8 @@ impl State for Scan {
             || (s.started && (s.width == 0 || s.line >= 256))
             || (!s.started
                 && (s.width != s.published_width
-                    || (s.height != published_height
-                        && !matches!((s.height, published_height), (239, 236) | (478, 472)))))
+                    || (s.height != s.published_height
+                        && !matches!((s.height, s.published_height), (239, 236) | (478, 472)))))
             || (s.count != 0 && s.published_width == 0)
             || (s.interlace && !s.height.is_multiple_of(2))
             || (!s.interlace && s.height > 240)
@@ -799,7 +756,7 @@ impl State for Scan {
                 Kind::Invariant("inconsistent GPU scanout"),
             ));
         }
-        Ok(s)
+        Ok((s, pixels, published))
     }
 }
 
@@ -872,7 +829,7 @@ mod tests {
         let mut gpu = Gpu::default();
         gpu.write(GP1, 0x0700_0000 | (258 << 10) | 24);
         gpu.write(GP1, 0x0300_0000);
-        gpu.vram.fill(31);
+        gpu.canvas.vram.fill(31);
         present(&mut gpu);
         gpu
     }
@@ -899,8 +856,8 @@ mod tests {
         let mut bytes = vec![0; Gpu::SIZE];
         encode(&gpu, &mut bytes).unwrap();
         let mut restored: Gpu = decode(&bytes).unwrap();
-        gpu.vram.fill(0x7c00);
-        restored.vram.fill(0x7c00);
+        gpu.canvas.vram.fill(0x7c00);
+        restored.canvas.vram.fill(0x7c00);
         present(&mut gpu);
         present(&mut restored);
         assert_eq!(gpu.frame(), restored.frame());
@@ -913,7 +870,7 @@ mod tests {
         let mut gpu = Gpu::default();
         gpu.write(GP1, 0x0600_0400);
         gpu.write(GP1, 0x0300_0000);
-        gpu.vram.fill(31);
+        gpu.canvas.vram.fill(31);
         present(&mut gpu);
         assert!(gpu.frame().0.iter().all(|&p| p == 0));
     }
@@ -923,7 +880,7 @@ mod tests {
         let mut gpu = Gpu::default();
         gpu.write(GP1, 0x0800_0027);
         gpu.write(GP1, 0x0300_0000);
-        gpu.vram.fill(31);
+        gpu.canvas.vram.fill(31);
         present(&mut gpu);
         present(&mut gpu);
         while gpu.scanline() != 100 {
@@ -934,7 +891,7 @@ mod tests {
         while gpu.scanline() != 101 {
             gpu.advance(gpu.cycles_until_event());
         }
-        gpu.vram.fill(0x7c00);
+        gpu.canvas.vram.fill(0x7c00);
         gpu.write(GP1, 0x0300_0000);
         present(&mut gpu);
         let (pixels, w, h) = gpu.frame();
@@ -958,7 +915,7 @@ mod tests {
         gpu.write(GP1, 0x0700_0000 | (255 << 10) | 16);
         gpu.write(GP1, 0x0800_0024);
         gpu.write(GP1, 0x0300_0000);
-        gpu.vram.fill(31);
+        gpu.canvas.vram.fill(31);
         present(&mut gpu);
         present(&mut gpu);
         assert_eq!(gpu.frame().2, 472);

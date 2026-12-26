@@ -1,14 +1,16 @@
 //! Native-resolution drawing; all primitives and GP0 transfers share VRAM.
 mod raster;
 
+use super::canvas::{Clut, Op, Pen};
 use super::enhanced::{
-    Geometry, Held, Source,
+    Enhanced, Geometry, Source,
     prim::{Corner, Prim, Target, triangle_area},
 };
 use super::{Gpu, Pending};
 use crate::precision::Precise;
-use raster::Span;
-pub(super) use raster::{Paint, color};
+#[cfg(feature = "hardware")]
+pub(super) use raster::DITHER;
+pub(super) use raster::{Paint, Span, color};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 #[derive(Clone, Copy, Default)]
@@ -30,7 +32,7 @@ pub(super) fn leftmost([a, b, c]: [Vertex; 3]) -> Vertex {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct Drawing {
     pub mode: u32,
     pub mask: u32,
@@ -38,28 +40,10 @@ pub(super) struct Drawing {
     pub clip: [u32; 2],
     pub offset: u32,
     pub allow_disable: bool,
-    palette_key: u32,
-    pub palette: [u16; 256],
-    tags: [u32; 256],
-    // Four VRAM words, low word first, matching the state's byte order.
-    texture: [u64; 256],
 }
 
-impl Default for Drawing {
-    fn default() -> Self {
-        Self {
-            mode: 0,
-            mask: 0,
-            window: 0,
-            clip: [0; 2],
-            offset: 0,
-            allow_disable: false,
-            palette_key: u32::MAX,
-            palette: [0; 256],
-            tags: [u32::MAX; 256],
-            texture: [0; 256],
-        }
-    }
+fn texture_depth(mode: u32) -> u32 {
+    ((mode >> 7) & 3).min(2)
 }
 
 fn signed(value: u32) -> i32 {
@@ -67,34 +51,8 @@ fn signed(value: u32) -> i32 {
 }
 
 impl Drawing {
-    pub fn invalidate_texture(&mut self) {
-        self.tags.fill(u32::MAX);
-    }
-    pub fn invalidate(&mut self) {
-        self.invalidate_texture();
-        self.palette_key = u32::MAX;
-    }
-
-    pub fn set_mode(&mut self, word: u32) {
-        let mode = word & if self.allow_disable { 0x3fff } else { 0x37ff };
-        if (mode ^ self.mode) & 0x81f != 0 || (mode & 0x180 == 0) != (self.mode & 0x180 == 0) {
-            self.invalidate_texture();
-        }
-        self.mode = mode;
-    }
-
-    fn depth(&self) -> u32 {
-        ((self.mode >> 7) & 3).min(2)
-    }
-
-    fn texture_slot(depth: u32, tag: u32) -> usize {
-        let x = tag & 1023;
-        let y = tag >> 10;
-        (if depth == 0 {
-            (y & 63) * 4 + ((x >> 2) & 3)
-        } else {
-            (y & 31) * 8 + ((x >> 2) & 7)
-        }) as usize
+    pub fn depth(&self) -> u32 {
+        texture_depth(self.mode)
     }
 
     fn vertex(&self, xy: u32, rgb: u32, uv: u32) -> Vertex {
@@ -114,54 +72,34 @@ impl Drawing {
 }
 
 impl Gpu {
-    /// Issue the same draw to the enhanced picture. Call this before drawing
-    /// natively, while VRAM still holds what the primitive's texels read.
-    /// `area` contains every native pixel that may change, if it is on screen.
-    fn enhance(
-        &mut self,
-        area: impl FnOnce() -> [i32; 4],
-        resolve: impl FnOnce(&Target<'_>) -> Option<Prim>,
-    ) {
-        let skip = self.skipped_rows();
-        let Some(enhanced) = &mut self.enhanced else {
-            return;
+    /// Draw, now or on the other thread. `area` is roughly how many pixels
+    /// change, if the cost does not tell.
+    pub(super) fn perform(&mut self, op: Op, area: i32) {
+        self.credit -= if self.worker.away() {
+            self.worker.record(op, area)
+        } else {
+            op.run(&mut self.canvas, &[]);
+            std::mem::take(&mut self.canvas.cache.keys.cost)
         };
-        let target = Target {
-            drawing: &self.drawing,
-            skip: skip.filter(|_| !enhanced.settings.deinterlace),
-            shift: enhanced.shift(),
-            // Mapping one half of a quad differently would tear its texture.
-            perspective: enhanced.settings.geometry == Geometry::Perspective
-                && enhanced.vertices.whole,
-        };
-        if let Some(prim) = resolve(&target) {
-            let source = Source {
-                vram: &self.vram,
-                palette: &self.drawing.palette,
-            };
-            enhanced.draw(&prim, source);
+    }
+
+    pub(super) fn set_mode(&mut self, word: u32) {
+        let d = &mut self.drawing;
+        let mode = word & if d.allow_disable { 0x3fff } else { 0x37ff };
+        let old = std::mem::replace(&mut d.mode, mode);
+        if (mode ^ old) & 0x81f != 0 || (mode & 0x180 == 0) != (old & 0x180 == 0) {
+            self.perform(Op::ForgetTexture, 0);
         }
-        let [x0, y0, x1, y1] = area();
-        let [left, top, right, bottom] = self.drawing.bounds();
-        let (x0, y0) = (x0.max(left), y0.max(top));
-        enhanced.touch([x0, y0, x1.min(right) - x0, y1.min(bottom) - y0]);
     }
 
     fn palette(&mut self, clut: u32) {
-        let d = &mut self.drawing;
-        let key = (clut & 0x7fff) | (d.depth() << 16);
-        if d.depth() == 2 || key == d.palette_key {
-            return;
+        if let Some(clut) = Clut::new(clut, &self.drawing) {
+            self.perform(Op::Palette(clut), 0);
         }
-        d.palette_key = key;
-        let count = if d.depth() == 0 { 16 } else { 256 };
-        #[cfg(feature = "profile")]
-        crate::profile::add(crate::profile::Counter::GpuPaletteEntries, count as u64);
-        self.credit -= count as i32;
-        let base = (clut as usize * 16) & 0x7ffff;
-        for (i, value) in d.palette[..count].iter_mut().enumerate() {
-            *value = self.vram[(base & !1023) | ((base + i) & 1023)];
-        }
+    }
+
+    fn style(&self, op: u8) -> Style {
+        Style::new(&self.drawing, op, self.skipped_rows())
     }
 
     pub(super) fn rectangle(&mut self, op: u8, words: &[u32]) {
@@ -181,10 +119,8 @@ impl Gpu {
         };
         let point = self.drawing.vertex(words[1], words[0], words[2]);
         let (x0, y0) = (signed(point.x as u32), signed(point.y as u32));
-        let [left, top, right, bottom] = self.drawing.bounds();
-        let start = left.max(x0);
-        let end = right.min(x0 + w);
-        if end <= start {
+        let [left, _, right, _] = self.drawing.bounds();
+        if right.min(x0 + w) <= left.max(x0) {
             return;
         }
         let du = if self.drawing.mode & 0x1000 != 0 {
@@ -197,35 +133,14 @@ impl Gpu {
         } else {
             1
         };
-        let area = || [x0, y0, x0 + w, y0 + h];
-        self.enhance(area, |target| {
-            let step = |d: i32| i64::from(d) << 12;
-            let origin = Vertex {
-                x: x0,
-                y: y0,
-                attr: point.attr,
-            };
-            let mut slopes = [[0; 2]; 5];
-            slopes[3][0] = step(du);
-            slopes[4][1] = step(dv);
-            target.rectangle(op, origin, [w, h], slopes)
-        });
-        let paint = Paint::new(&self.drawing, op);
-        for y in top.max(y0)..bottom.min(y0 + h) {
-            if self.skip_row(y as u32) {
-                continue;
-            }
-            self.credit -= end - start;
-            if op & 2 != 0 || self.drawing.mask & 2 != 0 {
-                self.credit -= (end + 1) / 2 - start / 2;
-            }
-            let mut attr = point.attr;
-            attr[3] += (start - x0) * du;
-            attr[4] += (y - y0) * dv;
-            let mut span = Span::new(attr);
-            span.dx[3] = (du as u32) << 12;
-            self.span(op, paint, y, start..end, span);
-        }
+        let rectangle = Rectangle {
+            style: self.style(op),
+            corner: [x0, y0],
+            size: [w, h],
+            attr: point.attr,
+            step: [du, dv],
+        };
+        self.perform(Op::Rectangle(rectangle), 0);
     }
 
     pub(super) fn line(&mut self, op: u8, words: &[u32]) {
@@ -256,60 +171,12 @@ impl Gpu {
         }
         let len = dx.max(dy.abs());
         self.credit -= 2 * len;
-        let [left, top, right, bottom] = self.drawing.bounds();
-        let step_x = step(dx, len.max(1));
-        let step_y = step(dy, len.max(1));
-        let paint = Paint::new(&self.drawing, op);
-        let slopes: [i32; 3] =
-            std::array::from_fn(|c| ((b.attr[c] - a.attr[c]) << 12) / len.max(1));
-        let point = |i: i32| {
-            let x = a.x + (((1_i64 << 31) - 1024 + step_x * i64::from(i)) >> 32) as i32;
-            let bias = 1024 * i64::from(dy < 0);
-            let y = a.y + (((1_i64 << 31) - bias + step_y * i64::from(i)) >> 32) as i32;
-            [x & 2047, y & 2047]
+        let line = Line {
+            style: self.style(op),
+            a,
+            b,
         };
-        if self.enhanced.is_some() {
-            self.enhance_line(op, a.attr, slopes, (0..=len).map(point));
-        }
-        for i in 0..=len {
-            let [x, y] = point(i);
-            if x < left || x >= right || y < top || y >= bottom || self.skip_row(y as u32) {
-                continue;
-            }
-            #[cfg(feature = "profile")]
-            crate::profile::add(crate::profile::Counter::GpuRasterPixels, 1);
-            let rgb = std::array::from_fn(|c| a.attr[c] + ((2048 + slopes[c] * i) >> 12));
-            paint.line_pixel(&mut self.vram[y as usize * 1024 + x as usize], x, y, rgb);
-        }
-    }
-
-    // Scaled lines keep the console's thickness and staircase. Each straight
-    // run of pixels is a rectangle whose color steps along its long side.
-    fn enhance_line(
-        &mut self,
-        op: u8,
-        color: [i32; 5],
-        slopes: [i32; 3],
-        points: impl Iterator<Item = [i32; 2]>,
-    ) {
-        let mut run: Option<Run> = None;
-        for (i, point) in (0..).zip(points) {
-            if run.as_mut().is_some_and(|run| run.extend(point)) {
-                continue;
-            }
-            if let Some(run) = run.replace(Run::new(i, point)) {
-                self.enhance(
-                    || run.area(),
-                    |target| run.resolve(target, op, color, slopes),
-                );
-            }
-        }
-        if let Some(run) = run {
-            self.enhance(
-                || run.area(),
-                |target| run.resolve(target, op, color, slopes),
-            );
-        }
+        self.perform(Op::Line(line), len);
     }
 
     pub(super) fn polygon(&mut self, op: u8, words: &[u32]) {
@@ -334,8 +201,7 @@ impl Gpu {
         };
         if textured && !second {
             let page = words[4 + usize::from(shaded)] >> 16;
-            self.drawing
-                .set_mode((self.drawing.mode & 0x3600) | (page & 0x9ff));
+            self.set_mode((self.drawing.mode & 0x3600) | (page & 0x9ff));
             self.palette(words[2] >> 16);
         }
         // The first word supplies both the opcode and the first color. A
@@ -358,84 +224,301 @@ impl Gpu {
         if !second && op & 8 != 0 {
             self.pending = Pending::Quad(op, [vertices[1], vertices[2]]);
         }
-        let precise = self.precise_corners(positions, second);
-        if second {
-            self.enhance_held();
-        }
-        self.triangle(op, vertices, precise);
+        let half = match self.pending {
+            _ if second => Half::Second,
+            Pending::Quad(..) => Half::First,
+            _ => Half::Neither,
+        };
+        self.triangle(op, vertices, positions, half);
     }
 
-    // Unrounded positions on screen, given each packed one's place in the
-    // command.
-    fn precise_corners(&mut self, words: [usize; 3], second: bool) -> [Option<Precise>; 3] {
-        let Some(e) = &mut self.enhanced else {
-            return [None; 3];
+    /// `words` are the places of the positions in the command.
+    fn triangle(&mut self, op: u8, v: [Vertex; 3], words: [usize; 3], half: Half) {
+        let mut triangle = Triangle {
+            style: self.style(op),
+            corners: v,
+            half,
+            precise: [None; 3],
+            whole: false,
         };
-        let [x, y] = [0, 11].map(|bit| f64::from(signed(self.drawing.offset >> bit)));
-        e.vertices.triangle(words, second).map(|vertex| {
-            vertex.map(|v| Precise {
-                x: v.x + x,
-                y: v.y + y,
-                z: v.z,
-            })
+        if let Some(e) = &mut self.enhancement {
+            // On screen, like the packed ones.
+            let [x, y] = [0, 11].map(|bit| f64::from(signed(self.drawing.offset >> bit)));
+            let vertices = e.vertices.triangle(words, half == Half::Second);
+            triangle.precise = vertices.map(|vertex| {
+                vertex.map(|v| Precise {
+                    x: v.x + x,
+                    y: v.y + y,
+                    z: v.z,
+                })
+            });
+            triangle.whole = e.vertices.whole;
+        }
+        let size = |p: [i32; 3]| p.iter().max().unwrap() - p.iter().min().unwrap();
+        if size(v.map(|p| p.y)) < 512 && size(v.map(|p| p.x)) < 1024 {
+            self.perform(Op::Triangle(triangle), 0);
+        } else if half == Half::Second && self.enhancement.is_some() {
+            self.perform(Op::Held(triangle.whole), 0);
+        }
+    }
+}
+
+/// The registers that a draw depends on.
+#[derive(Clone, Copy)]
+pub(super) struct Style {
+    pub op: u8,
+    pub mode: u32,
+    pub window: u32,
+    pub paint: Paint,
+    /// Left, top, right, bottom.
+    pub bounds: [i32; 4],
+    /// Parity of the rows on display, if those are to be left alone.
+    pub skip: Option<u32>,
+}
+
+impl Style {
+    fn new(drawing: &Drawing, op: u8, skip: Option<u32>) -> Self {
+        Self {
+            op,
+            mode: drawing.mode,
+            window: drawing.window,
+            paint: Paint::new(drawing, op),
+            bounds: drawing.bounds(),
+            skip,
+        }
+    }
+
+    fn depth(&self) -> u32 {
+        texture_depth(self.mode)
+    }
+
+    fn skips(&self, y: i32) -> bool {
+        self.skip == Some(y as u32 & 1)
+    }
+
+    /// Whether pixels depend on what was there.
+    fn reads_back(&self) -> bool {
+        self.op & 2 != 0 || self.paint.check != 0
+    }
+
+    /// Issue the same draw to the enhanced picture. Call this before drawing
+    /// natively, while VRAM still holds what the primitive's texels read.
+    /// `area` contains every native pixel that may change, if it is on screen.
+    fn enhance(
+        &self,
+        picture: &mut Enhanced,
+        source: Source<'_>,
+        area: [i32; 4],
+        perspective: bool,
+        resolve: impl FnOnce(&Target<'_>) -> Option<Prim>,
+    ) {
+        let target = Target {
+            style: self,
+            skip: self.skip.filter(|_| !picture.settings.deinterlace),
+            shift: picture.shift(),
+            perspective,
+        };
+        if let Some(prim) = resolve(&target) {
+            picture.draw(&prim, source);
+        }
+        let [x0, y0, x1, y1] = area;
+        let [left, top, right, bottom] = self.bounds;
+        let (x0, y0) = (x0.max(left), y0.max(top));
+        picture.touch([x0, y0, x1.min(right) - x0, y1.min(bottom) - y0]);
+    }
+}
+
+pub(super) struct Rectangle {
+    style: Style,
+    corner: [i32; 2],
+    size: [i32; 2],
+    attr: [i32; 5],
+    /// Of U along X, and V along Y.
+    step: [i32; 2],
+}
+
+impl Rectangle {
+    pub fn draw(&self, pen: &mut impl Pen) {
+        let [x0, y0] = self.corner;
+        let [w, h] = self.size;
+        let [du, dv] = self.step;
+        let [left, top, right, bottom] = self.style.bounds;
+        let start = left.max(x0);
+        let end = right.min(x0 + w);
+        for y in top.max(y0)..bottom.min(y0 + h) {
+            if self.style.skips(y) {
+                continue;
+            }
+            pen.charge(end - start);
+            if self.style.reads_back() {
+                pen.charge((end + 1) / 2 - start / 2);
+            }
+            let mut attr = self.attr;
+            attr[3] += (start - x0) * du;
+            attr[4] += (y - y0) * dv;
+            let mut span = Span::new(attr);
+            span.dx[3] = (du as u32) << 12;
+            pen.span(&self.style, y, start..end, span);
+        }
+    }
+
+    pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
+        let ([x, y], [w, h]) = (self.corner, self.size);
+        let area = [x, y, x + w, y + h];
+        self.style.enhance(picture, source, area, false, |target| {
+            let [du, dv] = self.step.map(|d| i64::from(d) << 12);
+            let attr = self.attr;
+            let mut slopes = [[0; 2]; 5];
+            slopes[3][0] = du;
+            slopes[4][1] = dv;
+            target.rectangle(Vertex { x, y, attr }, [w, h], slopes)
+        });
+    }
+}
+
+/// From left to right.
+pub(super) struct Line {
+    style: Style,
+    a: Vertex,
+    b: Vertex,
+}
+
+impl Line {
+    fn len(&self) -> i32 {
+        (self.b.x - self.a.x).max((self.b.y - self.a.y).abs())
+    }
+
+    fn slopes(&self) -> [i32; 3] {
+        let len = self.len().max(1);
+        std::array::from_fn(|c| ((self.b.attr[c] - self.a.attr[c]) << 12) / len)
+    }
+
+    fn points(&self) -> impl Iterator<Item = [i32; 2]> + use<> {
+        let (a, len) = (self.a, self.len());
+        let dy = self.b.y - a.y;
+        let step_x = step(self.b.x - a.x, len.max(1));
+        let step_y = step(dy, len.max(1));
+        (0..=len).map(move |i| {
+            let x = a.x + (((1_i64 << 31) - 1024 + step_x * i64::from(i)) >> 32) as i32;
+            let bias = 1024 * i64::from(dy < 0);
+            let y = a.y + (((1_i64 << 31) - bias + step_y * i64::from(i)) >> 32) as i32;
+            [x & 2047, y & 2047]
         })
     }
 
-    // Hold a quad's first half if its texture could follow depth, because that
-    // takes all four corners. The console draws its own half meanwhile. That
-    // shows if the quad's texture is itself, or if the display gets to where
-    // it is being drawn: the enhanced half is then late, as on a slower GPU.
-    fn enhance_triangle(&mut self, op: u8, corners: [Corner; 3]) {
-        let first = matches!(self.pending, Pending::Quad(..));
-        let mut held = None;
-        self.enhance(
-            || triangle_area(corners.map(|c| c.vertex)),
-            |target| {
-                if first && op & 4 != 0 && target.perspective {
-                    let skip = target.skip;
-                    held = Some(Held { op, corners, skip });
-                    return None;
-                }
-                target.triangle(op, corners)
-            },
-        );
-        if let Some(e) = &mut self.enhanced {
-            e.held = held;
+    pub fn draw(&self, vram: &mut [u16]) {
+        let [left, top, right, bottom] = self.style.bounds;
+        let slopes = self.slopes();
+        for (i, [x, y]) in (0..).zip(self.points()) {
+            if x < left || x >= right || y < top || y >= bottom || self.style.skips(y) {
+                continue;
+            }
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuRasterPixels, 1);
+            let rgb = std::array::from_fn(|c| self.a.attr[c] + ((2048 + slopes[c] * i) >> 12));
+            let pixel = &mut vram[y as usize * 1024 + x as usize];
+            self.style.paint.line_pixel(pixel, x, y, rgb);
+        }
+    }
+
+    // Scaled lines keep the console's thickness and staircase. Each straight
+    // run of pixels is a rectangle whose color steps along its long side.
+    pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
+        let slopes = self.slopes();
+        let mut issue = |run: Run| {
+            self.style
+                .enhance(picture, source, run.area(), false, |target| {
+                    run.resolve(target, self.a.attr, slopes)
+                });
+        };
+        let mut run: Option<Run> = None;
+        for (i, point) in (0..).zip(self.points()) {
+            if run.as_mut().is_some_and(|run| run.extend(point)) {
+                continue;
+            }
+            if let Some(run) = run.replace(Run::new(i, point)) {
+                issue(run);
+            }
+        }
+        if let Some(run) = run {
+            issue(run);
+        }
+    }
+}
+
+/// Which part of a quad a triangle is.
+#[derive(Clone, Copy, PartialEq)]
+enum Half {
+    Neither,
+    First,
+    Second,
+}
+
+#[derive(Clone)]
+pub(super) struct Triangle {
+    style: Style,
+    corners: [Vertex; 3],
+    half: Half,
+    // Only for the enhanced picture: unrounded corners on screen, and whether
+    // every one so far is known, also of the quad's other half.
+    precise: [Option<Precise>; 3],
+    whole: bool,
+}
+
+impl Triangle {
+    pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
+        if self.half == Half::Second {
+            Self::enhance_held(picture, source, self.whole);
+        }
+        // Hold a quad's first half if its texture could follow depth, because
+        // that takes all four corners. The console draws its own half
+        // meanwhile. That shows if the quad's texture is itself, or if the
+        // display gets to where it is being drawn: the enhanced half is then
+        // late, as on a slower GPU.
+        let perspective = self.perspective(picture, self.whole);
+        let held = self.half == Half::First && self.style.op & 4 != 0 && perspective;
+        self.issue(picture, source, perspective, held);
+        if held {
+            picture.held = Some(self.clone());
         }
     }
 
     /// Draw the first half of a quad once its last corner is known, or if
     /// that will never arrive.
-    pub(super) fn enhance_held(&mut self) {
-        let held = self.enhanced.as_mut().and_then(|e| e.held.take());
-        if let Some(Held { op, corners, skip }) = held {
-            self.enhance(
-                || triangle_area(corners.map(|c| c.vertex)),
-                |target| Target { skip, ..*target }.triangle(op, corners),
-            );
+    pub fn enhance_held(picture: &mut Enhanced, source: Source<'_>, whole: bool) {
+        if let Some(held) = picture.held.take() {
+            let perspective = held.perspective(picture, whole);
+            held.issue(picture, source, perspective, false);
         }
     }
 
-    fn triangle(&mut self, op: u8, mut v: [Vertex; 3], precise: [Option<Precise>; 3]) {
-        let core = leftmost(v);
-        let corners = v;
+    // Mapping one half of a quad differently would tear its texture.
+    fn perspective(&self, picture: &Enhanced, whole: bool) -> bool {
+        picture.settings.geometry == Geometry::Perspective && whole
+    }
+
+    fn issue(&self, picture: &mut Enhanced, source: Source<'_>, perspective: bool, held: bool) {
+        let area = triangle_area(self.corners);
+        self.style
+            .enhance(picture, source, area, perspective, |target| {
+                let corners = std::array::from_fn(|i| Corner {
+                    vertex: self.corners[i],
+                    precise: self.precise[i],
+                });
+                (!held).then(|| target.triangle(corners))?
+            });
+    }
+
+    pub fn draw(&self, pen: &mut impl Pen) {
+        let op = self.style.op;
+        let core = leftmost(self.corners);
+        let mut v = self.corners;
         v.sort_by_key(|p| p.y);
         let [a, b, c] = v;
-        if c.y - a.y >= 512 || a.x.max(b.x).max(c.x) - core.x >= 1024 {
-            return;
-        }
-        self.enhance_triangle(
-            op,
-            std::array::from_fn(|i| Corner {
-                vertex: corners[i],
-                precise: precise[i],
-            }),
-        );
         let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
         if area == 0 {
             return;
         }
-        let paint = Paint::new(&self.drawing, op);
         // Quantize each derivative separately, then seed at the leftmost vertex.
         let mut origin = Span::new(core.attr);
         let mut dy = [0; 5];
@@ -453,7 +536,7 @@ impl Gpu {
             origin.dx[i] = slope(db * (c.y - a.y) - dc * (b.y - a.y));
             *step_y = slope(dc * (b.x - a.x) - db * (c.x - a.x));
         }
-        let [left, top, right, bottom] = self.drawing.bounds();
+        let [left, top, right, bottom] = self.style.bounds;
         let long = edge(a, c);
         let upper = edge(a, b);
         let lower = edge(b, c);
@@ -466,10 +549,10 @@ impl Gpu {
             .flat_map(|(lo, hi)| triangle_rows(lo, hi, core.y, top, bottom))
         {
             if y < top || y >= bottom {
-                self.credit -= 2;
+                pen.charge(2);
                 continue;
             }
-            if self.skip_row(y as u32) {
+            if self.style.skips(y) {
                 continue;
             }
             let base = long(raw_y);
@@ -486,13 +569,13 @@ impl Gpu {
             if width <= 0 {
                 continue;
             }
-            self.credit -= if op & 0x14 != 0 {
+            pen.charge(if op & 0x14 != 0 {
                 width * 2
-            } else if op & 2 != 0 || self.drawing.mask & 2 != 0 {
+            } else if self.style.reads_back() {
                 width + (width + 1) / 2
             } else {
                 width
-            };
+            });
             let x_offset = (raw_x + start - x0 - core.x) as u32;
             let y_offset = (raw_y - core.y) as u32;
             let attr = std::array::from_fn(|i| {
@@ -500,9 +583,8 @@ impl Gpu {
                     .wrapping_add(origin.dx[i].wrapping_mul(x_offset))
                     .wrapping_add(dy[i].wrapping_mul(y_offset))
             });
-            self.span(
-                op,
-                paint,
+            pen.span(
+                &self.style,
                 y,
                 start..end,
                 Span {
@@ -558,13 +640,7 @@ impl Run {
         [x, y + dy.min(0), x + dx + 1, y + dy.max(0) + 1]
     }
 
-    fn resolve(
-        self,
-        target: &Target<'_>,
-        op: u8,
-        color: [i32; 5],
-        slopes: [i32; 3],
-    ) -> Option<Prim> {
+    fn resolve(self, target: &Target<'_>, color: [i32; 5], slopes: [i32; 3]) -> Option<Prim> {
         let last = self.len - 1;
         let [dx, dy] = self.step;
         let [x, y, right, bottom] = self.area();
@@ -575,7 +651,7 @@ impl Run {
         for (step, slope) in steps.iter_mut().zip(slopes) {
             *step = [dx, dy].map(|d| i64::from(d * slope));
         }
-        let mut prim = target.rectangle(op, origin, [right - x, bottom - y], steps)?;
+        let mut prim = target.rectangle(origin, [right - x, bottom - y], steps)?;
         for i in 0..3 {
             let value = (color[i] << 12) + slopes[i] * first;
             prim.attr[i].base = prim.attr[i].base.wrapping_add((value as u32) << 12);
@@ -643,7 +719,7 @@ impl State for Vertex {
 }
 
 impl State for Drawing {
-    const SIZE: usize = 7 * u32::SIZE + bool::SIZE + 256 * (5 * u16::SIZE + u32::SIZE);
+    const SIZE: usize = 6 * u32::SIZE + bool::SIZE;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.mode)?;
@@ -651,13 +727,7 @@ impl State for Drawing {
         w.write(&self.window)?;
         w.write(&self.clip)?;
         w.write(&self.offset)?;
-        w.write(&self.allow_disable)?;
-        // Like Beetle's CLUT_Cache and TexCache_Data, these are hardware
-        // latches: cached texels may differ from VRAM and hits affect timing.
-        w.write(&self.palette_key)?;
-        w.write(&self.palette)?;
-        w.write(&self.tags)?;
-        w.write(&self.texture)
+        w.write(&self.allow_disable)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -669,32 +739,17 @@ impl State for Drawing {
             clip: r.read()?,
             offset: r.read()?,
             allow_disable: r.read()?,
-            palette_key: r.read()?,
-            palette: r.read()?,
-            tags: r.read()?,
-            texture: r.read()?,
         };
         if d.mode > 0x3fff
             || d.mask > 3
             || d.window > 0xfffff
             || d.clip.iter().any(|&v| v > 0xfffff)
             || d.offset > 0x3fffff
-            || (d.palette_key != u32::MAX && d.palette_key & !0x17fff != 0)
         {
             return Err(Error::new(
                 offset,
                 Kind::Invariant("invalid GPU drawing registers"),
             ));
-        }
-        for (slot, &tag) in d.tags.iter().enumerate() {
-            if tag != u32::MAX
-                && (tag & !0x7fffc != 0 || Self::texture_slot(d.depth(), tag) != slot)
-            {
-                return Err(Error::new(
-                    offset,
-                    Kind::Invariant("invalid GPU texture tag"),
-                ));
-            }
         }
         Ok(d)
     }
