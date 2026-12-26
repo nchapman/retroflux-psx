@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 
+mod canvas;
 mod display;
 mod draw;
 mod enhanced;
@@ -13,16 +14,19 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod worker;
 
 use crate::precision::Tag;
+use canvas::{Canvas, Lendable, Op};
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
-use enhanced::Enhanced;
+use enhanced::Enhancement;
 pub(crate) use enhanced::Picture;
-#[cfg(feature = "hardware")]
-pub(crate) use enhanced::vulkan::Vulkan;
 pub(crate) use enhanced::{Geometry, MAX_SOFTWARE_SHIFT, Settings};
+#[cfg(feature = "hardware")]
+pub(crate) use enhanced::{gles::Gles, hardware::Drawer, vulkan::Vulkan};
 use transfer::Cursor;
+use worker::Worker;
 
 #[derive(Clone, Copy, Default)]
 enum Pending {
@@ -37,7 +41,8 @@ enum Pending {
 /// GPU registers, command and transfer state, VRAM and the running scanout.
 #[cfg_attr(test, derive(Clone))]
 pub struct Gpu {
-    vram: Box<[u16]>,
+    canvas: Lendable,
+    worker: Worker,
     fifo: VecDeque<u32>,
     pending: Pending,
     credit: i32,
@@ -48,14 +53,16 @@ pub struct Gpu {
     irq: bool,
     data: u32,
     latch: u32,
-    // Never part of a save state, and never read back by the console.
-    enhanced: Option<Box<Enhanced>>,
+    // Never part of a save state, and never read back by the console. The
+    // picture itself is with the canvas.
+    enhancement: Option<Box<Enhancement>>,
 }
 
 impl Default for Gpu {
     fn default() -> Self {
         Self {
-            vram: vec![0; 1024 * 512].into_boxed_slice(),
+            canvas: Canvas::default().into(),
+            worker: Worker::default(),
             fifo: VecDeque::with_capacity(32),
             pending: Pending::Command,
             credit: 0,
@@ -66,7 +73,7 @@ impl Default for Gpu {
             irq: false,
             data: 0,
             latch: 0,
-            enhanced: None,
+            enhancement: None,
         }
     }
 }
@@ -88,7 +95,7 @@ impl Gpu {
         match address & !3 {
             0x1f80_1810 if self.can_write() => {
                 self.fifo.push_back(word);
-                if let Some(e) = &mut self.enhanced {
+                if let Some(e) = &mut self.enhancement {
                     e.vertices.push(word);
                 }
                 self.issue();
@@ -100,26 +107,27 @@ impl Gpu {
 
     /// Describe the vertex that the next GP0 word is a copy of.
     pub(crate) fn tag(&mut self, tag: Tag) {
-        if let Some(e) = &mut self.enhanced {
+        if let Some(e) = &mut self.enhancement {
             e.vertices.next = tag;
         }
     }
 
     #[cfg(test)]
     pub(crate) fn scaled(&mut self, x: usize, y: usize) -> u16 {
-        self.enhanced.as_mut().unwrap().pixel(x, y)
+        self.canvas.enhanced.as_mut().unwrap().pixel(x, y)
     }
 
     /// Largest dimensions of the enhanced picture relative to the console's.
     /// The host asks before it lends a GPU, so this does not shrink if there
     /// turns out to be none.
     pub fn video_scale(&self) -> u32 {
-        self.enhanced.as_ref().map_or(1, |e| 1 << e.settings.shift)
+        let enhancement = self.enhancement.as_ref();
+        enhancement.map_or(1, |e| 1 << e.settings.shift)
     }
 
     /// The next `words` queued words are leaving the FIFO.
     fn popped(&mut self, words: usize) {
-        if let Some(e) = &mut self.enhanced {
+        if let Some(e) = &mut self.enhancement {
             e.vertices.pop(words);
         }
     }
@@ -193,14 +201,16 @@ impl Gpu {
     fn control(&mut self, word: u32) {
         match word >> 24 {
             0 | 1 => {
-                self.enhance_upload();
-                self.enhance_held();
+                if self.enhancement.is_some() {
+                    self.perform(Op::Abort, 0);
+                }
                 self.popped(self.fifo.len());
                 self.fifo.clear();
                 self.pending = Pending::Command;
                 self.credit = self.credit.max(0);
                 if word >> 24 == 0 {
                     self.drawing = Drawing::default();
+                    self.perform(Op::Reset, 0);
                     self.display = Display::default();
                     self.update_display_timing();
                     self.irq = false;
@@ -315,7 +325,7 @@ impl Gpu {
             *dst = word;
         }
         match op {
-            1 => self.drawing.invalidate(),
+            1 => self.perform(Op::Forget, 0),
             2 => self.fill(first, packet[1], packet[2]),
             0x1f => self.irq = true,
             0x20..=0x3f => self.polygon(op, &packet),
@@ -323,7 +333,7 @@ impl Gpu {
             0x60..=0x7f => self.rectangle(op, &packet),
             0x80..=0x9f => self.copy(packet[1], packet[2], packet[3]),
             0xa0..=0xdf => self.transfer(op, packet[1], packet[2]),
-            0xe1 => self.drawing.set_mode(first),
+            0xe1 => self.set_mode(first),
             0xe2 => self.drawing.window = first & 0xfffff,
             0xe3 | 0xe4 => self.drawing.clip[usize::from(op - 0xe3)] = first & 0xfffff,
             0xe5 => self.drawing.offset = first & 0x3fffff,

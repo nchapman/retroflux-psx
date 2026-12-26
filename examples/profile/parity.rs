@@ -103,29 +103,31 @@ pub(super) fn picture(
 }
 
 /// Pixels of the stock picture that are not the first subpixel of the
-/// enhanced one, or every pixel if the shapes are unrelated.
-fn differing(stock: &Image, enhanced: &Image) -> usize {
+/// enhanced one, or every pixel if the shapes are unrelated. Then, how many of
+/// them are off by more than the console's smallest step in a color.
+fn differing(stock: &Image, enhanced: &Image) -> [usize; 2] {
     let [w, h] = stock.size;
     let [width, height] = enhanced.size;
     let scale = width / w.max(1);
     if [w * scale, h * scale] != [width, height] {
-        return w * h;
+        return [w * h; 2];
     }
     let (stock, enhanced) = (
         stock.pixels.as_chunks::<4>().0,
         enhanced.pixels.as_chunks::<4>().0,
     );
-    (0..h)
-        .map(|y| {
-            let row = &enhanced[y * scale * width..][..width];
-            let native = &stock[y * w..][..w];
-            native
-                .iter()
-                .zip(row.iter().step_by(scale))
-                .filter(|(a, b)| a != b)
-                .count()
-        })
-        .sum()
+    let mut counts = [0; 2];
+    for y in 0..h {
+        let row = &enhanced[y * scale * width..][..width];
+        let native = &stock[y * w..][..w];
+        for (a, b) in native.iter().zip(row.iter().step_by(scale)) {
+            let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+            counts[0] += usize::from(off > Some(0));
+            // Five bits of color become eight, so a step is 8 or 9.
+            counts[1] += usize::from(off > Some(9));
+        }
+    }
+    counts
 }
 
 /// The baseline must be independent of the GPU renderer, which is the default.
@@ -147,7 +149,7 @@ pub(super) fn compare(
 ) -> Result<Value, CoreError> {
     require_software(stock.wants_hardware())?;
     let [mut a, mut b] = [stock, enhanced].map(Machine::new);
-    let (mut frames, mut pixels, mut first, mut worst) = (0, 0, None, (0, 0));
+    let (mut frames, mut pixels, mut far, mut first, mut worst) = (0, 0, 0, None, (0, 0));
     for (i, pad) in script.iter().enumerate() {
         a.step(*pad)?;
         b.step(*pad)?;
@@ -160,16 +162,17 @@ pub(super) fn compare(
         if ((i + 1) % STATE_INTERVAL == 0 || i + 1 == script.len()) && a.state()? != b.state()? {
             return Err(format!("console state differs at frame {}", i + 1).into());
         }
-        let count = differing(a.video.inner(), b.video.inner());
+        let [count, more] = differing(a.video.inner(), b.video.inner());
         if count != 0 {
             frames += 1;
             pixels += count;
+            far += more;
             first.get_or_insert(i + 1);
-            worst = worst.max((count, i + 1));
+            worst = worst.max((more, i + 1));
         }
     }
     Ok(json!({
         "frames": script.len(),
-        "picture": {"frames": frames, "pixels": pixels, "first": first, "worst": worst},
+        "picture": {"frames": frames, "pixels": pixels, "far": far, "first": first, "worst": worst},
     }))
 }

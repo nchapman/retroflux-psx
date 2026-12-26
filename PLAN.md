@@ -104,7 +104,8 @@ reads, that timing depends on and that states save. With an enhancement on,
 renderer that owns a scaled copy of VRAM and is only ever shown.
 
 - Textures and palettes come from 1× VRAM, so there is no scaled texture to
-  go stale. Uploads and restored states replicate native pixels.
+  go stale. The GPU keeps decoded pages until something writes to them.
+  Uploads and restored states replicate native pixels.
 - [`precision.rs`](src/precision.rs) follows projected vertices from the GTE
   through registers and RAM to GPU commands. A vertex whose rounded position
   does not match the command is drawn as the console would.
@@ -112,23 +113,33 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
   combs moving objects. The enhanced picture draws every row and, like Beetle
   PSX's hardware renderers, reads both fields once the frame is complete.
 - [`software.rs`](src/gpu/enhanced/software.rs) and
-  [`hardware.rs`](src/gpu/enhanced/hardware.rs) draw the same
-  [primitives](src/gpu/enhanced/prim.rs) in integer math and must agree on
-  every pixel. [`lanes.rs`](src/gpu/enhanced/lanes.rs) spreads the software one
-  over up to four threads, each with its own rows, while the console continues.
-  The number of threads never changes a pixel. The GPU one collects a frame,
-  bins it into tiles and runs a compute shader.
+  [`scene.rs`](src/gpu/enhanced/scene.rs) draw the same
+  [primitives](src/gpu/enhanced/prim.rs). Software draws them in integer math.
+  The GPU draws triangles, so that it can use the parts that every GPU is
+  fastest at. It may round a color, texel or edge the other way; tests limit
+  how often and by how much. [`lanes.rs`](src/gpu/enhanced/lanes.rs) spreads
+  the software one over up to four threads, each with its own rows, while the
+  console and its own drawing thread continue. The number of threads never
+  changes a pixel. `scene.rs` collects a frame and merges draws that need no
+  particular order; both APIs draw the result with the same
+  [shader](src/gpu/enhanced/scene.glsl) and
+  [passes](src/gpu/enhanced/passes.rs).
 - The GPU is the frontend's, through the SDK's hardware video.
   [`vulkan.rs`](src/gpu/enhanced/vulkan.rs) keeps scaled VRAM there, draws into
   the image that the frontend shows and never reads it back. It submits draws
   itself and leaves only the last pass to the frontend, which may drop a frame
   with its commands. A new context starts over from the console's VRAM.
-- A frontend without Vulkan gets software pictures. A GPU that lacks what the
+- [`gles.rs`](src/gpu/enhanced/gles.rs) does the same through OpenGL ES, which
+  is all that some handhelds have. We offer Vulkan first. Version 3.0 is
+  enough. The frontend shares its context, so we put back the state that we
+  change.
+- A frontend with neither gets software pictures. A GPU that lacks what the
   renderer needs shows software pictures through the same context, and one that
   runs out of memory drops to a lower scale. Any other GPU error, such as a
   lost device, ends the session.
 - [`build.rs`](build.rs) compiles the shaders to SPIR-V, so the core contains no
-  shader compiler. They need Vulkan 1.0 and no optional features.
+  shader compiler of its own. OpenGL ES drivers compile the same source. The
+  shaders need no optional features of either API.
 
 ## Design for branching from day one
 

@@ -341,14 +341,27 @@ establishes a gameplay win.
 
 `mise run check` covers the software renderer. `mise run test:hardware`
 compares it with the GPU one on this machine, and needs a Vulkan driver. On
-macOS that is MoltenVK (`brew install molten-vk`). Tests and tools run the GPU
-renderer on the SDK's `OffscreenVideo`, which stands in for a frontend and
-copies pictures back to compare them. An export never does.
+macOS that is MoltenVK (`brew install molten-vk`). On Linux, also run
+`mise run test:gles`, since the two hand the same work to the GPU in their own
+ways. Tests and tools run the GPU renderer on the SDK's `OffscreenVideo`, which
+stands in for a frontend and copies pictures back to compare them. An export
+never does.
 
-After changing `vulkan.rs`, also run them under the Khronos validation layer
-with `validate_sync` and `syncval_shader_accesses_heuristic` on in a
-`vk_layer_settings.txt`. It says nothing if synchronization checks are off, so
-first remove a barrier and see it complain.
+A GPU may round a color, texel or edge the other way, so these tests limit how
+many pixels differ and by how much. Do not raise a limit to pass on one GPU
+before you know which draw differs and why. Small GPUs can also give up on a
+draw that takes too long, which leaves it unfinished; the kernel log says so.
+
+`mise run bench:hardware` times typical frames without a game, in software and
+on the GPU, and prints what the driver offers. `PSX_GPU=gles` selects OpenGL ES
+for that and for the replays below. The number of milliseconds is what
+enhancement adds to the console alone, without the time to show the picture.
+
+The comparisons above cannot see a missing barrier or a wrong image layout, which one
+driver forgives and another does not. After changing `vulkan.rs` or `scene.rs`,
+also run `mise run test:validation`. It needs the Khronos validation layer, for
+which `VK_LAYER_PATH` may have to name the directory, can take an hour
+and fails on any message. Arguments select tests by name.
 
 To replay every frozen route beside the stock machine, and fail if RAM, audio,
 saves or states differ:
@@ -359,11 +372,11 @@ python3 -B tools/enhanced_run.py --exact \
 ```
 
 Without geometry correction or deinterlacing, `--exact` also finds each stock pixel in the
-enhanced picture. To require that both renderers agree on every pixel:
+enhanced picture. To count the pixels in which the two renderers differ:
 
 ```sh
 scaled=retroflux_psx_internal_resolution=2x,retroflux_psx_geometry_correction=textures
-python3 -B tools/enhanced_run.py --exact --features hardware \
+python3 -B tools/enhanced_run.py --features hardware \
   --against "$scaled,retroflux_psx_renderer=software" --options "$scaled"
 ```
 

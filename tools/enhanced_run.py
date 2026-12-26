@@ -50,7 +50,7 @@ def main():
     parser.add_argument('--options', default='retroflux_psx_internal_resolution=2x',
                         help='comma-separated core options, as key=value')
     parser.add_argument('--against', default='', help='options of the baseline (default: stock), which may not '
-                        'use the GPU. With --exact and the same resolution, such as of another renderer, every pixel must match')
+                        'use the GPU. At the same resolution, such as of another renderer, this counts every pixel that differs')
     parser.add_argument('--suite', action='append', choices=['ntsc', 'ntsc-wipeout'])
     parser.add_argument('--case')
     parser.add_argument('--frames', type=int, help='stop after this many frames')
@@ -81,7 +81,8 @@ def main():
             failed += bool(bad)
             detail = error or (f"{row['frames']} frames, stock pixels moved in "
                                f"{moved['frames']} (total {moved['pixels']}, "
-                               f"first {moved['first']}, worst {moved['worst']})")
+                               f"{moved['far']} by more than a color step, at most {moved['worst'][0]} in frame {moved['worst'][1]}), "
+                               f"first in {moved['first']}")
             print(f"{'FAIL' if bad else 'PASS'} {case['suite']}/{case['id']}: {detail}", flush=True)
     print(f'{len(work) - failed} passed, {failed} failed')
     sys.exit(bool(failed))

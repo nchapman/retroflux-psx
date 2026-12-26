@@ -49,7 +49,23 @@ run = "cargo test --locked --release --lib cpu::"
 [tasks."test:hardware"]
 depends = ["lock"]
 description = "Compare the GPU renderer with the software one on a physical GPU"
-run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored --test-threads=1"
+run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored --test-threads=1 --skip time_"
+
+[tasks."test:gles"]
+depends = ["lock"]
+description = "The same over OpenGL ES 3.0 (Linux)"
+env = { PSX_GPU = "gles" }
+run = "cargo test --locked --release --features hardware --lib enhanced:: -- --ignored --test-threads=1 --skip time_"
+
+[tasks."test:validation"]
+depends = ["lock"]
+description = "Run the Vulkan tests under the Khronos validation layer and fail on any message (slow)"
+run = "sh tools/validate_vulkan.sh"
+
+[tasks."bench:hardware"]
+depends = ["lock"]
+description = "Time typical enhanced frames in software and on the GPU (PSX_GPU=vulkan or gles)"
+run = "cargo test --locked --release --features hardware --lib time_typical_frames -- --ignored --nocapture"
 
 [tasks.audit]
 depends = ["lock"]

@@ -69,13 +69,13 @@ fn scaled(gpu: &mut Gpu, x: usize, y: usize) -> u16 {
 
 /// The console's picture survives as the top-left subpixel of every pixel.
 fn assert_contains_native(gpu: &mut Gpu, context: &str) {
-    let surface = gpu.enhanced.as_mut().unwrap().pixels();
+    let surface = gpu.canvas.enhanced.as_mut().unwrap().pixels();
     assert_surface_contains_native(gpu, &surface, context);
 }
 
 fn assert_surface_contains_native(gpu: &Gpu, surface: &[u16], context: &str) {
-    let shift = gpu.enhanced.as_ref().unwrap().shift();
-    for (y, native) in gpu.vram.as_chunks::<1024>().0.iter().enumerate() {
+    let shift = gpu.canvas.enhanced.as_ref().unwrap().shift();
+    for (y, native) in gpu.canvas.vram.as_chunks::<1024>().0.iter().enumerate() {
         let row = &surface[y << (10 + 2 * shift)..][..1024 << shift];
         let row = row.iter().step_by(1 << shift);
         let differs = row.zip(native).position(|(a, b)| a != b);
@@ -167,7 +167,7 @@ fn random_command_within(r: &mut Random, gpu: &mut Gpu, right: u32) {
 }
 
 fn fill_noise(r: &mut Random, gpu: &mut Gpu) {
-    for pixel in &mut gpu.vram {
+    for pixel in &mut gpu.canvas.vram {
         let noise = r.next();
         *pixel = if noise >> 30 == 0 { 0 } else { noise as u16 };
     }
@@ -251,7 +251,7 @@ fn unscaled_sprites_keep_whole_texels_however_they_are_drawn() {
         }
         for y in 0..64 {
             for x in 0..64 {
-                let native = gpu.vram[(y / 4) * 1024 + x / 4];
+                let native = gpu.canvas.vram[(y / 4) * 1024 + x / 4];
                 assert_ne!(native, 0);
                 assert_eq!(scaled(&mut gpu, x, y), native, "({x}, {y})");
             }
@@ -261,10 +261,10 @@ fn unscaled_sprites_keep_whole_texels_however_they_are_drawn() {
 
 /// Every pixel's block repeats its native pixel.
 fn assert_replicates_native(gpu: &mut Gpu, context: &str) {
-    let shift = gpu.enhanced.as_ref().unwrap().shift();
+    let shift = gpu.canvas.enhanced.as_ref().unwrap().shift();
     for y in 0..512 << shift {
         for x in 0..1024 << shift {
-            let native = gpu.vram[(y >> shift) * 1024 + (x >> shift)];
+            let native = gpu.canvas.vram[(y >> shift) * 1024 + (x >> shift)];
             assert_eq!(scaled(gpu, x, y), native, "{context}: ({x}, {y})");
         }
     }
@@ -309,7 +309,7 @@ fn scaled_pixels_match_the_reviewed_reference() {
             random_command(&mut r, &mut gpu);
         }
         let mut hash = blake3::Hasher::new();
-        for pixel in gpu.enhanced.as_mut().unwrap().pixels() {
+        for pixel in gpu.canvas.enhanced.as_mut().unwrap().pixels() {
             hash.update(&pixel.to_le_bytes());
         }
         assert_eq!(&hash.finalize().to_hex()[..16], expected);
@@ -325,11 +325,17 @@ fn overwritten_textures_are_sampled_fresh() {
     send(&mut gpu, &sprite);
     send(&mut gpu, &[0x0200_ff00, 640, 0x0010_0010]);
     send(&mut gpu, &sprite);
-    assert_eq!((gpu.vram[0], scaled(&mut gpu, 0, 0)), (0x001f, 0x03e0));
+    assert_eq!(
+        (gpu.canvas.vram[0], scaled(&mut gpu, 0, 0)),
+        (0x001f, 0x03e0)
+    );
     // Once the program invalidates the cache, both agree.
     send(&mut gpu, &[0x0100_0000]);
     send(&mut gpu, &sprite);
-    assert_eq!((gpu.vram[0], scaled(&mut gpu, 0, 0)), (0x03e0, 0x03e0));
+    assert_eq!(
+        (gpu.canvas.vram[0], scaled(&mut gpu, 0, 0)),
+        (0x03e0, 0x03e0)
+    );
 }
 
 #[test]
@@ -403,7 +409,7 @@ fn any_number_of_threads_draws_the_same_picture() {
             deinterlace: true,
             ..Settings::default()
         });
-        gpu.enhanced.as_mut().unwrap().set_threads(threads);
+        gpu.canvas.enhanced.as_mut().unwrap().set_threads(threads);
         let mut r = Random(2024);
         fill_noise(&mut r, &mut gpu);
         let mut frames = blake3::Hasher::new();
@@ -436,7 +442,10 @@ fn any_number_of_threads_draws_the_same_picture() {
                 }
             }
         }
-        (gpu.enhanced.as_mut().unwrap().pixels(), frames.finalize())
+        (
+            gpu.canvas.enhanced.as_mut().unwrap().pixels(),
+            frames.finalize(),
+        )
     };
     let expected = picture(0);
     for threads in [1, 2, 3, 8] {
@@ -608,11 +617,11 @@ fn uploads_only_replace_the_detail_of_pixels_they_write() {
     let detailed = || {
         let mut gpu = corrected(1, Geometry::Console);
         send(&mut gpu, &[0x20ff_ffff, 0, 64, 64 << 16]);
-        let before = gpu.enhanced.as_mut().unwrap().pixels();
+        let before = gpu.canvas.enhanced.as_mut().unwrap().pixels();
         (gpu, before)
     };
     let changed = |gpu: &mut Gpu, before: &[u16]| -> Vec<[usize; 2]> {
-        let after = gpu.enhanced.as_mut().unwrap().pixels();
+        let after = gpu.canvas.enhanced.as_mut().unwrap().pixels();
         let differs = |&i: &usize| before[i] != after[i];
         (0..before.len())
             .filter(differs)
@@ -642,7 +651,7 @@ fn uploads_only_replace_the_detail_of_pixels_they_write() {
     (0..64 * 16).for_each(|_| send(&mut gpu, &[0x001f_001f]));
     gpu.adopt(decode(&saved).unwrap());
     send(&mut gpu, &[0x20ff_ffff, 0, 64, 64 << 16]);
-    let before = gpu.enhanced.as_mut().unwrap().pixels();
+    let before = gpu.canvas.enhanced.as_mut().unwrap().pixels();
     gpu.write(GP1, 0x0100_0000);
     assert_eq!(changed(&mut gpu, &before), [[0; 2]; 0], "restored");
 
@@ -653,7 +662,7 @@ fn uploads_only_replace_the_detail_of_pixels_they_write() {
         &[0xe600_0001, 0xa000_0000, 10 << 16, 64 | (10 << 16)],
     );
     (0..320).for_each(|_| send(&mut gpu, &[0x7c00_7c00]));
-    let before = gpu.enhanced.as_mut().unwrap().pixels();
+    let before = gpu.canvas.enhanced.as_mut().unwrap().pixels();
     send(&mut gpu, &[0xe600_0002]);
     send(&mut gpu, &whole);
     (0..64 * 32).for_each(|_| send(&mut gpu, &[0x001f_001f]));
@@ -718,7 +727,7 @@ fn precise_corners_move_edges_by_subpixels() {
     assert_eq!(scaled(&mut gpu, left, top), 0x7fff);
     assert_eq!(scaled(&mut gpu, left - 1, top), 0);
     assert_eq!(scaled(&mut gpu, left, top - 1), 0);
-    assert_eq!(gpu.vram[60 * 1024 + 110], 0x7fff);
+    assert_eq!(gpu.canvas.vram[60 * 1024 + 110], 0x7fff);
 }
 
 #[test]
@@ -743,10 +752,10 @@ fn both_halves_of_a_quad_share_their_precise_edge() {
 /// as far away as the others. Texels hold their own column.
 fn halfway(geometry: Geometry, far: f64) -> u16 {
     let mut gpu = corrected(1, geometry);
-    for (i, texel) in gpu.vram.iter_mut().enumerate() {
+    for (i, texel) in gpu.canvas.vram.iter_mut().enumerate() {
         *texel = (i % 1024).saturating_sub(640) as u16;
     }
-    let enhanced = gpu.enhanced.as_mut().unwrap();
+    let enhanced = gpu.canvas.enhanced.as_mut().unwrap();
     enhanced.touch([0, 0, 1024, 512]);
     send(&mut gpu, &[0x2580_8080]);
     send_vertex(&mut gpu, 0., 0., 100.);
@@ -791,7 +800,7 @@ fn floor(geometry: Geometry, unknown: Option<usize>, corners: usize) -> Gpu {
 }
 
 fn surface(gpu: &mut Gpu) -> Vec<u16> {
-    gpu.enhanced.as_mut().unwrap().pixels()
+    gpu.canvas.enhanced.as_mut().unwrap().pixels()
 }
 
 #[test]
@@ -863,7 +872,7 @@ fn any_precise_corners_leave_the_console_alone() {
     let mut gpu = corrected(2, Geometry::Perspective);
     send(&mut stock, &[0xe400_0000 | 1023 | (511 << 10)]);
     fill_noise(&mut r, &mut gpu);
-    stock.vram = gpu.vram.clone();
+    stock.canvas.vram = gpu.canvas.vram.clone();
     for _ in 0..1500 {
         let op = 0x20 | r.below(32);
         let quad = usize::from(op & 8 != 0);
@@ -894,7 +903,7 @@ fn any_precise_corners_leave_the_console_alone() {
             send(&mut stock, &[word]);
         }
     }
-    assert!(gpu.vram == stock.vram);
+    assert!(gpu.canvas.vram == stock.canvas.vram);
     assert!(bytes(&gpu) == bytes(&stock));
 }
 

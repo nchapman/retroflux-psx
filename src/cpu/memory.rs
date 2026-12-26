@@ -176,9 +176,20 @@ impl Cpu {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn cache_enabled(&self) -> bool {
+        self.cache.control & ENABLE != 0
+    }
+
     pub(super) fn cached_word(&self, pc: u32) -> Option<u32> {
+        self.valid_word(pc).filter(|_| self.cache_enabled())
+    }
+
+    /// A word that an enabled cache holds for this aligned address.
+    #[inline(always)]
+    pub(super) fn valid_word(&self, pc: u32) -> Option<u32> {
         let slot = self.cache.lines[(pc >> 4 & 255) as usize].0[(pc >> 2 & 3) as usize];
-        (self.cache.control & ENABLE != 0 && slot.address == pc).then_some(slot.data)
+        (slot.address == pc).then_some(slot.data)
     }
 
     fn stop_overlap(&mut self) {

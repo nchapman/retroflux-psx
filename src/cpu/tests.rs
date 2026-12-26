@@ -439,6 +439,35 @@ fn dispatch_respects_cached_deadlines_including_zero_cycle_successors() {
 }
 
 #[test]
+fn dispatch_matches_single_issue_around_misaligned_jumps_and_a_disabled_cache() {
+    use retroflux_state::{State, encode};
+    // Entering a line at its second word leaves the first invalid, which the
+    // cache marks with bit 1 of its address: the jump's target.
+    let jump = [0x0800_0005, 0, 0, 0, 0, 0x0060_0008, 0x2484_0001, 0];
+    // SW to the cache control, then instructions that are still in the line.
+    let disable = [0xac20_0000, 0x2484_0001, 0x2484_0001, 0x2484_0001];
+    // The fault itself takes no time, so run into its handler.
+    for (program, steps) in [(&jump[..], 6), (&disable[..], 4)] {
+        let (mut cpu, mut bus) = cached(0, 0x800);
+        cpu.gpr[3] = 0x12;
+        bus.put(0, program);
+        let mut single = cpu.clone();
+        let mut control = bus.clone();
+        run(&mut single, &mut control, steps);
+        let end = single.cycles();
+        while cpu.cycles() < end {
+            cpu.run_chunk(&mut bus, end);
+        }
+        let mut expected = vec![0; Cpu::SIZE];
+        let mut actual = expected.clone();
+        encode(&single, &mut expected).unwrap();
+        encode(&cpu, &mut actual).unwrap();
+        assert!(actual == expected, "{program:x?}");
+        assert_eq!(bus.reads, control.reads);
+    }
+}
+
+#[test]
 fn dispatch_stops_at_mmio_and_arbitrates_after_enabling_or_deferring_irq() {
     for (word, status) in [
         (0x8ca2_0000, 0),           // LW from interrupt controller

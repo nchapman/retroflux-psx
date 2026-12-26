@@ -1,4 +1,5 @@
-use super::Gpu;
+use super::{Geometry, Gpu, Picture, Settings};
+use crate::precision::{Precise, Tag};
 
 #[test]
 fn idle_status_observes_serviced_credit_not_elapsed_scan_clocks() {
@@ -110,8 +111,8 @@ fn wrapping_upload_download_and_unpaired_halfwords() {
             0x0006_0005,
         ],
     );
-    assert_eq!(&gpu.vram[..2], &[5, 6]);
-    assert_eq!(gpu.vram[1023], 4);
+    assert_eq!(&gpu.canvas.vram[..2], &[5, 6]);
+    assert_eq!(gpu.canvas.vram[1023], 4);
     send(
         &mut gpu,
         &[
@@ -147,7 +148,7 @@ fn zero_size_read_quirk_and_abort_leave_completed_writes_intact() {
     assert!(gpu.read_ready());
     gpu.write(GP1, 0);
     assert!(!gpu.read_ready());
-    assert_eq!(gpu.vram[0], 0x1234);
+    assert_eq!(gpu.canvas.vram[0], 0x1234);
 }
 
 #[test]
@@ -172,11 +173,11 @@ fn masks_apply_to_upload_and_copy_but_not_fill() {
             0x10002,
         ],
     );
-    assert_eq!(&gpu.vram[15..18], &[0x800a, 0x8007, 0x800a]);
+    assert_eq!(&gpu.canvas.vram[15..18], &[0x800a, 0x8007, 0x800a]);
     send(&mut gpu, &[0x0200_00ff, 31, 0x10001]);
-    assert_eq!(&gpu.vram[16..32], &[31; 16]);
-    assert_eq!(gpu.vram[15], 0x800a);
-    assert_eq!(gpu.vram[32], 0);
+    assert_eq!(&gpu.canvas.vram[16..32], &[31; 16]);
+    assert_eq!(gpu.canvas.vram[15], 0x800a);
+    assert_eq!(gpu.canvas.vram[32], 0);
 }
 
 #[test]
@@ -184,7 +185,7 @@ fn fill_wraps_at_both_edges_of_vram() {
     let mut gpu = ready();
     // 48x2 pixels at (1008, 511).
     send(&mut gpu, &[0x0200_00ff, 511 << 16 | 1008, 2 << 16 | 48]);
-    for (y, row) in gpu.vram.as_chunks::<1024>().0.iter().enumerate() {
+    for (y, row) in gpu.canvas.vram.as_chunks::<1024>().0.iter().enumerate() {
         for (x, &pixel) in row.iter().enumerate() {
             let filled = [511, 0].contains(&y) && !(32..1008).contains(&x);
             assert_eq!(pixel, if filled { 31 } else { 0 }, "({x}, {y})");
@@ -193,11 +194,15 @@ fn fill_wraps_at_both_edges_of_vram() {
     // The widest fill covers whole rows from any column.
     send(&mut gpu, &[0x0200_00ff, 5 << 16 | 512, 1 << 16 | 1023]);
     assert!(
-        gpu.vram[5 * 1024..][..1024]
+        gpu.canvas.vram[5 * 1024..][..1024]
             .iter()
             .all(|&pixel| pixel == 31)
     );
-    assert!(gpu.vram[6 * 1024..][..1024].iter().all(|&pixel| pixel == 0));
+    assert!(
+        gpu.canvas.vram[6 * 1024..][..1024]
+            .iter()
+            .all(|&pixel| pixel == 0)
+    );
 }
 
 #[test]
@@ -208,7 +213,7 @@ fn overlapping_copy_stages_128_pixels_at_a_time() {
         gpu.write(GP0, n | ((n + 1) << 16));
     }
     send(&mut gpu, &[0x9f00_0000, 0, 1, 0x10082]);
-    assert_eq!(&gpu.vram[127..131], &[126, 127, 127, 129]);
+    assert_eq!(&gpu.canvas.vram[127..131], &[126, 127, 127, 129]);
     assert_eq!(gpu.status() & (1 << 26), 0);
     gpu.advance(128);
     assert_ne!(gpu.status() & (1 << 26), 0);
@@ -243,14 +248,14 @@ fn quad_and_polyline_continuations_do_not_decode_coordinates_as_commands() {
     gpu.write(GP0, 0x40004);
     assert!(gpu.dma_ready());
     for y in 0..4 {
-        assert_eq!(&gpu.vram[y * 1024..][..5], &[31, 31, 31, 31, 0]);
+        assert_eq!(&gpu.canvas.vram[y * 1024..][..5], &[31, 31, 31, 31, 0]);
     }
     send(
         &mut gpu,
         &[0x4800_ff00, 0, 2, 0x1f02_0002, 0x5555_5555, 0x1f00_0000],
     );
     gpu.advance(512);
-    assert_eq!(&gpu.vram[..4], &[992, 992, 992, 31]);
+    assert_eq!(&gpu.canvas.vram[..4], &[992, 992, 992, 31]);
     assert!(gpu.irq_pending());
 }
 
@@ -273,7 +278,7 @@ fn sprite_texture_cache_and_masked_blending() {
             0,
         ],
     );
-    assert_eq!(gpu.vram[0], 0x8000 | 15 | (15 << 5));
+    assert_eq!(gpu.canvas.vram[0], 0x8000 | 15 | (15 << 5));
     send(
         &mut gpu,
         &[
@@ -288,7 +293,7 @@ fn sprite_texture_cache_and_masked_blending() {
             0,
         ],
     );
-    assert_eq!(&gpu.vram[1..3], &[0x801f, 0x7c00]);
+    assert_eq!(&gpu.canvas.vram[1..3], &[0x801f, 0x7c00]);
 }
 
 // The first two lines are both 3412 clocks, then the phase alternates.
@@ -330,9 +335,9 @@ fn exact_blank_edges_field_parity_and_first_presentation() {
 #[test]
 fn rgb555_scanout_wraps_within_the_same_vram_row() {
     let mut gpu = ready();
-    gpu.vram[1022] = 31;
-    gpu.vram[1023] = 31 << 5;
-    gpu.vram[0] = 31 << 10;
+    gpu.canvas.vram[1022] = 31;
+    gpu.canvas.vram[1023] = 31 << 5;
+    gpu.canvas.vram[0] = 31 << 10;
     gpu.write(GP1, 0x0300_0000);
     gpu.write(GP1, 0x0500_03ff);
     gpu.advance(at_line(519) - 128);
@@ -412,8 +417,8 @@ fn drawing_mode_disable_gate_and_clipped_signed_offset() {
         ],
     );
     assert_eq!(gpu.status() & 0x8000, 0);
-    assert_eq!(&gpu.vram[..4], &[0, 0x7fff, 0x7fff, 0]);
-    assert_eq!(gpu.vram[1025], 0);
+    assert_eq!(&gpu.canvas.vram[..4], &[0, 0x7fff, 0x7fff, 0]);
+    assert_eq!(gpu.canvas.vram[1025], 0);
 }
 
 #[test]
@@ -451,7 +456,7 @@ fn indexed_texture_window_and_palette_cache_survive_image_upload() {
             0x80000,
         ],
     );
-    assert_eq!(&gpu.vram[..3], &[0x7c00, 0x7c00, 0x1f]);
+    assert_eq!(&gpu.canvas.vram[..3], &[0x7c00, 0x7c00, 0x1f]);
 }
 
 #[test]
@@ -483,8 +488,8 @@ fn shaded_textured_quad_carries_uv_and_color_across_fifo_stall() {
     assert!(!gpu.dma_ready());
     gpu.advance(1024);
     assert!(gpu.dma_ready());
-    assert_eq!(&gpu.vram[..2], &[0x1f, 0x3e0]);
-    assert_eq!(&gpu.vram[1024..1026], &[0x7c00, 0x7fff]);
+    assert_eq!(&gpu.canvas.vram[..2], &[0x1f, 0x3e0]);
+    assert_eq!(&gpu.canvas.vram[1024..1026], &[0x7c00, 0x7fff]);
 }
 
 #[test]
@@ -556,7 +561,7 @@ fn resume_partial_primitive_packets() {
         for g in [&mut gpu, &mut branch] {
             send(g, rest);
             g.advance(512);
-            assert!(g.vram[1] != 0);
+            assert!(g.canvas.vram[1] != 0);
         }
         assert!(snapshot(&gpu) == snapshot(&branch));
     }
@@ -566,12 +571,12 @@ fn resume_partial_primitive_packets() {
 fn restore_retains_published_and_partially_scanned_frames_across_mode_change() {
     let mut gpu = Gpu::default();
     gpu.write(GP1, 0x0300_0000);
-    gpu.vram[0] = 31;
+    gpu.canvas.vram[0] = 31;
     gpu.advance(at_line(519));
     gpu.write(GP1, 0x0800_0001);
-    gpu.vram[0] = 0x7c00;
+    gpu.canvas.vram[0] = 0x7c00;
     gpu.advance(at_line(542) - at_line(519));
-    gpu.vram[0] = 0;
+    gpu.canvas.vram[0] = 0;
     let mut branch = restored(&gpu);
     assert_eq!(gpu.frame(), branch.frame());
     for g in [&mut gpu, &mut branch] {
@@ -614,18 +619,18 @@ fn reject_invalid_command_cursor_fifo_and_scan_state() {
 #[test]
 fn restore_retains_texture_and_palette_hits_after_vram_changes() {
     let mut gpu = ready();
-    gpu.vram[64] = 1;
-    gpu.vram[129] = 0x7c00;
+    gpu.canvas.vram[64] = 1;
+    gpu.canvas.vram[129] = 0x7c00;
     send(
         &mut gpu,
         &[0xe407_ffff, 0xe100_0001, 0x6d00_0000, 0, 0x80000],
     );
-    gpu.vram[64] = 0;
-    gpu.vram[129] = 0;
+    gpu.canvas.vram[64] = 0;
+    gpu.canvas.vram[129] = 0;
     let mut branch = restored(&gpu);
     for g in [&mut gpu, &mut branch] {
         send(g, &[0x6d00_0000, 1, 0x80000]);
-        assert_eq!(g.vram[1], 0x7c00);
+        assert_eq!(g.canvas.vram[1], 0x7c00);
     }
     assert!(snapshot(&gpu) == snapshot(&branch));
 }
@@ -689,8 +694,8 @@ mod work {
     #[test]
     fn clipped_sprite_counts_transparent_and_masked_samples_but_only_actual_blends() {
         let mut gpu = ready();
-        gpu.vram[64..68].copy_from_slice(&[0, 31, 0x801f, 0x801f]);
-        gpu.vram[3] = 0x8000;
+        gpu.canvas.vram[64..68].copy_from_slice(&[0, 31, 0x801f, 0x801f]);
+        gpu.canvas.vram[3] = 0x8000;
         send(&mut gpu, &[0xe400_0003, 0xe100_0101, 0xe600_0002]);
         profile::take();
         send(&mut gpu, &[0x6680_8080, 0, 0, 0x10005]);
@@ -712,7 +717,7 @@ mod work {
     #[test]
     fn repeated_raw_sprites_reuse_palette_and_texture_line() {
         let mut gpu = ready();
-        gpu.vram[16] = 31;
+        gpu.canvas.vram[16] = 31;
         profile::take();
         for _ in 0..2 {
             send(&mut gpu, &[0x6d00_0000, 0, 0x10000]);
@@ -771,4 +776,235 @@ mod work {
             (GpuPublishedPixels, 256 * 240),
         ]);
     }
+}
+
+struct Noise(u32);
+
+impl Noise {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    fn below(&mut self, limit: u32) -> u32 {
+        (self.next() >> 8) % limit
+    }
+
+    /// The words of some GP0 command.
+    fn command(&mut self) -> Vec<u32> {
+        let op = match self.below(20) {
+            // Leave room to draw between the corners.
+            16 => return vec![0xe300_0000 | self.below(64) << 10 | self.below(64)],
+            17 => {
+                return vec![0xe400_0000 | (100 + self.below(412)) << 10 | (100 + self.below(924))];
+            }
+            18 => return vec![0xe500_0000 | self.below(64) << 11 | self.below(64)],
+            19 => {
+                let mut words = vec![0x4800_0000 | self.next() & 0x3ff_ffff];
+                words.extend((0..2 + self.below(5)).map(|_| self.next() & 0x00ff_01ff));
+                words.push(0x5555_5555);
+                return words;
+            }
+            0 => 1,
+            1 => 2,
+            2 => 0x80,
+            3 => 0xa0,
+            4 => 0xe1,
+            5 => 0xe2,
+            6 => 0xe6,
+            7 => 0x40 | self.below(32) & !8,
+            8..=10 => 0x60 | self.below(32),
+            _ => 0x20 | self.below(32),
+        };
+        // Vertices, so that draws land on each other and their textures.
+        let point = |n: &mut Self| n.below(300) | n.below(300) << 16;
+        // A few large ones, which wrap around and fill batches.
+        let size = |n: &mut Self| {
+            let limit = if n.below(24) == 0 { 500 } else { 40 };
+            (1 + n.below(limit)) | (1 + n.below(limit)) << 16
+        };
+        let place = |n: &mut Self| if n.below(8) == 0 { n.next() } else { point(n) };
+        let mut words = vec![op << 24 | self.next() & 0xff_ffff];
+        match op {
+            2 => words.extend([place(self), size(self)]),
+            0x80 => words.extend([place(self), place(self), size(self)]),
+            0xa0 => {
+                let size = size(self);
+                words.extend([place(self), size]);
+                let pixels = (size & 0xffff) * (size >> 16);
+                words.extend((0..pixels.div_ceil(2)).map(|_| self.next()));
+            }
+            0x20..=0x3f => {
+                let (corners, shaded) = (3 + (op >> 3 & 1), op & 16 != 0);
+                for i in 0..corners {
+                    if shaded && i > 0 {
+                        words.push(self.next());
+                    }
+                    words.push(point(self));
+                    if op & 4 != 0 {
+                        words.push(self.next());
+                    }
+                }
+            }
+            0x40..=0x5f => {
+                words.push(point(self));
+                if op & 16 != 0 {
+                    words.push(self.next());
+                }
+                words.push(point(self));
+            }
+            0x60..=0x7f => {
+                words.push(point(self));
+                if op & 4 != 0 {
+                    words.push(self.next());
+                }
+                if op & 0x18 == 0 {
+                    words.push(size(self));
+                }
+            }
+            0xe2 if self.below(2) == 0 => words[0] = 0xe200_0000,
+            _ => {}
+        }
+        words
+    }
+}
+
+/// Do the same with both, which should look the same to the console.
+fn both(gpus: &mut [Gpu; 2], what: &str, mut run: impl FnMut(&mut Gpu) -> u32) {
+    let [alone, helped] = gpus;
+    assert_eq!(run(alone), run(helped), "{what}");
+}
+
+fn drain(gpu: &mut Gpu) {
+    while !gpu.fifo.is_empty() && gpu.credit < 0 {
+        gpu.advance(gpu.cycles_until_event());
+    }
+}
+
+#[test]
+fn drawing_on_another_thread_changes_neither_timing_nor_results() {
+    use Geometry::{Console, Perspective};
+    for (shift, geometry, deinterlace) in [
+        (0, Console, false),
+        (0, Perspective, true),
+        (1, Perspective, false),
+        (1, Console, true),
+    ] {
+        draw_on_another_thread(Settings {
+            shift,
+            geometry,
+            deinterlace,
+            ..Settings::default()
+        });
+    }
+}
+
+fn draw_on_another_thread(settings: Settings) {
+    let mut noise = Noise(0x1234_5678);
+    let mut gpus = [Gpu::default(), Gpu::default()];
+    for gpu in &mut gpus {
+        gpu.enhance_picture(settings);
+    }
+    gpus[1].worker.insist();
+    let mut drawn = 0;
+    for frame in 0..60 {
+        if frame % 8 != 7 {
+            gpus[1].lend();
+            assert!(gpus[1].worker.away());
+        }
+        // Any width, in either system, interlaced and in either depth.
+        let mode = 0x0800_0000 | noise.below(128);
+        both(&mut gpus, "setup", |gpu| {
+            for word in [0x0300_0000, mode, 0x06c0_0260] {
+                gpu.write(GP1, word);
+            }
+            send(gpu, &[0xe300_0000, 0xe400_0000 | 511 << 10 | 1023]);
+            gpu.status()
+        });
+        for _ in 0..60 {
+            let words = noise.command();
+            // Off the pixel grid, except for the odd corner.
+            let nudges: Vec<_> = words.iter().map(|_| noise.below(256)).collect();
+            both(&mut gpus, "command", |gpu| {
+                for (&word, &nudge) in words.iter().zip(&nudges) {
+                    drain(gpu);
+                    let near = |half: u32| f64::from(half as i16) + f64::from(nudge) / 256.;
+                    let vertex = Precise {
+                        x: near(word),
+                        y: near(word >> 16),
+                        z: f64::from(nudge * 8),
+                    };
+                    gpu.tag(Tag::new(word, vertex));
+                    gpu.write(GP0, word);
+                }
+                drain(gpu);
+                gpu.credit as u32
+            });
+        }
+        if frame % 5 == 4 {
+            let from = noise.next();
+            both(&mut gpus, "download", |gpu| {
+                gpu.advance(100_000);
+                send(gpu, &[0xc000_0000, from, 0x0003_0005]);
+                (0..8).fold(0, |sum: u32, _| sum.rotate_left(5) ^ gpu.read(GP0))
+            });
+        }
+        if frame % 7 == 6 {
+            // Abort an upload, with or without the registers.
+            both(&mut gpus, "reset", |gpu| {
+                send(gpu, &[0xa000_0000, 0, 0x0010_0010, 0x1234_5678]);
+                gpu.write(GP1, u32::from(frame % 2 == 0) << 24);
+                gpu.status()
+            });
+        }
+        if frame % 7 == 3 {
+            // Give up on a textured quad after its first half, which waits
+            // for the other one where its texture is to follow depth.
+            both(&mut gpus, "abandoned quad", |gpu| {
+                send(gpu, &[0xe300_0000, 0xe400_0000 | 511 << 10 | 1023]);
+                gpu.write(GP0, 0x2c80_8080);
+                for (at, depth) in [
+                    (0x0010_0010, 500.),
+                    (0x0010_0090, 900.),
+                    (0x0090_0010, 700.),
+                ] {
+                    drain(gpu);
+                    let [x, y] = [at & 0xffff, at >> 16].map(f64::from);
+                    gpu.tag(Tag::new(at, Precise { x, y, z: depth }));
+                    gpu.write(GP0, at);
+                    gpu.write(GP0, at);
+                }
+                drain(gpu);
+                gpu.status()
+            });
+            if settings.geometry == Geometry::Perspective {
+                let held = &gpus[0].canvas.enhanced.as_ref().unwrap().held;
+                assert!(held.is_some(), "frame {frame}");
+            }
+            both(&mut gpus, "abandon", |gpu| {
+                gpu.write(GP1, 0x0100_0000);
+                gpu.status()
+            });
+        }
+        both(&mut gpus, "frame", |gpu| {
+            gpu.advance(600_000);
+            gpu.credit as u32
+        });
+        gpus[1].settle();
+        let [alone, helped] = &gpus;
+        assert!(snapshot(alone) == snapshot(helped), "frame {frame}");
+        drawn += u32::from(alone.frame().0.iter().any(|&pixel| pixel != 0));
+        let pictures = gpus.each_mut().map(|gpu| {
+            let shown = match gpu.picture() {
+                Picture::Pixels(shown, width, height) => (shown.to_vec(), width, height),
+                #[cfg(feature = "hardware")]
+                Picture::Hardware(_) => panic!("software draws here"),
+            };
+            (shown, gpu.canvas.enhanced.as_mut().map(|e| e.pixels()))
+        });
+        assert!(pictures[0] == pictures[1], "enhanced frame {frame}");
+    }
+    assert!(drawn > 10, "only {drawn} frames show anything");
 }

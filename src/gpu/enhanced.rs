@@ -18,9 +18,18 @@
 //! GPL-2.0-or-later; see NOTICE-Beetle.
 mod cells;
 #[cfg(feature = "hardware")]
-mod hardware;
+#[allow(unsafe_code, reason = "calls the OpenGL ES driver")]
+pub(crate) mod gles;
+#[cfg(feature = "hardware")]
+pub(crate) mod hardware;
 mod lanes;
+#[cfg(feature = "hardware")]
+mod pages;
+#[cfg(feature = "hardware")]
+mod passes;
 pub(super) mod prim;
+#[cfg(feature = "hardware")]
+mod scene;
 mod software;
 #[cfg(test)]
 mod tests;
@@ -30,10 +39,9 @@ mod vertices;
 pub(crate) mod vulkan;
 
 use super::display::{MAX_ROWS, STRIDE};
+use super::draw::Triangle;
 use lanes::Lanes;
-use prim::{Corner, Prim};
-#[cfg(feature = "hardware")]
-use retroflux_graphics::vulkan::VkContext;
+use prim::Prim;
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Generation, GraphicsError};
 use std::ops::Range;
@@ -105,6 +113,16 @@ impl Settings {
     pub fn enhances(self) -> bool {
         self.shift != 0 || self.geometry != Geometry::Console
     }
+
+    /// What software draws at. Settings for a GPU can ask for more than it
+    /// should try, or than the GPU can show.
+    fn software_shift(self, largest: u32) -> u32 {
+        if self.hardware {
+            self.shift.min(largest)
+        } else {
+            self.shift
+        }
+    }
 }
 
 /// More would take too much memory and time without a GPU.
@@ -114,17 +132,11 @@ pub(crate) const MAX_SOFTWARE_SHIFT: u32 = 2;
 enum Surface {
     Software(Box<Lanes>),
     #[cfg(feature = "hardware")]
-    Hardware(Box<hardware::Hardware>),
+    Hardware(Box<scene::Scene>),
 }
 
 impl Surface {
-    /// Settings for a GPU can ask for more than software should try.
-    fn software(settings: Settings) -> Self {
-        let shift = if settings.hardware {
-            settings.shift.min(MAX_SOFTWARE_SHIFT)
-        } else {
-            settings.shift
-        };
+    fn software(shift: u32) -> Self {
         Self::Software(Box::new(Lanes::new(shift, lanes::default_threads())))
     }
 
@@ -242,17 +254,18 @@ impl Woven {
     }
 }
 
-/// The first half of a quad whose last corner decides how to draw both.
-pub(super) struct Held {
-    pub op: u8,
-    pub corners: [Corner; 3],
-    pub skip: Option<u32>,
-}
-
-pub(super) struct Enhanced {
+/// What the console's side knows of the enhanced picture.
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Enhancement {
     pub settings: Settings,
     pub vertices: Vertices,
-    pub held: Option<Held>,
+}
+
+/// The picture. It stays with the console's canvas, see worker.rs.
+pub(super) struct Enhanced {
+    pub settings: Settings,
+    /// The first half of a quad whose last corner decides how to draw both.
+    pub held: Option<Triangle>,
     surface: Surface,
     // Who was last asked to draw the picture, even if it could not.
     #[cfg(feature = "hardware")]
@@ -285,9 +298,8 @@ impl Enhanced {
     pub fn new(settings: Settings) -> Self {
         Self {
             settings,
-            vertices: Vertices::new(0),
             held: None,
-            surface: Surface::software(settings),
+            surface: Surface::software(settings.software_shift(MAX_SOFTWARE_SHIFT)),
             #[cfg(feature = "hardware")]
             renderer: None,
             written: Vec::new(),
@@ -312,16 +324,22 @@ impl Enhanced {
     }
 
     /// Draw on this renderer from now on, at the scale it offers. Without one,
-    /// draw in software. Returns whether to follow this with [`Self::restore`].
+    /// draw in software, at no more than `largest`. Returns whether to follow this with [`Self::restore`].
     #[cfg(feature = "hardware")]
-    pub fn attach(&mut self, renderer: Generation, shift: Option<u32>) -> bool {
-        self.renderer = Some(renderer);
+    pub fn attach(
+        &mut self,
+        renderer: &dyn hardware::Drawer,
+        shift: Option<u32>,
+        largest: u32,
+    ) -> bool {
+        self.renderer = Some(renderer.id());
+        let software = self.settings.software_shift(largest);
         if let Some(shift) = shift {
-            self.surface = Surface::Hardware(Box::new(hardware::Hardware::new(shift)));
+            self.surface = Surface::Hardware(Box::new(scene::Scene::new(shift)));
             // Free what software has published.
             self.published = Vec::new();
-        } else if self.hardware() {
-            self.surface = Surface::software(self.settings);
+        } else if self.hardware() || self.shift() != software {
+            self.surface = Surface::software(software);
         } else {
             // The picture is still here, in full detail.
             return false;
@@ -331,14 +349,10 @@ impl Enhanced {
 
     /// Hand the renderer what the picture needs. Returns whether it had room.
     #[cfg(feature = "hardware")]
-    pub fn submit(
-        &mut self,
-        renderer: &mut vulkan::Vulkan,
-        context: &VkContext,
-    ) -> Result<bool, GraphicsError> {
+    pub fn submit(&mut self, renderer: &mut dyn hardware::Drawer) -> Result<bool, GraphicsError> {
         match &mut self.surface {
             Surface::Software(_) => Ok(true),
-            Surface::Hardware(h) => renderer.submit(context, h),
+            Surface::Hardware(h) => renderer.submit(h),
         }
     }
 
@@ -453,8 +467,9 @@ impl Enhanced {
         #[cfg(not(feature = "hardware"))]
         let _ = x;
         #[cfg(feature = "hardware")]
-        if let Surface::Hardware(h) = &mut self.surface {
-            h.discard();
+        match &mut self.surface {
+            Surface::Hardware(h) => h.discard(),
+            Surface::Software(_) => (),
         }
         self.held = None;
         self.written.clear();
@@ -600,8 +615,9 @@ impl Enhanced {
     /// Let the renderer have work that no picture needs so far.
     #[cfg(feature = "hardware")]
     pub fn complete(&mut self) {
-        if let Surface::Hardware(h) = &mut self.surface {
-            h.complete();
+        match &mut self.surface {
+            Surface::Hardware(h) => h.complete(),
+            Surface::Software(_) => (),
         }
     }
 

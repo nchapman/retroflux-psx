@@ -1,10 +1,11 @@
 //! Native spans. See Beetle PSX 0e58788, gpu_polygon.c (DrawSpanVec_T).
 //! Cache fills stay in pixel order, interleaved with writes
 //! whenever the texture page can overlap the destination.
-use super::{Drawing, Gpu};
+use super::super::canvas::{Canvas, Keys, Pen};
+use super::{Drawing, Style};
 use std::ops::Range;
 
-const DITHER: [[i32; 4]; 4] = [
+pub(in crate::gpu) const DITHER: [[i32; 4]; 4] = [
     [-4, 0, -3, 1],
     [2, -2, 3, -1],
     [-3, 1, -4, 0],
@@ -13,7 +14,7 @@ const DITHER: [[i32; 4]; 4] = [
 
 // The rasterizer consumes bits 12..20 only. Wrapping arithmetic preserves
 // those bits even for negative steps or very steep clipped triangles.
-pub(super) struct Span {
+pub(in crate::gpu) struct Span {
     pub attr: [u32; 5],
     pub dx: [u32; 5],
 }
@@ -193,8 +194,86 @@ impl Paint {
     }
 }
 
-impl Gpu {
-    pub(super) fn span(&mut self, op: u8, paint: Paint, y: i32, xs: Range<i32>, mut span: Span) {
+// Window masks leave the low three U bits intact.
+#[inline(always)]
+fn texture_address<const DEPTH: u32>(u: u32, v: u32, mode: u32, window: u32) -> (u32, u32) {
+    let apply = |value: u32, bits: u32| {
+        let mask = (bits & 31) << 3;
+        (value & 255 & !mask) | ((bits >> 7) & mask)
+    };
+    let u = apply(u, window);
+    let v = apply(v, window >> 5);
+    let x = ((mode & 15) * 64 + (u >> (2 - DEPTH))) & 1023;
+    let y = (mode & 16) * 16 + v;
+    (u, y * 1024 + (x & !3))
+}
+
+impl Pen for Keys {
+    #[inline]
+    fn charge(&mut self, clocks: i32) {
+        self.cost += clocks;
+    }
+
+    // Texels cost nothing, but the lines that they are on do.
+    #[inline]
+    fn span(&mut self, style: &Style, _: i32, xs: Range<i32>, span: Span) {
+        if style.op & 4 != 0 {
+            match style.depth() {
+                0 => self.fetch_span::<0>(style, xs.len(), span),
+                1 => self.fetch_span::<1>(style, xs.len(), span),
+                _ => self.fetch_span::<2>(style, xs.len(), span),
+            }
+        }
+    }
+}
+
+impl Keys {
+    fn fetch_span<const DEPTH: u32>(&mut self, style: &Style, mut len: usize, span: Span) {
+        let [.., mut u, mut v] = span.attr;
+        let [.., du, dv] = span.dx;
+        // The previous line is always still there.
+        let mut last = u32::MAX;
+        // Steps that depended on the texel would make each wait for the last.
+        if dv != 0 || !matches!(du as i32, 4096 | -4096) {
+            for _ in 0..len {
+                let (_, tag) = texture_address::<DEPTH>(u >> 12, v >> 12, style.mode, style.window);
+                if tag != last {
+                    self.fetch::<DEPTH>(tag);
+                    last = tag;
+                }
+                u = u.wrapping_add(du);
+                v = v.wrapping_add(dv);
+            }
+            return;
+        }
+        while len > 0 {
+            let (_, tag) = texture_address::<DEPTH>(u >> 12, v >> 12, style.mode, style.window);
+            if tag != last {
+                self.fetch::<DEPTH>(tag);
+                last = tag;
+            }
+            // Aligned texels share a line: skip to the next ones.
+            let aligned = if DEPTH == 2 { 3 } else { 7 };
+            let place = (u >> 12) & aligned;
+            let run = if du == 4096 {
+                aligned + 1 - place
+            } else {
+                place + 1
+            };
+            u = u.wrapping_add(du.wrapping_mul(run));
+            len = len.saturating_sub(run as usize);
+        }
+    }
+}
+
+impl Pen for Canvas {
+    #[inline]
+    fn charge(&mut self, clocks: i32) {
+        self.cache.keys.charge(clocks);
+    }
+
+    fn span(&mut self, style: &Style, y: i32, xs: Range<i32>, mut span: Span) {
+        let Style { op, paint, .. } = *style;
         let base = y as usize * 1024;
         let indices = base + xs.start as usize..base + xs.end as usize;
         #[cfg(feature = "profile")]
@@ -205,9 +284,9 @@ impl Gpu {
         let dither = paint.row(y);
         if op & 4 != 0 {
             if op & 1 != 0 {
-                self.texture_span::<true>(paint, dither, indices, span);
+                self.texture_span::<true>(style, dither, indices, span);
             } else {
-                self.texture_span::<false>(paint, dither, indices, span);
+                self.texture_span::<false>(style, dither, indices, span);
             }
             return;
         }
@@ -230,29 +309,37 @@ impl Gpu {
             }
         }
     }
+}
 
+impl Canvas {
     #[inline]
     fn texture_span<const RAW: bool>(
         &mut self,
-        paint: Paint,
+        style: &Style,
         dither: [i32; 4],
         indices: Range<usize>,
         span: Span,
     ) {
-        match self.drawing.depth() {
-            0 => self.textured::<0, RAW>(paint, dither, indices, span),
-            1 => self.textured::<1, RAW>(paint, dither, indices, span),
-            _ => self.textured::<2, RAW>(paint, dither, indices, span),
+        match style.depth() {
+            0 => self.textured::<0, RAW>(style, dither, indices, span),
+            1 => self.textured::<1, RAW>(style, dither, indices, span),
+            _ => self.textured::<2, RAW>(style, dither, indices, span),
         }
     }
 
     fn textured<const DEPTH: u32, const RAW: bool>(
         &mut self,
-        paint: Paint,
+        style: &Style,
         dither: [i32; 4],
         mut indices: Range<usize>,
         mut span: Span,
     ) {
+        let Style {
+            mode,
+            window,
+            paint,
+            ..
+        } = *style;
         #[cfg(feature = "profile")]
         {
             use crate::profile::{Counter::*, add};
@@ -265,14 +352,12 @@ impl Gpu {
             if n < 8 {
                 add(GpuShortTextureSpans, 1);
                 add(GpuShortSamples, n);
-            } else if disjoint_page::<DEPTH>(self.drawing.mode, &indices) {
+            } else if disjoint_page::<DEPTH>(mode, &indices) {
                 add(GpuTailSamples, n % 8);
             } else {
                 add(GpuFeedbackSamples, n);
             }
         }
-        let window = self.drawing.window;
-        let mode = self.drawing.mode;
         if indices.len() >= 8 && disjoint_page::<DEPTH>(mode, &indices) {
             let offsets = std::array::from_fn(|i| dither[(indices.start + i) & 3] as i16);
             while indices.len() >= 8 {
@@ -340,8 +425,8 @@ impl Gpu {
         // offset select a texel within the fetched 64-bit line.
         let value = line.wrapping_shr(u << (2 + DEPTH));
         match DEPTH {
-            0 => self.drawing.palette[(value & 15) as usize],
-            1 => self.drawing.palette[(value & 255) as usize],
+            0 => self.cache.palette[(value & 15) as usize],
+            1 => self.cache.palette[(value & 255) as usize],
             _ => value as u16,
         }
     }
@@ -361,11 +446,11 @@ impl Gpu {
         match DEPTH {
             0 => {
                 let half = line >> ((first & 8) * 4);
-                std::array::from_fn(|i| self.drawing.palette[((half >> (4 * i)) & 15) as usize])
+                std::array::from_fn(|i| self.cache.palette[((half >> (4 * i)) & 15) as usize])
             }
             1 => line
                 .to_le_bytes()
-                .map(|index| self.drawing.palette[index as usize]),
+                .map(|index| self.cache.palette[index as usize]),
             _ => {
                 let (_, second) = self.texture_line::<DEPTH>(u + 4, v, mode, window);
                 std::array::from_fn(|i| ([line, second][i / 4] >> (16 * (i & 3))) as u16)
@@ -381,52 +466,43 @@ impl Gpu {
         mode: u32,
         window: u32,
     ) -> (u32, u64) {
-        let d = &mut self.drawing;
-        let apply = |value: u32, bits: u32| {
-            let mask = (bits & 31) << 3;
-            (value & 255 & !mask) | ((bits >> 7) & mask)
-        };
-        let u = apply(u, window);
-        let v = apply(v, window >> 5);
-        let x = ((mode & 15) * 64 + (u >> (2 - DEPTH))) & 1023;
-        let y = (mode & 16) * 16 + v;
-        let tag = y * 1024 + (x & !3);
-        let slot = Drawing::texture_slot(DEPTH, tag);
-        if d.tags[slot] != tag {
-            #[cfg(feature = "profile")]
-            crate::profile::add(crate::profile::Counter::GpuTextureMisses, 1);
-            self.credit -= 4;
-            d.tags[slot] = tag;
+        let (u, tag) = texture_address::<DEPTH>(u, v, mode, window);
+        let (slot, miss) = self.cache.keys.fetch::<DEPTH>(tag);
+        if miss {
             let [w0, w1, w2, w3] = self.vram[tag as usize..]
                 .first_chunk::<4>()
                 .unwrap()
                 .map(u64::from);
-            d.texture[slot] = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
+            self.cache.texture[slot] = w0 | (w1 << 16) | (w2 << 32) | (w3 << 48);
         }
-        (u, d.texture[slot])
+        (u, self.cache.texture[slot])
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Gpu, Paint, Span, blend, disjoint_page};
+    use super::super::super::{
+        Gpu,
+        canvas::{Op, Pen},
+    };
+    use super::{Span, Style, blend, disjoint_page};
 
     #[test]
     fn packed_line_selects_low_to_high_texels_at_each_depth() {
-        let mut gpu = Gpu::default();
-        gpu.drawing.palette = std::array::from_fn(|i| 0x100 + i as u16);
+        let mut canvas = Gpu::default().canvas;
+        canvas.cache.palette = std::array::from_fn(|i| 0x100 + i as u16);
         let words = [0x3210, 0x7654, 0xba98, 0xfedc];
-        gpu.vram[4..8].copy_from_slice(&words);
+        canvas.vram[4..8].copy_from_slice(&words);
         for i in 0..16 {
-            assert_eq!(gpu.texel::<0>(16 + i, 0, 0, 0), 0x100 + i as u16);
+            assert_eq!(canvas.texel::<0>(16 + i, 0, 0, 0), 0x100 + i as u16);
         }
-        gpu.drawing.invalidate_texture();
+        Op::ForgetTexture.run(&mut canvas, &[]);
         for i in 0..8 {
-            assert_eq!(gpu.texel::<1>(8 + i, 0, 0, 0), 0x110 + 0x22 * i as u16);
+            assert_eq!(canvas.texel::<1>(8 + i, 0, 0, 0), 0x110 + 0x22 * i as u16);
         }
-        gpu.drawing.invalidate_texture();
+        Op::ForgetTexture.run(&mut canvas, &[]);
         for (i, word) in words.into_iter().enumerate() {
-            assert_eq!(gpu.texel::<2>(4 + i as u32, 0, 0, 0), word);
+            assert_eq!(canvas.texel::<2>(4 + i as u32, 0, 0, 0), word);
         }
     }
 
@@ -446,14 +522,14 @@ mod tests {
     #[test]
     fn textured_batches_and_feedback_match_single_pixel_spans() {
         let mut gpu = Gpu::default();
-        for (i, word) in gpu.vram.iter_mut().enumerate() {
+        for (i, word) in gpu.canvas.vram.iter_mut().enumerate() {
             *word = if i % 5 == 0 {
                 0
             } else {
                 (i as u16).wrapping_mul(0x9e37)
             };
         }
-        gpu.drawing.palette = std::array::from_fn(|i| (i as u16).wrapping_mul(0xb573));
+        gpu.canvas.cache.palette = std::array::from_fn(|i| (i as u16).wrapping_mul(0xb573));
         let mut scalar = gpu.clone();
         for depth in 0..3 {
             for op in 0x34..=0x37 {
@@ -471,10 +547,10 @@ mod tests {
                         ] {
                             let mode = 15 | (depth << 7) | (blend << 5) | (((x & 1) as u32) << 9);
                             for g in [&mut gpu, &mut scalar] {
-                                g.drawing.set_mode(mode);
+                                g.set_mode(mode);
                                 g.drawing.mask = mask;
                                 g.drawing.window = window;
-                                g.drawing.invalidate_texture();
+                                g.perform(Op::ForgetTexture, 0);
                             }
                             compare_span(&mut gpu, &mut scalar, op, x, y, width);
                         }
@@ -486,7 +562,8 @@ mod tests {
 
     fn compare_span(gpu: &mut Gpu, scalar: &mut Gpu, op: u8, x: i32, y: i32, width: i32) {
         // Jump between competing cache lines except on the feedback row.
-        let paint = Paint::new(&gpu.drawing, op);
+        let style = Style::new(&gpu.drawing, op, None);
+        let mut keys = gpu.canvas.cache.keys.clone();
         let horizontal = y == 260;
         let mut span = Span::new([250, 7, 128, if horizontal { 248 } else { 63 }, 0]);
         span.dx = [
@@ -496,13 +573,14 @@ mod tests {
             4096,
             if horizontal || y == 0 { 0 } else { 64 << 12 },
         ];
+        keys.span(&style, y, x..x + width, Span { ..span });
         #[cfg(feature = "profile")]
         let _ = crate::profile::take();
-        gpu.span(op, paint, y, x..x + width, Span { ..span });
+        gpu.canvas.span(&style, y, x..x + width, Span { ..span });
         #[cfg(feature = "profile")]
         let counts = crate::profile::take();
         for i in x..x + width {
-            scalar.span(op, paint, y, i..i + 1, Span { ..span });
+            scalar.canvas.span(&style, y, i..i + 1, Span { ..span });
             span.advance();
         }
         #[cfg(feature = "profile")]
@@ -547,10 +625,11 @@ mod tests {
         }
         let start = (y * 1024 + x) as usize;
         let dst = start..start + width as usize;
-        assert_eq!(gpu.vram[dst.clone()], scalar.vram[dst]);
-        assert_eq!(gpu.credit, scalar.credit);
-        assert_eq!(gpu.drawing.tags, scalar.drawing.tags);
-        assert_eq!(gpu.drawing.texture, scalar.drawing.texture);
+        assert_eq!(gpu.canvas.vram[dst.clone()], scalar.canvas.vram[dst]);
+        assert!(gpu.canvas.cache.keys == scalar.canvas.cache.keys);
+        assert_eq!(gpu.canvas.cache.texture, scalar.canvas.cache.texture);
+        // Timing alone fetches the same lines.
+        assert!(gpu.canvas.cache.keys == keys);
     }
 
     #[test]
@@ -582,12 +661,12 @@ mod tests {
     fn sprite_feedback_sees_earlier_writes_only_on_cache_misses() {
         let mut gpu = Gpu::default();
         gpu.drawing.clip = [0, 8];
-        gpu.drawing.set_mode(0x100);
-        gpu.vram[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        gpu.set_mode(0x100);
+        gpu.canvas.vram[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         gpu.rectangle(0x65, &[0, 1, 0, 0x10008]);
         // The first fetch latches 1..4. When U reaches 4 the second fetch
         // sees the write to X=4, but not the subsequent writes to X=5..7.
-        assert_eq!(&gpu.vram[1..9], &[1, 2, 3, 4, 4, 6, 7, 8]);
+        assert_eq!(&gpu.canvas.vram[1..9], &[1, 2, 3, 4, 4, 6, 7, 8]);
         assert_eq!(gpu.credit, -16 - 8 - 2 * 4);
     }
 
@@ -595,12 +674,12 @@ mod tests {
     fn clipped_gouraud_span_keeps_signed_gradients_and_absolute_dither_phase() {
         let mut gpu = Gpu::default();
         gpu.drawing.clip = [0x402, 0x408];
-        gpu.drawing.set_mode(0x200);
+        gpu.set_mode(0x200);
         // (-3, 0), (11, 0), (-3, 6): red falls as green rises, blue
         // depends only on Y. The first five pixels are clipped away.
         gpu.polygon(0x30, &[0xfe, 0xfffd, 0xfe00, 11, 0xfe00fe, 0x6fffd, 0]);
         assert_eq!(
-            &gpu.vram[1025..1034],
+            &gpu.canvas.vram[1025..1034],
             &[0, 0x1574, 0x15b2, 0x1610, 0x162d, 0x168b, 0x16c9, 0x1727, 0]
         );
     }
