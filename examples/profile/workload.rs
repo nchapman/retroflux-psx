@@ -17,7 +17,7 @@ pub(super) fn script(case: &serde_json::Value, disc: &Path) -> Result<Vec<Frame>
     let n = replay.remaining_frames();
     if !(1..=MAX_FRAMES).contains(&n)
         || Some(n) != case["frames"].as_u64()
-        || blake3::Hash::from(replay.checksum).to_hex().as_str()
+        || blake3::Hash::from(replay.checksum()).to_hex().as_str()
             != field(case, "recording_checksum")?
         || blake3::Hash::from(replay.content()).to_hex().as_str() != field(case, "content_id")?
     {

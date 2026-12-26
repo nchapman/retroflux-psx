@@ -299,10 +299,11 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
 
 #[cfg(not(feature = "hardware"))]
 const DISPLAY: Renderers<gpu::Gpu> = Renderers::new().or_pixels(PixelFormat::Xrgb8888);
+// The SDK ranks these by what the frontend prefers. This order breaks ties.
 #[cfg(feature = "hardware")]
 const DISPLAY: Renderers<gpu::Gpu> = Renderers::new()
-    .with::<VkContext, gpu::Vulkan>()
     .with::<GlesContext, gpu::Gles>()
+    .with::<VkContext, gpu::Vulkan>()
     .or_pixels(PixelFormat::Xrgb8888);
 
 impl Emulator for Core {
@@ -542,6 +543,8 @@ impl retroflux_sdk::ObservedEmulator<retroflux_trace::watch::Watch> for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "hardware")]
+    use retroflux_sdk::Api;
 
     #[test]
     fn a_player_who_chose_eightfold_resolution_in_software_hears_that_it_is_less() {
@@ -567,6 +570,16 @@ mod tests {
             assert!(asks(default.default, key, value));
             assert!(!asks("software", key, value));
         }
+    }
+
+    /// A frontend may name no driver, or a version of OpenGL ES that we don't
+    /// ask for. Then our order decides, and Vulkan could be a slow software
+    /// driver on a system with OpenGL ES.
+    #[cfg(feature = "hardware")]
+    #[test]
+    fn opengl_es_comes_before_vulkan_when_the_frontend_leaves_it_open() {
+        let apis: Vec<_> = Core::VIDEO.apis().collect();
+        assert!(matches!(apis[..], [Api::Gles(_), Api::Vulkan(_)]));
     }
 
     #[test]

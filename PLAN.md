@@ -130,9 +130,9 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
   itself and leaves only the last pass to the frontend, which may drop a frame
   with its commands. A new context starts over from the console's VRAM.
 - [`gles.rs`](src/gpu/enhanced/gles.rs) does the same through OpenGL ES, which
-  is all that some handhelds have. We offer Vulkan first. Version 3.0 is
-  enough. The frontend shares its context, so we put back the state that we
-  change.
+  is all that some handhelds have. We ask for it before Vulkan unless the
+  frontend prefers Vulkan. Version 3.0 is enough. The frontend shares its
+  context, so we put back the state that we change.
 - A frontend with neither gets software pictures. A GPU that lacks what the
   renderer needs shows software pictures through the same context, and one that
   runs out of memory drops to a lower scale. Any other GPU error, such as a
