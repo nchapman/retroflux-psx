@@ -474,3 +474,19 @@ fn a_loose_sound_transfer_goes_on_after_each_block() {
     dma.advance(quiet, &mut bus);
     assert_eq!(bus.spu.len(), 32);
 }
+
+#[test]
+fn a_loose_transfer_that_waits_for_drawing_leaves_the_cpu_running() {
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    bus.ram.extend((0..256).map(|i| (4 * i, i)));
+    bus.gpu_busy = AHEAD;
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0x1_0010, BLOCK | FROM_RAM);
+    assert!(bus.gpu.is_empty());
+    assert!(!dma.cpu_halted(&bus));
+    assert_eq!(dma.cycle_steal(&bus), 0);
+    bus.gpu_busy = 0;
+    dma.advance(AHEAD, &mut bus);
+    assert_eq!(bus.gpu.len(), 16);
+}

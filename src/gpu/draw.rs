@@ -304,6 +304,15 @@ impl Style {
         self.skip == Some(y as u32 & 1)
     }
 
+    /// How many of the pixels in an area are drawn.
+    fn drawn(&self, pixels: i32) -> i32 {
+        if self.skip.is_some() {
+            pixels / 2
+        } else {
+            pixels
+        }
+    }
+
     /// About what this many pixels cost, if a plain one costs a clock.
     fn estimate(&self, pixels: i32) -> i32 {
         let blending = if self.reads_back() { pixels / 2 } else { 0 };
@@ -392,7 +401,7 @@ impl Rectangle {
         let [left, top, right, bottom] = self.style.bounds;
         let width = (right.min(x + w) - left.max(x)).max(0);
         let height = (bottom.min(y + h) - top.max(y)).max(0);
-        self.style.estimate(width * height)
+        self.style.estimate(self.style.drawn(width * height))
     }
 
     pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
@@ -534,7 +543,7 @@ impl Triangle {
         let width = (x1.min(right) - x0.max(left)).max(0);
         let height = (y1.min(bottom) - y0.max(top)).max(0);
         // The visible part cannot be larger than its bounds.
-        let pixels = area.min(width * height);
+        let pixels = self.style.drawn(area.min(width * height));
         if self.style.op & 0x14 != 0 {
             // These cost the same whether they blend or not.
             pixels * 2 + self.style.estimate_lines(pixels)

@@ -1085,3 +1085,34 @@ fn a_loose_picture_is_the_same_without_a_copy() {
     assert_eq!(in_place.frame(), copied.frame());
     assert!(snapshot(&in_place) == snapshot(&copied));
 }
+
+#[test]
+fn loose_drawing_costs_half_where_it_skips_every_other_row() {
+    // Bounds, then a rectangle and triangles: plain, blended, textured, shaded.
+    const SHAPES: [&[u32]; 5] = [
+        &[0x6000_00ff, 0, 0x100_0100],
+        &[0x6200_00ff, 0, 0x100_0100],
+        &[0x2000_00ff, 0, 0x100, 0x100_0000],
+        &[0x2400_00ff, 0, 0, 0x100, 0, 0x100_0000, 0],
+        &[0x3000_00ff, 0, 0xff, 0x100, 0xff, 0x100_0000],
+    ];
+    for shape in SHAPES {
+        let cost = |loose: bool, mode: u32| {
+            let mut gpu = Gpu::default();
+            gpu.set_loose(loose);
+            gpu.write(GP1, 0x0800_0000 | mode);
+            gpu.advance(128);
+            send(&mut gpu, &[0xe300_0000, 0xe400_0000 | 511 << 10 | 1023]);
+            gpu.credit = 0;
+            send(&mut gpu, shape);
+            -gpu.credit
+        };
+        for mode in [1, 0x24] {
+            let (exact, loose) = (cost(false, mode), cost(true, mode));
+            assert!(
+                exact.abs_diff(loose) < exact.unsigned_abs() / 5,
+                "{shape:x?} in mode {mode:x}: {loose}, not {exact}"
+            );
+        }
+    }
+}

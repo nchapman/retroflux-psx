@@ -311,13 +311,17 @@ impl Dma {
             .iter()
             .any(|c| c.transfer.control & (START | 0x700) == START && c.transfer.remaining != 0)
             || (gpu.control & (START | 0x701) == START | BLOCK | FROM_RAM
-                && (gpu.remaining != 0 || (self.control & 0x800 != 0 && bus.gpu_can_write())))
+                && (gpu.remaining != 0
+                    || (self.control & 0x800 != 0
+                        && bus.gpu_can_write()
+                        // Commands that would fill the FIFO have left it.
+                        && !(bus.loose() && bus.gpu_busy_clocks() >= AHEAD))))
     }
 
     /// Additional CPU read cycles while a GPU read block can run.
     pub fn cycle_steal(&self, bus: &impl DmaBus) -> u32 {
         let gpu = &self.channels[GPU].transfer;
-        if gpu.control & (START | 0x700) == START | BLOCK
+        if gpu.control & (START | 0x701) == START | BLOCK
             && self.control & 0x800 != 0
             && !self.cpu_halted(bus)
             && gpu.ready(GPU, bus)
