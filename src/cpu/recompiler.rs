@@ -15,6 +15,15 @@
 //!   the next one.
 //!
 //! Anything that can change the CPU's mode is left to the interpreter.
+//!
+//! The machine around it is less exact too:
+//!
+//! - Devices catch up when a program looks at them or an event is due, not
+//!   every few cycles.
+//! - GPU commands issue without waiting for the time that drawing takes, which
+//!   is estimated from their size.
+//! - Texels come straight from VRAM. A program that changes a texture and draws
+//!   with what the console still has cached looks different.
 
 mod record;
 #[cfg(test)]
