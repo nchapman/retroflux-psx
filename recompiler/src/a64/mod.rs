@@ -534,7 +534,7 @@ pub(crate) unsafe fn set_control(control: u32) {
 /// Make the instruction side see what the data side wrote.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "cache maintenance")]
-pub(crate) unsafe fn synchronize(start: *mut u8, len: usize) {
+pub(crate) unsafe fn synchronize(_written: *mut u8, start: *mut u8, len: usize) {
     unsafe extern "C" {
         fn sys_icache_invalidate(start: *mut std::ffi::c_void, len: usize);
     }
@@ -545,21 +545,29 @@ pub(crate) unsafe fn synchronize(start: *mut u8, len: usize) {
 /// Make the instruction side see what the data side wrote.
 #[cfg(not(target_os = "macos"))]
 #[allow(unsafe_code, reason = "cache maintenance")]
-pub(crate) unsafe fn synchronize(start: *mut u8, len: usize) {
+pub(crate) unsafe fn synchronize(written: *mut u8, run: *mut u8, len: usize) {
     use std::arch::asm;
-    let (start, end) = (start as usize, start as usize + len);
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    // Processors can mix cores whose lines differ, and move us between them.
+    static DATA: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static INSTRUCTION: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let least = |seen: &AtomicUsize, now: usize| seen.fetch_min(now, Relaxed).min(now);
     let types: usize;
     // SAFETY: reads the cache line sizes, which user code may always do.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) types, options(nomem, nostack)) };
-    let data = 4 << (types >> 16 & 15);
-    let instruction = 4 << (types & 15);
+    let data = least(&DATA, 4 << (types >> 16 & 15));
+    let instruction = least(&INSTRUCTION, 4 << (types & 15));
+    let lines = |start: *mut u8, size: usize| {
+        let start = start as usize;
+        (start & !(size - 1)..start + len).step_by(size)
+    };
     // SAFETY: cache maintenance of memory that the caller owns.
     unsafe {
-        for line in (start & !(data - 1)..end).step_by(data) {
+        for line in lines(written, data) {
             asm!("dc cvau, {}", in(reg) line, options(nostack));
         }
         asm!("dsb ish", options(nostack));
-        for line in (start & !(instruction - 1)..end).step_by(instruction) {
+        for line in lines(run, instruction) {
             asm!("ic ivau, {}", in(reg) line, options(nostack));
         }
         asm!("dsb ish", "isb", options(nostack));

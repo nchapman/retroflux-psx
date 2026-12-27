@@ -129,6 +129,8 @@ pub struct Core {
     system: System,
     av: AvInfo,
     disc_menu: disc_menu::Menu,
+    /// What to tell a player who chose the recompiler and cannot have it.
+    cpu_notice: Option<&'static str>,
     /// What the player knows of a picture that is less than they chose.
     told: Option<&'static str>,
 }
@@ -185,6 +187,9 @@ impl Core {
         if let Some(notice) = self.gpu_notice() {
             frame.message(notice, 300);
         }
+        if let Some(notice) = self.cpu_notice.take() {
+            frame.message(notice, 300);
+        }
         Ok(())
     }
 
@@ -235,6 +240,18 @@ impl Core {
         let news = notice.filter(|_| notice != self.told);
         self.told = notice;
         news
+    }
+}
+
+/// Returns what to tell a player who cannot have the recompiler they chose.
+fn choose_cpu(system: &mut System, options: &[(&str, &str)]) -> Option<&'static str> {
+    let wanted = options.contains(&(CPU, "recompiler"));
+    if system.recompile(wanted) == wanted {
+        None
+    } else if system.follows_vertices() {
+        Some("Geometry correction needs the interpreter: running without the recompiler")
+    } else {
+        Some("This device does not allow the recompiler: running slower without it")
     }
 }
 
@@ -456,11 +473,12 @@ impl Emulator for Core {
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
         system.enhance(enhancements(options));
-        system.recompile(options.contains(&(CPU, "recompiler")));
+        let cpu_notice = choose_cpu(&mut system, options);
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),
             disc_menu,
+            cpu_notice,
             told: None,
         })
     }

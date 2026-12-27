@@ -8,7 +8,54 @@ permissions:
   contents: read
 
 jobs:
-  # The other job covers x86-64, and 32-bit ARM is checked by hand.
+  # Each system hands out executable memory in its own way. The Linux job
+  # below covers x86-64 there.
+  recompiler-systems:
+    name: Recompiler on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macos-15, windows-2025]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: '2026.10.11'
+          cache: false
+
+      - run: mise exec -- cargo test --release --locked -p retroflux-recompiler
+      - run: mise exec -- cargo test --release --locked -p retroflux-psx --lib recompiler
+
+  recompiler-armv7:
+    name: Recompiler on emulated ARMv7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER: qemu-arm -L /usr/arm-linux-gnueabihf
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the emulator and linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: '2026.10.11'
+          cache: false
+
+      - run: mise exec -- rustup target add armv7-unknown-linux-gnueabihf
+      - run: mise exec -- cargo test --release --locked -p retroflux-recompiler --lib --target armv7-unknown-linux-gnueabihf
+
   recompiler-arm64:
     name: Recompiler on ARM64
     runs-on: ubuntu-24.04-arm

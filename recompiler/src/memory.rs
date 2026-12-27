@@ -11,15 +11,14 @@ use std::ptr::NonNull;
 
 /// Generated code. Positions are in bytes.
 pub(crate) struct Code {
-    base: NonNull<u8>,
-    capacity: usize,
+    mapping: Mapping,
     used: usize,
     prologue: usize,
     leave: u32,
     buffers: Buffers,
 }
 
-// SAFETY: this owns its mapping, like a `Vec`.
+// SAFETY: this owns its memory, like a `Vec`.
 unsafe impl Send for Code {}
 
 /// Why there is no code for a block.
@@ -32,9 +31,12 @@ pub(crate) enum Refused {
 
 impl Code {
     pub(crate) fn new(bytes: usize) -> Option<Self> {
+        Self::within(Mapping::new(bytes)?)
+    }
+
+    fn within(mapping: Mapping) -> Option<Self> {
         let mut code = Self {
-            base: map(bytes)?,
-            capacity: bytes,
+            mapping,
             used: 0,
             prologue: 0,
             leave: 0,
@@ -76,7 +78,7 @@ impl Code {
     fn append(&mut self, bytes: &[u8]) -> Option<()> {
         // Some processors prefer an aligned target, and the rest don't mind.
         let len = bytes.len().next_multiple_of(16);
-        if self.capacity - self.used < len {
+        if self.mapping.bytes - self.used < len {
             return None;
         }
         self.write(self.used, bytes);
@@ -85,15 +87,16 @@ impl Code {
     }
 
     fn write(&mut self, at: usize, bytes: &[u8]) {
-        assert!(at + bytes.len() <= self.capacity);
+        assert!(at + bytes.len() <= self.mapping.bytes);
         // SAFETY: the range is inside our mapping. Nothing executes during
         // the write, because entering generated code borrows `self`.
         unsafe {
-            let to = self.base.as_ptr().add(at);
+            let to = self.mapping.write.as_ptr().add(at);
+            let run = self.mapping.run.as_ptr().add(at);
             writable(true);
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
             writable(false);
-            host::synchronize(to, bytes.len());
+            host::synchronize(to, run, bytes.len());
         }
     }
 
@@ -108,14 +111,14 @@ impl Code {
     }
 
     pub(crate) fn address(&self, at: u32) -> usize {
-        self.base.as_ptr() as usize + at as usize
+        self.mapping.run.as_ptr() as usize + at as usize
     }
 
     pub(crate) fn run(&self, runtime: &mut Runtime, address: usize) {
         // SAFETY: the trampoline at the start of the memory follows this
         // calling convention, and `address` is a block that `emit` generated.
         unsafe {
-            let enter: host::Enter = std::mem::transmute(self.base.as_ptr());
+            let enter: host::Enter = std::mem::transmute(self.mapping.run.as_ptr());
             enter(runtime, address);
         }
     }
@@ -145,30 +148,81 @@ pub(crate) fn set_control<const N: usize>(control: u32, values: [u32; N]) -> [u3
     values.map(std::hint::black_box)
 }
 
-impl Drop for Code {
-    fn drop(&mut self) {
-        // SAFETY: the mapping is ours, and no code in it is running.
-        unsafe { unmap(self.base, self.capacity) };
+/// Memory to write code to and to run it from. Those are the same bytes, but
+/// some systems want them at two addresses.
+struct Mapping {
+    run: NonNull<u8>,
+    write: NonNull<u8>,
+    bytes: usize,
+}
+
+impl Mapping {
+    fn new(bytes: usize) -> Option<Self> {
+        Self::at_one_address(bytes).or_else(|| Self::at_two_addresses(bytes))
     }
 }
 
 #[cfg(unix)]
-fn map(bytes: usize) -> Option<NonNull<u8>> {
-    #[cfg(target_os = "macos")]
-    let extra = libc::MAP_JIT;
-    #[cfg(not(target_os = "macos"))]
-    let extra = 0;
-    // SAFETY: a new private mapping cannot disturb anything.
-    let base = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
+impl Mapping {
+    fn at_one_address(bytes: usize) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        let extra = libc::MAP_JIT;
+        #[cfg(not(target_os = "macos"))]
+        let extra = 0;
+        let access = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        let kind = libc::MAP_PRIVATE | libc::MAP_ANON | extra;
+        let run = map(bytes, access, kind, -1)?;
+        Some(Self {
+            run,
+            write: run,
             bytes,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | extra,
-            -1,
-            0,
-        )
-    };
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn at_two_addresses(bytes: usize) -> Option<Self> {
+        // SAFETY: makes a nameless file in memory. Old systems have no
+        // function for this call, or refuse it.
+        let file = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"code".as_ptr(),
+                libc::MFD_CLOEXEC as libc::c_uint,
+            )
+        } as libc::c_int;
+        if file < 0 {
+            return None;
+        }
+        let both = || {
+            // SAFETY: the file is ours.
+            if unsafe { libc::ftruncate(file, bytes.try_into().ok()?) } != 0 {
+                return None;
+            }
+            let (read, shared) = (libc::PROT_READ, libc::MAP_SHARED);
+            let run = map(bytes, read | libc::PROT_EXEC, shared, file)?;
+            let Some(write) = map(bytes, read | libc::PROT_WRITE, shared, file) else {
+                // SAFETY: just mapped, and not in use.
+                unsafe { libc::munmap(run.as_ptr().cast(), bytes) };
+                return None;
+            };
+            Some(Self { run, write, bytes })
+        };
+        let mapping = both();
+        // SAFETY: the file is ours. The mappings keep its memory.
+        unsafe { libc::close(file) };
+        mapping
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn at_two_addresses(_: usize) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn map(bytes: usize, access: i32, kind: i32, file: i32) -> Option<NonNull<u8>> {
+    // SAFETY: a new mapping cannot disturb anything.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), bytes, access, kind, file, 0) };
     if base == libc::MAP_FAILED {
         return None;
     }
@@ -176,9 +230,16 @@ fn map(bytes: usize) -> Option<NonNull<u8>> {
 }
 
 #[cfg(unix)]
-unsafe fn unmap(base: NonNull<u8>, bytes: usize) {
-    // SAFETY: the caller owns the mapping.
-    unsafe { libc::munmap(base.as_ptr().cast(), bytes) };
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the mappings are ours, and no code in them is running.
+        unsafe {
+            libc::munmap(self.run.as_ptr().cast(), self.bytes);
+            if self.write != self.run {
+                libc::munmap(self.write.as_ptr().cast(), self.bytes);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -194,24 +255,36 @@ mod windows {
 }
 
 #[cfg(windows)]
-fn map(bytes: usize) -> Option<NonNull<u8>> {
-    use windows::{COMMIT_AND_RESERVE, EXECUTE_READ_WRITE, VirtualAlloc};
-    // SAFETY: a new allocation cannot disturb anything.
-    let base = unsafe {
-        VirtualAlloc(
-            std::ptr::null_mut(),
+impl Mapping {
+    fn at_one_address(bytes: usize) -> Option<Self> {
+        use windows::{COMMIT_AND_RESERVE, EXECUTE_READ_WRITE, VirtualAlloc};
+        // SAFETY: a new allocation cannot disturb anything.
+        let run = NonNull::new(unsafe {
+            VirtualAlloc(
+                std::ptr::null_mut(),
+                bytes,
+                COMMIT_AND_RESERVE,
+                EXECUTE_READ_WRITE,
+            )
+        })?;
+        Some(Self {
+            run,
+            write: run,
             bytes,
-            COMMIT_AND_RESERVE,
-            EXECUTE_READ_WRITE,
-        )
-    };
-    NonNull::new(base)
+        })
+    }
+
+    fn at_two_addresses(_: usize) -> Option<Self> {
+        None
+    }
 }
 
 #[cfg(windows)]
-unsafe fn unmap(base: NonNull<u8>, _: usize) {
-    // SAFETY: the caller owns the allocation.
-    unsafe { windows::VirtualFree(base.as_ptr(), 0, windows::RELEASE) };
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the allocation is ours, and no code in it is running.
+        unsafe { windows::VirtualFree(self.run.as_ptr(), 0, windows::RELEASE) };
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -222,3 +295,21 @@ unsafe fn writable(on: bool) {
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 unsafe fn writable(_: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_that_refuses_memory_gets_no_code() {
+        assert!(Code::new(0).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn code_runs_from_another_address_than_it_was_written_to() {
+        let mapping = Mapping::at_two_addresses(1 << 16).expect("since Linux 3.17");
+        assert_ne!(mapping.run, mapping.write);
+        crate::tests::exercise(Code::within(mapping).expect("enough for the start"));
+    }
+}

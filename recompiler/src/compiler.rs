@@ -401,8 +401,12 @@ impl Compiler {
             assert!(region.size.is_power_of_two() && region.size >= least);
             assert!(!region.holds_code || i == 0, "code outside region 0");
         }
-        Some(Self {
-            code: Code::new(16 << 20)?,
+        Code::new(16 << 20).map(|code| Self::within(code, layout))
+    }
+
+    pub(crate) fn within(code: Code, layout: Layout) -> Self {
+        Self {
+            code,
             layout,
             blocks: Vec::new(),
             by_pc: HashMap::default(),
@@ -412,7 +416,7 @@ impl Compiler {
             has_floats: false,
             stats: Stats::default(),
             builder: Builder::default(),
-        })
+        }
     }
 
     /// Counts since the start.

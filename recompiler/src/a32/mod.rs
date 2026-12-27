@@ -526,10 +526,16 @@ pub(crate) unsafe fn set_control(control: u32) {
 
 /// Make the instruction side see what the data side wrote.
 #[allow(unsafe_code, reason = "cache maintenance")]
-pub(crate) unsafe fn synchronize(start: *mut u8, len: usize) {
+pub(crate) unsafe fn synchronize(written: *mut u8, run: *mut u8, len: usize) {
     // `cacheflush`, which the libc crate does not name for every system.
     const CACHE_FLUSH: libc::c_long = 0x000f_0002;
-    let start = start as usize;
-    // SAFETY: cache maintenance of memory that the caller owns.
-    unsafe { libc::syscall(CACHE_FLUSH, start, start + len, 0) };
+    let flush = |start: *mut u8| {
+        let start = start as usize;
+        // SAFETY: cache maintenance of memory that the caller owns.
+        unsafe { libc::syscall(CACHE_FLUSH, start, start + len, 0) };
+    };
+    flush(written);
+    if run != written {
+        flush(run);
+    }
 }

@@ -699,6 +699,26 @@ fn compiler() -> Option<Compiler> {
     made
 }
 
+/// Count to 100 in blocks that link to each other.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn exercise(code: crate::memory::Code) {
+    let mut compiler = Compiler::within(code, layout());
+    let mut board = Board::new(&mut Random(1));
+    board.registers[1] = 0;
+    let (mut pc, mut now) = (0x100, 0);
+    while pc != 0x300 {
+        let left = compiler.run(&mut board, pc, now, now + 10, |_, builder| {
+            let count = builder.get(1).wrapping_add(Sym::Imm(1));
+            builder.set(1, count);
+            builder.exit_if(count.equals(Sym::Imm(100)), 0x300, 1, None);
+            builder.exit(Sym::Imm(pc ^ 0x300), 1, None);
+        });
+        let left = left.expect("there is code");
+        (pc, now) = (left.pc, left.now);
+    }
+    assert_eq!((board.registers[1], now), (100, 100));
+}
+
 #[test]
 fn generated_code_computes_what_the_operations_say() {
     let Some(mut compiler) = compiler() else {

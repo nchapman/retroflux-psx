@@ -112,7 +112,7 @@ impl System {
     /// faster, but it does not time the instruction cache. Returns whether it
     /// is on. Geometry correction needs the interpreter and turns it off.
     pub fn recompile(&mut self, on: bool) -> bool {
-        self.recompiler = (on && self.bus.devices.tracker.is_none())
+        self.recompiler = (on && !self.follows_vertices())
             .then(Recompiler::new)
             .flatten();
         let on = self.recompiler.is_some();
@@ -120,6 +120,10 @@ impl System {
         self.bus.devices.gpu.set_loose(on);
         self.cpu.forget_cache();
         on
+    }
+
+    pub(crate) fn follows_vertices(&self) -> bool {
+        self.bus.devices.tracker.is_some()
     }
 
     // Guest memory was replaced behind the recompiler's back.

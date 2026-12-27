@@ -6,6 +6,7 @@ pub(crate) fn mounted() -> Core {
     let mut system = discs::make([1, 2]);
     Core {
         disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+        cpu_notice: None,
         told: None,
         system,
         av: mode(320, 240, 2560, true),
@@ -135,4 +136,24 @@ fn a_player_who_chose_the_gpu_hears_once_that_it_is_missing() {
     assert!(retroflux_sdk::Emulator::wants_hardware(&core));
     assert!(core.gpu_notice().is_some());
     assert_eq!(core.gpu_notice(), None);
+}
+
+#[test]
+fn a_player_who_chose_the_recompiler_hears_when_it_cannot_run() {
+    let mut core = mounted();
+    let recompiler = [(crate::CPU, "recompiler")];
+    assert_eq!(crate::choose_cpu(&mut core.system, &[]), None);
+    let notice = crate::choose_cpu(&mut core.system, &recompiler);
+    let generates = cfg!(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "arm"
+    ));
+    assert_eq!(notice.is_none(), generates);
+    core.system.enhance(crate::enhancements(&[
+        (crate::GEOMETRY, "vertices"),
+        (crate::CPU, "recompiler"),
+    ]));
+    let notice = crate::choose_cpu(&mut core.system, &recompiler).unwrap();
+    assert!(notice.starts_with("Geometry correction"));
 }

@@ -571,4 +571,4 @@ pub(crate) unsafe fn set_control(control: u32) {
 
 /// The processor notices by itself.
 #[allow(unsafe_code, reason = "the other hosts need it")]
-pub(crate) unsafe fn synchronize(_: *mut u8, _: usize) {}
+pub(crate) unsafe fn synchronize(_: *mut u8, _: *mut u8, _: usize) {}
