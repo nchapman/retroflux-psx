@@ -46,11 +46,12 @@ impl Gte {
             0x13 | 0x14 | 0x1b | 0x1c | 0x1e => 1, // NCDS, CDP, NCCS, CC, NCS
             _ => 3,                                // NCDT, NCT, NCCT
         };
+        let [light, color] = [self.transform(1, 3), self.transform(2, 1)];
         for vector in 0..count {
             if !matches!(op, 0x14 | 0x1c) {
-                self.multiply(mode, 1, vector, 3, false);
+                self.multiply(mode, &light, vector, false);
             }
-            self.multiply(mode, 2, 3, 1, false);
+            self.multiply(mode, &color, 3, false);
             if matches!(op, 0x13 | 0x14 | 0x16) {
                 self.depth_cue(mode, op);
             } else {

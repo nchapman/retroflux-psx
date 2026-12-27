@@ -26,59 +26,78 @@ fn xy(word: i32) -> [i64; 2] {
     [word as i16 as i64, (word >> 16) as i64]
 }
 
+/// A matrix and what to add to its products.
+pub(super) struct Transform {
+    rows: [[i32; 3]; 3],
+    offset: [i64; 3],
+    /// Drop the first product, as the console does with the far color.
+    drops: bool,
+    /// Sums might leave 44 bits.
+    wide: bool,
+}
+
 impl Gte {
-    fn matrix_row(&self, matrix: usize, row: usize) -> [i64; 3] {
+    fn matrix(&self, matrix: usize) -> [[i32; 3]; 3] {
         if matrix == 3 {
             // Reserved MVMVA selection uses RGBC, IR0 and rotation entries.
-            let red = i64::from(self.data[6] & 255) << 4;
-            return match row {
-                0 => [-red, red, i64::from(self.data[8])],
-                _ => [self.control[row] as i16 as i64; 3],
-            };
+            let red = (self.data[6] & 255) << 4;
+            let [a, b] = [1, 2].map(|i| i32::from(self.control[i] as i16));
+            return [[-red, red, self.data[8]], [a; 3], [b; 3]];
         }
-        std::array::from_fn(|col| {
-            let index = row * 3 + col;
-            let packed = self.control[matrix * 8 + index / 2];
-            (packed >> (16 * (index % 2))) as i16 as i64
-        })
+        let low = |i: usize| i32::from(self.control[matrix * 8 + i] as i16);
+        let high = |i: usize| self.control[matrix * 8 + i] as i32 >> 16;
+        [
+            [low(0), high(0), low(1)],
+            [high(1), low(2), high(2)],
+            [low(3), high(3), low(4)],
+        ]
+    }
+
+    pub(super) fn transform(&self, matrix: usize, add: usize) -> Transform {
+        let offset: [i32; 3] = if add == 3 {
+            [0; 3]
+        } else {
+            std::array::from_fn(|row| self.control[add * 8 + 5 + row] as i32)
+        };
+        Transform {
+            rows: self.matrix(matrix),
+            offset: offset.map(|value| i64::from(value) << 12),
+            drops: add == 2,
+            // A row's products add up to at most 3 << 30.
+            wide: offset
+                .iter()
+                .any(|value| value.unsigned_abs() > (1 << 31) - (1 << 20)),
+        }
+    }
+
+    fn vector(&self, vector: usize) -> [i32; 3] {
+        if vector == 3 {
+            return [9, 10, 11].map(|i| self.data[i]);
+        }
+        let xy = self.data[vector * 2];
+        [i32::from(xy as i16), xy >> 16, self.data[vector * 2 + 1]]
     }
 
     pub(super) fn multiply(
         &mut self,
         mode: Mode,
-        matrix: usize,
+        transform: &Transform,
         vector: usize,
-        add: usize,
         project: bool,
     ) {
-        let input = if vector == 3 {
-            self.ir()
+        let input = self.vector(vector);
+        let sums = if transform.wide || transform.drops {
+            self.add_with_care(mode, transform, input)
         } else {
-            let [x, y] = xy(self.data[vector * 2]);
-            [x, y, i64::from(self.data[vector * 2 + 1])]
+            transform.sums(input)
         };
-        for row in 0..3 {
-            let coeff = self.matrix_row(matrix, row);
-            let mut acc = if add == 3 {
-                0
-            } else {
-                (self.control[add * 8 + 5 + row] as i32 as i64) << 12
-            };
-            for col in 0..3 {
-                acc = self.wrap_mac(row, acc + coeff[col] * input[col], true);
-                // MVMVA with far color discards the first partial sum, not
-                // the flags that would have resulted from writing it to IR.
-                if add == 2 && col == 0 {
-                    self.limit((acc >> mode.shift) as i32, -32768, 32767, 24 - row);
-                    acc = 0;
-                }
-            }
-            let mac = (acc >> mode.shift) as i32;
+        for (row, sum) in sums.into_iter().enumerate() {
+            let mac = (sum >> mode.shift) as i32;
             self.data[25 + row] = mac;
             self.data[9 + row] = if project && row == 2 {
                 // RTPS/RTPT test IR3 overflow on Z at a fixed shift even
                 // when the actual IR3 write uses sf=0 or limit mode.
-                let z = (acc >> 12) as i32;
+                let z = (sum >> 12) as i32;
                 self.limit(z, -32768, 32767, 22);
                 self.data.copy_within(17..20, 16);
                 self.data[19] = self.limit(z, 0, 65535, 18);
@@ -87,6 +106,24 @@ impl Gte {
                 self.limit(mac, mode.ir_min, 32767, 24 - row)
             };
         }
+    }
+
+    /// [`Transform::sums`], with what happens beyond 44 bits.
+    fn add_with_care(&mut self, mode: Mode, transform: &Transform, input: [i32; 3]) -> [i64; 3] {
+        std::array::from_fn(|row| {
+            let mut sum = transform.offset[row];
+            for (col, input) in input.into_iter().enumerate() {
+                let product = i64::from(transform.rows[row][col]) * i64::from(input);
+                sum = self.wrap_mac(row, sum + product, true);
+                // MVMVA with far color discards the first partial sum, not
+                // the flags that would have resulted from writing it to IR.
+                if transform.drops && col == 0 {
+                    self.limit((sum >> mode.shift) as i32, -32768, 32767, 24 - row);
+                    sum = 0;
+                }
+            }
+            sum
+        })
     }
 
     fn divide(&mut self) -> i64 {
@@ -117,8 +154,9 @@ impl Gte {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::GteProjectedVertices, count as u64);
         let mut scale = 0;
+        let transform = self.transform(0, 0);
         for vector in 0..count {
-            self.multiply(mode, 0, vector, 0, true);
+            self.multiply(mode, &transform, vector, true);
             scale = self.divide();
             let mut packed = 0;
             for axis in 0..2 {
@@ -151,14 +189,14 @@ impl Gte {
         let usable = word >> 19 & 1 != 0;
         // Bit 10 limits IR1 and IR2 to positive values.
         let least = if word & 0x400 != 0 { 0. } else { -32768. };
+        let rows = self.matrix(0);
         let project = |vector: usize| {
             if vector >= count || !usable {
                 return Precise::default();
             }
-            let [x, y] = xy(self.data[vector * 2]);
-            let input = [x, y, i64::from(self.data[vector * 2 + 1])];
+            let input = self.vector(vector).map(i64::from);
             let view: [f64; 3] = std::array::from_fn(|row| {
-                let coeff = self.matrix_row(0, row);
+                let coeff = rows[row].map(i64::from);
                 let sum: i64 = (0..3).map(|i| coeff[i] * input[i]).sum();
                 sum as f64 / 4096. + f64::from(self.control[5 + row] as i32)
             });
@@ -195,5 +233,70 @@ impl Gte {
         let [x, y, z] = [0, 2, 4].map(|i| self.control[i] as i16 as i64);
         let [a, b, c] = self.ir();
         self.store_vector(mode, [y * c - z * b, z * a - x * c, x * b - y * a]);
+    }
+}
+
+impl Transform {
+    fn sums(&self, [x, y, z]: [i32; 3]) -> [i64; 3] {
+        std::array::from_fn(|row| {
+            let [a, b, c] = self.rows[row];
+            // Each factor has 16 bits.
+            self.offset[row] + i64::from(a * x) + i64::from(b * y) + i64::from(c * z)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sums_that_cannot_overflow_need_no_care() {
+        let mut seed = 1_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed.rotate_left(16)
+        };
+        const EDGES: [u32; 6] = [
+            0x8000_8000,
+            0x7fff_7fff,
+            0x8000_7fff,
+            0x7ff0_0000,
+            0x8010_0000,
+            0x7fef_ffff,
+        ];
+        let (mut plain, mut flagged) = (0, 0);
+        for _ in 0..100_000 {
+            let mut gte = Gte::default();
+            for reg in 0..32 {
+                let mut value = || match random() % 3 {
+                    0 => EDGES[random() as usize % EDGES.len()],
+                    1 => random(),
+                    _ => (random() as i32 >> 18) as u32,
+                };
+                gte.write_data(reg, value());
+                gte.write_control(reg, value());
+            }
+            let word = random();
+            let mode = Mode {
+                shift: if word & 1 != 0 { 12 } else { 0 },
+                ir_min: if word & 2 != 0 { 0 } else { -32768 },
+            };
+            let field = |bit: u32| (word >> bit & 3) as usize;
+            let transform = gte.transform(field(2), field(4));
+            let input = gte.vector(field(6));
+            gte.control[31] = 0;
+
+            let expected = gte.add_with_care(mode, &transform, input);
+
+            if transform.wide || transform.drops {
+                flagged += u32::from(gte.control[31] != 0);
+                continue;
+            }
+            assert_eq!(transform.sums(input), expected);
+            assert_eq!(gte.control[31], 0);
+            plain += 1;
+        }
+        assert!(plain > 10_000 && flagged > 1_000, "{plain} {flagged}");
     }
 }

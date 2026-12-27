@@ -136,7 +136,8 @@ impl Gte {
             }
             0x12 => {
                 let field = |bit: u32| ((word >> bit) & 3) as usize;
-                self.multiply(mode, field(17), field(15), field(13), false);
+                let transform = self.transform(field(17), field(13));
+                self.multiply(mode, &transform, field(15), false);
             }
             0x13 | 0x14 | 0x16 | 0x1b | 0x1c | 0x1e | 0x20 | 0x3f => self.lighting(mode, op),
             0x28 => {
