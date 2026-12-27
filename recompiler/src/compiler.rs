@@ -46,8 +46,8 @@ pub struct Layout {
 ///
 /// Generated code keeps pointers into the first three. They must return the
 /// same memory for as long as one [`Compiler::run`] lasts, whatever the others
-/// do. A panic in any of them ends the process, because it cannot pass through
-/// generated code.
+/// do, so replacing it during a call panics. A panic in any of them ends the
+/// process, because it cannot pass through generated code.
 pub trait Machine {
     /// Every register that a block can name, by slot.
     fn registers(&mut self) -> &mut [u32];
@@ -220,6 +220,23 @@ pub(crate) fn describe(access: &crate::Access) -> u32 {
     access.width.bytes() | u32::from(access.note) << 8 | access.clock << 16
 }
 
+/// What has to hold before generated code goes on after a call.
+#[inline(always)]
+fn return_to_code<M: Machine>(machine: &mut M, mut clock: Clock<'_>) {
+    let runtime = &*clock.runtime;
+    // Generated code has these addresses in registers.
+    let mut same = std::ptr::eq(machine.registers().as_ptr(), runtime.registers);
+    for (index, &region) in runtime.regions.iter().enumerate() {
+        same &= region.is_null() || std::ptr::eq(machine.region(index).as_ptr(), region);
+    }
+    let map = machine.code_map();
+    same &= runtime.pages.is_null() || std::ptr::eq(map.pages().as_ptr(), runtime.pages);
+    assert!(same, "a machine replaced its memory while it ran");
+    if map.is_stale() {
+        clock.stop();
+    }
+}
+
 callable! {
 fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
     // SAFETY: `run` made the runtime and its machine pointer from exclusive
@@ -230,7 +247,9 @@ fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
         runtime,
         offset: about >> 16,
     };
-    machine.load(&mut clock, address, about & 0xff, (about >> 8) as u8)
+    let value = machine.load(&mut clock, address, about & 0xff, (about >> 8) as u8);
+    return_to_code(machine, clock);
+    value
 }
 
 fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
@@ -242,16 +261,17 @@ fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
         offset: about >> 16,
     };
     machine.store(&mut clock, address, about & 0xff, value);
-    if machine.code_map().is_stale() {
-        clock.stop();
-    }
+    return_to_code(machine, clock);
 }
 
 fn call<M>(runtime: *mut Runtime, id: u32, offset: u32, arg: u32) -> u32 {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
     let [arg] = runtime.compute_as_usual([arg]);
-    machine.call(&mut Clock { runtime, offset }, id, arg)
+    let mut clock = Clock { runtime, offset };
+    let value = machine.call(&mut clock, id, arg);
+    return_to_code(machine, clock);
+    value
 }
 
 // For hosts that round the product too.
@@ -414,7 +434,8 @@ impl Compiler {
     /// least one instruction instead.
     ///
     /// # Panics
-    /// If the machine does not match the layout.
+    /// If the machine does not match the layout, or `translate` records a block
+    /// that does not end in [`Builder::exit`] or [`Builder::interpret`].
     pub fn run<M: Machine>(
         &mut self,
         machine: &mut M,
@@ -493,6 +514,10 @@ impl Compiler {
     }
 
     fn add(&mut self, pc: u32, block: &Block, map: &mut CodeMap) -> u32 {
+        assert!(
+            matches!(block.ops.last(), None | Some(Op::Exit(_))),
+            "the block at {pc:#x} was recorded without an exit"
+        );
         // Discarded and declined addresses use entries too, but no code memory.
         if self.blocks.len() >= MOST_BLOCKS {
             self.clear(map);

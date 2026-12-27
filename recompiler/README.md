@@ -66,11 +66,18 @@ impl Toy {
         let (mut pc, mut cost) = (start, 0);
         loop {
             let Op { code, d, n } = decode(self.word(pc));
+            // Even if this declines it: the word can change into one that we take.
+            b.source(pc, pc + 4);
             match code {
                 1 => b.set(d, add_scaled(b.get(d), n)),
-                2 => b.store(Sym::Imm(n), b.get(d), Access {
-                    width: Width::Word, region: Some(0), other: None, clock: cost, note: 0,
-                }),
+                2 => {
+                    b.store(Sym::Imm(n), b.get(d), Access {
+                        width: Width::Word, region: Some(0), other: None, clock: cost, note: 0,
+                    });
+                    // It may have changed the next instruction. A real core
+                    // would only stop here if the address is close.
+                    b.exit(Sym::Imm(pc + 4), cost + 1, None);
+                }
                 3 => {
                     let (left, again) = count_down(b.get(d));
                     b.set(d, left);
@@ -82,7 +89,6 @@ impl Toy {
                 _ if pc == start => return,
                 _ => b.interpret(pc, cost, None),
             }
-            b.source(pc, pc + 4);
             if b.is_closed() { return; }
             pc += 4;
             cost += 1;
@@ -148,6 +154,17 @@ assert_eq!(run(true).2, 3000);
 | Exceptions or modes that end a block early | `exit_if` and `interpret_if` |
 | Several kinds of memory behind one address space | `estimate`, to guess the region from the registers at hand. A wrong guess is slower, never wrong |
 | Single-precision floating point | `float` and `dot`. Every host gives the bits that `FloatMode` defines. x86-64 and ARM differ in one rare case, described there |
+
+## What to watch for
+
+- Every block ends in `exit` or `interpret`. One that does not panics.
+- The memory that `Machine` returns stays the same during a run. Replacing it
+  panics.
+- Memory is little-endian. A direct access rounds a misaligned address down;
+  `Machine::load` and `store` get it as it was.
+- Tell the `CodeMap` about every write to code, by devices too. After a reset
+  or loading a state, call `Compiler::clear`.
+- Registers and values have 32 bits. Guests with 64-bit registers do not fit.
 
 ## Finding mistakes
 

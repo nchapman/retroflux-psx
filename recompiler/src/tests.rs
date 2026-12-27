@@ -888,3 +888,166 @@ fn an_estimate_follows_registers_from_the_start_of_the_block() {
     builder.rewind(mark);
     assert_eq!(builder.estimate(index, &entry), Some(28));
 }
+
+#[test]
+#[cfg(generates)]
+#[should_panic(expected = "without an exit")]
+fn a_block_has_to_end() {
+    let mut board = Board::new(&mut Random(1));
+    compiler().unwrap().run(&mut board, 0x100, 0, 1, |_, b| {
+        b.call(0, Sym::Imm(0), 0);
+    });
+}
+
+#[test]
+#[cfg(generates)]
+#[should_panic(expected = "without an exit")]
+fn a_block_has_to_end_even_if_a_branch_may_leave_it() {
+    let mut board = Board::new(&mut Random(1));
+    compiler().unwrap().run(&mut board, 0x100, 0, 1, |_, b| {
+        b.exit_if(b.get(1).is_zero(), 0x1234, 1, None);
+    });
+}
+
+#[test]
+#[should_panic(expected = "no slot 100")]
+fn an_exit_cannot_write_beyond_the_registers() {
+    Builder::new(SLOTS).exit(Sym::Imm(0), 1, Some((SLOTS, Sym::Imm(1))));
+}
+
+// Changes the code at 0x200 during one of the calls that it gets, as a
+// transfer that a device starts could.
+struct Changing {
+    board: Board,
+    calls: u32,
+}
+
+impl Changing {
+    fn called(&mut self) -> u32 {
+        self.calls += 1;
+        if self.calls == 11 {
+            self.board.write(0, 0x200, 4, 1);
+        }
+        0
+    }
+}
+
+impl Machine for Changing {
+    fn registers(&mut self) -> &mut [u32] {
+        self.board.registers()
+    }
+    fn region(&mut self, index: usize) -> &mut [u8] {
+        self.board.region(index)
+    }
+    fn code_map(&mut self) -> &mut CodeMap {
+        self.board.code_map()
+    }
+    fn load(&mut self, _: &mut Clock<'_>, _: u32, _: u32, _: u8) -> u32 {
+        self.called()
+    }
+    fn store(&mut self, _: &mut Clock<'_>, _: u32, _: u32, _: u32) {
+        self.called();
+    }
+    fn call(&mut self, _: &mut Clock<'_>, _: u32, _: u32) -> u32 {
+        self.called()
+    }
+}
+
+#[test]
+fn code_that_changes_during_any_call_does_not_run_again() {
+    for how in ["load", "store", "call"] {
+        let Some(mut compiler) = compiler() else {
+            return;
+        };
+        let mut machine = Changing {
+            board: Board::new(&mut Random(1)),
+            calls: 0,
+        };
+        machine.board.write(0, 0x200, 4, 0);
+        machine.board.registers[2] = 0;
+        let (mut pc, mut now) = (0x100, 0);
+        while now < 1000 {
+            let left = compiler
+                .run(&mut machine, pc, now, 1000, |machine, b| {
+                    b.source(pc, pc + 4);
+                    if pc == 0x200 {
+                        // The word in memory is what to add.
+                        let n = machine.board.read(0, pc, 4);
+                        b.set(2, b.get(2).wrapping_add(Sym::Imm(n)));
+                        return b.exit(Sym::Imm(0x100), 1, None);
+                    }
+                    let access = access(Width::Word, None, 0);
+                    match how {
+                        "load" => drop(b.load(Sym::Imm(DEVICE), false, access)),
+                        "store" => b.store(Sym::Imm(DEVICE), Sym::Imm(0), access),
+                        _ => drop(b.call(0, Sym::Imm(0), 0)),
+                    }
+                    b.exit(Sym::Imm(0x200), 1, None);
+                })
+                .unwrap();
+            (pc, now) = (left.pc, left.now);
+        }
+        // Ten turns of 500 came before the change.
+        assert_eq!(machine.board.registers[2], 490, "{how}");
+    }
+}
+
+// Gives up its RAM during a call, but keeps it, so that nothing dangles.
+struct Moving {
+    board: Board,
+    old: Vec<Vec<u8>>,
+}
+
+impl Machine for Moving {
+    fn registers(&mut self) -> &mut [u32] {
+        self.board.registers()
+    }
+    fn region(&mut self, index: usize) -> &mut [u8] {
+        self.board.region(index)
+    }
+    fn code_map(&mut self) -> &mut CodeMap {
+        self.board.code_map()
+    }
+    fn load(&mut self, _: &mut Clock<'_>, _: u32, _: u32, _: u8) -> u32 {
+        0
+    }
+    fn store(&mut self, _: &mut Clock<'_>, _: u32, _: u32, _: u32) {}
+    fn call(&mut self, _: &mut Clock<'_>, _: u32, _: u32) -> u32 {
+        let new = self.board.ram.clone();
+        self.old.push(std::mem::replace(&mut self.board.ram, new));
+        0
+    }
+}
+
+// The panic ends the process, so this runs in one of its own.
+#[test]
+fn a_machine_cannot_replace_its_memory_during_a_call() {
+    const CHILD: &str = "RECOMPILER_TEST_REPLACES_MEMORY";
+    if std::env::var_os(CHILD).is_some() {
+        let mut machine = Moving {
+            board: Board::new(&mut Random(1)),
+            old: Vec::new(),
+        };
+        compiler().unwrap().run(&mut machine, 0x100, 0, 1, |_, b| {
+            b.call(0, Sym::Imm(0), 0);
+            b.store(Sym::Imm(16), Sym::Imm(1), access(Width::Word, Some(0), 0));
+            b.exit(Sym::Imm(0), 1, None);
+        });
+        return;
+    }
+    if compiler().is_none() {
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::a_machine_cannot_replace_its_memory_during_a_call",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(!child.status.success());
+    let said = String::from_utf8_lossy(&child.stderr);
+    assert!(said.contains("replaced its memory"), "{said}");
+}

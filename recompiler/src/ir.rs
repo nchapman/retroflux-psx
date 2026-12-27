@@ -401,6 +401,9 @@ impl Builder {
 
     fn leave(&self, target: Sym<'_>, cost: u32, last: Option<(usize, Sym<'_>)>) -> u32 {
         let mut inner = self.0.borrow_mut();
+        if let Some((slot, _)) = last {
+            assert!(slot < inner.slots.len(), "no slot {slot}");
+        }
         let mut writes: Vec<(u8, Arg)> = Vec::new();
         for (i, slot) in inner.slots.iter().enumerate() {
             let replaced = last.is_some_and(|(reg, _)| reg == i);
