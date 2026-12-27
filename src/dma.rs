@@ -241,7 +241,10 @@ impl Dma {
 
     /// With loose timing, clocks since the last service until a transfer can
     /// go on by itself. `elapsed` of them have passed.
-    pub(crate) fn quiet_clocks(&self, elapsed: u32, bus: &impl DmaBus) -> u32 {
+    ///
+    /// While the picture decoder is `decoding`, its own transfers always do.
+    /// Then only the interrupt at the end of one counts.
+    pub(crate) fn quiet_clocks(&self, elapsed: u32, decoding: bool, bus: &impl DmaBus) -> u32 {
         let mut quiet = u32::MAX;
         let mut pending = self.scheduled;
         while pending != 0 {
@@ -251,6 +254,12 @@ impl Dma {
             let t = &channel.transfer;
             if channel.kick || channel.drain.is_some() {
                 return 0;
+            }
+            if decoding && matches!(index, MDEC_IN | MDEC_OUT) {
+                if t.busy() && self.interrupts_after(index) {
+                    quiet = quiet.min(t.decoding_clocks());
+                }
+                continue;
             }
             let mut wait = 1 + t.clocks.unsigned_abs() as u32;
             if index == GPU && t.remaining == 0 && t.control & FROM_RAM != 0 && !t.list_done() {
@@ -271,6 +280,10 @@ impl Dma {
         // Services stay on their grid.
         let first = self.next_event_in();
         first + quiet.saturating_sub(first).next_multiple_of(EVENT_CLOCKS) - elapsed
+    }
+
+    fn interrupts_after(&self, index: usize) -> bool {
+        self.irq_control & MASTER_IRQ != 0 && self.irq_control & (1 << (16 + index)) != 0
     }
 
     pub(crate) fn idle(&self) -> bool {
@@ -376,6 +389,24 @@ impl Transfer {
     /// A list whose last node was sent, if its end is still to be signalled.
     fn list_done(&self) -> bool {
         self.control & (START | LIST) == START | LIST && self.remaining == 0 && self.base == ADDRESS
+    }
+
+    /// The least that the picture decoder takes for the rest of this. Only an
+    /// input that is mostly padding could end sooner.
+    fn decoding_clocks(&self) -> u32 {
+        // What both of its buffers can hold is there already.
+        const READY: u32 = 32 + BLOCK_WORDS;
+        // Of the largest pixels.
+        const BLOCK_WORDS: u32 = 48;
+        const BLOCK_CLOCKS: u32 = 512;
+        let (size, blocks) = (self.block & 0xffff, self.block >> 16);
+        let later = if self.control & BLOCK != 0 {
+            size * blocks
+        } else {
+            0
+        };
+        let words = later + u32::from(self.remaining);
+        words.saturating_sub(READY) / BLOCK_WORDS * BLOCK_CLOCKS
     }
 
     /// Whether this kept the bus from the CPU for clocks that have yet to pass.

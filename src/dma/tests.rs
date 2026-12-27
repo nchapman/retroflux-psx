@@ -395,12 +395,12 @@ fn a_loose_list_is_sent_at_once_but_ends_when_its_time_has_passed() {
     assert_eq!(bus.gpu.len(), 20);
     assert!(!dma.cpu_halted(&bus));
     // Twenty headers and words take 320 clocks, 64 of them up front.
-    assert_eq!(dma.quiet_clocks(0, &bus), 384);
+    assert_eq!(dma.quiet_clocks(0, false, &bus), 384);
     dma.advance(256, &mut bus);
     assert!(dma.gpu_busy());
     dma.advance(128, &mut bus);
     assert!(!dma.gpu_busy());
-    assert_eq!(dma.quiet_clocks(0, &bus), u32::MAX);
+    assert_eq!(dma.quiet_clocks(0, false, &bus), u32::MAX);
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn runs_of_words_leave_a_loose_transfer_where_single_words_do() {
             .extend([(0, 9 << 24 | 0x80), (0x80, 20 << 24 | ADDRESS)]);
         dma.write(DPCR, 0x800);
         start(&mut dma, &mut bus, GPU, 0, block, mode | FROM_RAM);
-        let quiet = dma.quiet_clocks(0, &bus);
+        let quiet = dma.quiet_clocks(0, false, &bus);
         dma.advance(quiet, &mut bus);
         (dma, bus.gpu, quiet)
     };
@@ -437,7 +437,7 @@ fn a_loose_list_waits_for_the_drawing_that_it_asked_for() {
     dma.write(DPCR, 0x800);
     start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
     assert!(bus.gpu.is_empty());
-    assert_eq!(dma.quiet_clocks(0, &bus), AHEAD);
+    assert_eq!(dma.quiet_clocks(0, false, &bus), AHEAD);
     bus.gpu_busy = 0;
     dma.advance(AHEAD, &mut bus);
     assert_eq!(bus.gpu, [(4, 7)]);
@@ -469,7 +469,7 @@ fn a_loose_sound_transfer_goes_on_after_each_block() {
     dma.write(DPCR, 0x8_0000);
     start(&mut dma, &mut bus, SPU, 0, 0x2_0010, BLOCK | FROM_RAM);
     assert_eq!(bus.spu.len(), 16);
-    let quiet = dma.quiet_clocks(0, &bus);
+    let quiet = dma.quiet_clocks(0, false, &bus);
     assert!(quiet >= 16 * 48 - 64);
     dma.advance(quiet, &mut bus);
     assert_eq!(bus.spu.len(), 32);

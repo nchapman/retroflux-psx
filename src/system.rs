@@ -21,6 +21,9 @@ use retroflux_recompiler::CodeMap;
 use std::borrow::Cow;
 use std::io;
 
+/// The longest that loose timing goes on beside the picture decoder.
+const DECODER_WINDOW: u32 = 2048;
+
 /// All mutable console state belongs to one instance.
 pub struct System {
     cpu: Cpu,
@@ -434,11 +437,16 @@ impl SystemBus {
     // program could notice. Drawing and transfers have run ahead already.
     fn loose_window(&self) -> u32 {
         let d = &self.devices;
-        // The decoder still works in small steps.
-        let window = if d.mdec.is_blocked() {
-            self.dma.quiet_clocks(self.dma_elapsed, d)
-        } else {
+        let decoding = self.decodes_loosely();
+        let window = if !decoding {
+            self.dma.quiet_clocks(self.dma_elapsed, false, d)
+        } else if self.dma.cpu_halted(d) {
+            // The CPU goes on as soon as the transfer lets it.
             0
+        } else {
+            self.dma
+                .quiet_clocks(self.dma_elapsed, true, d)
+                .min(DECODER_WINDOW)
         };
         let window = window
             .min(self.timers.irq_deadline())
@@ -506,7 +514,12 @@ impl SystemBus {
         let dots = self.devices.gpu.dot_clocks();
         let blank = self.devices.gpu.hblank();
         let mut gpu_step = step;
-        if self.dma_elapsed + step > self.dma.next_event_in() {
+        let decodes = self.decodes_loosely();
+        if decodes {
+            self.devices.gpu.advance(u64::from(step));
+            gpu_step = 0;
+            self.run_decoder(step);
+        } else if self.dma_elapsed + step > self.dma.next_event_in() {
             // Even stalled DMA services GPU credits. Only the last service
             // matters while the FIFO cannot progress; retain its exact phase.
             #[cfg(feature = "profile")]
@@ -534,7 +547,9 @@ impl SystemBus {
             d.cd.advance_step(step, disc)?;
         }
         d.spu.advance_with_cd(step, || d.cd.audio_sample());
-        d.mdec.advance(step);
+        if !decodes {
+            d.mdec.advance(step);
+        }
         self.dma_elapsed += gpu_step;
         if self.dma_elapsed == self.dma.next_event_in() {
             self.service_dma();
@@ -543,6 +558,22 @@ impl SystemBus {
         self.link.advance(step);
         self.sample_lines();
         Ok(())
+    }
+
+    fn decodes_loosely(&self) -> bool {
+        self.devices.gpu.loose() && !self.devices.mdec.is_blocked()
+    }
+
+    // The decoder and its transfers wait for each other every few words, but
+    // nothing else has to stop for that.
+    fn run_decoder(&mut self, mut clocks: u32) {
+        self.service_dma();
+        while clocks != 0 {
+            let step = clocks.min(self.dma.next_event_in());
+            clocks -= step;
+            self.devices.mdec.advance(step);
+            self.dma.advance(step, &mut self.devices);
+        }
     }
 
     fn service_dma(&mut self) {
@@ -639,7 +670,10 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
                     }
                     return self.bus.interrupts.read(address) & mask(width);
                 }
-                0x1f80_1080..=0x1f80_10ff => return self.bus.dma.read(address) & mask(width),
+                // The picture decoder keeps its transfers going in between.
+                0x1f80_1080..=0x1f80_10ff if !self.bus.decodes_loosely() => {
+                    return self.bus.dma.read(address) & mask(width);
+                }
                 0x1f80_1814..=0x1f80_1817
                     if self.bus.devices.gpu.status_stable_until_event()
                         && elapsed < self.bus.devices.gpu.scan_deadline() =>
@@ -871,6 +905,162 @@ mod tests {
             assert!(bus.timers.read(counter) < 0x8000);
             assert_ne!(bus.timers.read(counter + MODE) & 0x1000, 0);
         }
+    }
+
+    #[test]
+    fn loose_timing_decodes_a_picture_without_stopping_everything_else() {
+        const OUTPUT: usize = 0x1_0000;
+        let decode = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.advance(1000).unwrap();
+            for i in 0..128 {
+                // One grey block in each word.
+                bus.devices.memory.write(4 * i, 4, 0xfe00_0000 | i);
+            }
+            for (address, value) in [
+                (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+                (0x1f80_1820, 0x3000_0080), // decode 128 words to 8 bits each
+                (0x1f80_10f0, 0x88),
+                (0x1f80_10f4, 1 << 23 | 1 << 17),
+                (0x1f80_1080, 0),
+                (0x1f80_1084, 4 << 16 | 32),
+                (0x1f80_1088, 0x0100_0201),
+                (0x1f80_1090, OUTPUT as u32),
+                (0x1f80_1094, 64 << 16 | 32),
+                (0x1f80_1098, 0x0100_0200),
+            ] {
+                bus.write(address, 4, value);
+            }
+            let (mut clocks, mut windows) = (0, 0);
+            while !bus.dma.irq() {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                windows += 1;
+                assert!(clocks < 1_000_000, "never decoded");
+            }
+            let picture = machine.ram()[OUTPUT..OUTPUT + 0x2000].to_vec();
+            (picture, clocks, windows)
+        };
+        let (exact, loose) = (decode(false), decode(true));
+        assert!(exact.0.contains(&0x80));
+        assert!(loose.0 == exact.0);
+        let late = loose.1.abs_diff(exact.1);
+        assert!(late <= 256, "{late} clocks off, of {}", exact.1);
+        assert!(
+            loose.2 * 8 < exact.2,
+            "{} windows, not {}",
+            loose.2,
+            exact.2
+        );
+    }
+
+    // Decode a picture, and send some words to the sound unit meanwhile.
+    fn decoding_beside_sound(loose: bool, words: u32) -> System {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let bus = &mut machine.bus;
+        bus.devices.gpu.set_loose(loose);
+        bus.advance(1000).unwrap();
+        for i in 0..128 {
+            bus.devices.memory.write(4 * i, 4, 0xfe00_0000 | i);
+        }
+        for (address, value) in [
+            (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+            (0x1f80_1820, 0x3000_0080), // decode 128 words
+            (0x1f80_10f0, 0x8_0088),
+            (0x1f80_10f4, 1 << 23 | 1 << 20),
+            (0x1f80_1080, 0),
+            (0x1f80_1084, 4 << 16 | 32),
+            (0x1f80_1088, 0x0100_0201),
+            (0x1f80_1090, 0x1_0000),
+            (0x1f80_1094, 64 << 16 | 32),
+            (0x1f80_1098, 0x0100_0200),
+            (0x1f80_10c0, 0x2_0000),
+            (0x1f80_10c4, 4 << 16 | words),
+            (0x1f80_10c8, 0x0100_0201),
+        ] {
+            bus.write(address, 4, value);
+        }
+        assert!(!bus.devices.mdec.is_blocked());
+        machine
+    }
+
+    #[test]
+    fn another_transfer_interrupts_in_time_while_a_picture_is_being_decoded() {
+        for words in [1, 8, 16] {
+            let end = |loose: bool| {
+                let mut machine = decoding_beside_sound(loose, words);
+                let bus = &mut machine.bus;
+                let mut clocks = 0;
+                while !bus.dma.irq() {
+                    let window = bus.cpu_window();
+                    bus.advance_step(window).unwrap();
+                    clocks += window;
+                    assert!(clocks < 1_000_000, "never finished");
+                }
+                clocks
+            };
+            let (exact, loose) = (end(false), end(true));
+            // The words of the last block arrive together.
+            let early = 48 * words;
+            assert!(
+                loose <= exact + 128 && loose + early + 128 >= exact,
+                "{loose}, not {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_sees_transfers_go_on_while_a_picture_is_being_decoded() {
+        let mut machine = decoding_beside_sound(true, 1);
+        let bus = &mut machine.bus;
+        let scheduled = bus.cpu_window();
+        let mut port = CpuPort::<false> {
+            bus,
+            now: 0,
+            accessed: false,
+            scheduled: scheduled.max(2000),
+            vertex: None,
+            result: Ok(()),
+        };
+        let left = |port: &mut CpuPort<'_, false>, now| port.read_device(now, 0x1f80_1094, 4) >> 16;
+        let before = left(&mut port, 10);
+        assert!(left(&mut port, 1900) < before, "still {before} blocks");
+    }
+
+    #[test]
+    fn a_transfer_stops_the_cpu_no_longer_because_a_picture_is_being_decoded() {
+        let halted = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.advance(1000).unwrap();
+            for (address, value) in [
+                (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+                (0x1f80_1820, 0x3000_0080), // decode 128 words
+                (0x1f80_1820, 0xfe00_0000),
+                (0x1f80_10f0, 0x0800_0000),
+                (0x1f80_10e0, 0x1_0ffc),
+                (0x1f80_10e4, 1024), // clear a list of this many entries
+                (0x1f80_10e8, 0x1100_0002),
+            ] {
+                bus.write(address, 4, value);
+            }
+            assert!(!bus.devices.mdec.is_blocked());
+            let mut clocks = 0;
+            while bus.dma.cpu_halted(&bus.devices) {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                assert!(clocks < 100_000, "never finished");
+            }
+            clocks
+        };
+        let (exact, loose) = (halted(false), halted(true));
+        assert!(exact > 900, "{exact}");
+        assert!(loose.abs_diff(exact) <= 128, "{loose} clocks, not {exact}");
     }
 
     #[test]
