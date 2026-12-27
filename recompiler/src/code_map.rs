@@ -36,7 +36,10 @@ impl CodeMap {
     #[cold]
     fn wrote_page(&mut self, offset: u32) {
         let word = offset >> 2;
-        if self.words[(word >> 6) as usize] & (1 << (word & 63)) != 0 {
+        let (words, bit) = (&mut self.words[(word >> 6) as usize], 1 << (word & 63));
+        if *words & bit != 0 {
+            // Once is enough: everything that contains the word has to go.
+            *words &= !bit;
             self.hits.push(offset & !3);
         }
     }
@@ -98,6 +101,7 @@ mod tests {
         map.wrote(0x108);
         assert!(!map.is_stale());
         map.wrote(0x107);
+        map.wrote(0x104);
         assert!(map.is_stale());
         assert_eq!(map.take_hits(), [0x104]);
         map.clear_page(CodeMap::page(0x100));

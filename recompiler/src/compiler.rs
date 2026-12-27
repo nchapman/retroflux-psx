@@ -172,6 +172,8 @@ pub(crate) struct Target {
 pub(crate) const INTERPRET: u32 = u32::MAX;
 
 pub(crate) const TARGETS: usize = 4096;
+// Many times what a game has in use.
+const MOST_BLOCKS: usize = 1 << 16;
 
 /// Fill an entry that is not in use. The guest can go to any address at all,
 /// so this has to be one that belongs in another entry.
@@ -439,6 +441,10 @@ impl Compiler {
     }
 
     fn add(&mut self, pc: u32, block: &Block, map: &mut CodeMap) -> u32 {
+        // Discarded and declined addresses use entries too, but no code memory.
+        if self.blocks.len() >= MOST_BLOCKS {
+            self.clear(map);
+        }
         let mut code = None;
         if block.ops.is_empty() {
             self.stats.declined += 1;

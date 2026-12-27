@@ -31,9 +31,9 @@ impl Board {
 
     fn at(&mut self, address: u32, width: u32) -> Option<&mut [u8]> {
         let offset = (address & !(width - 1)) as usize;
-        if address & 0x1f80_0000 == 0 {
+        if address & 0x7f80_0000 == 0 {
             Some(&mut self.ram[offset & (RAM as usize - 1)..][..width as usize])
-        } else if address & 0x1fff_fc00 == SCRATCH {
+        } else if address & 0x7fff_fc00 == SCRATCH {
             Some(&mut self.scratch[offset & 1023..][..width as usize])
         } else {
             None
@@ -55,7 +55,7 @@ impl Board {
     fn write(&mut self, now: u64, address: u32, width: u32, value: u32) {
         if let Some(memory) = self.at(address, width) {
             memory.copy_from_slice(&value.to_le_bytes()[..width as usize]);
-            if address & 0x1f80_0000 == 0 {
+            if address & 0x7f80_0000 == 0 {
                 self.map.wrote(address & (RAM - 1));
             }
         } else {
@@ -97,13 +97,13 @@ fn layout() -> Layout {
         slots: SLOTS,
         regions: vec![
             Region {
-                mask: 0x1f80_0000,
+                mask: 0x7f80_0000,
                 value: 0,
                 size: RAM,
                 holds_code: true,
             },
             Region {
-                mask: 0x1fff_fc00,
+                mask: 0x7fff_fc00,
                 value: SCRATCH,
                 size: 1024,
                 holds_code: false,
@@ -564,4 +564,21 @@ fn a_block_beyond_what_branches_reach_is_refused() {
         builder.exit(Sym::Imm(0x300), 1, None);
     });
     assert_eq!(left.unwrap().pc, 0x300);
+}
+
+#[test]
+fn addresses_that_we_decline_do_not_pile_up() {
+    let Some(mut compiler) = compiler() else {
+        return;
+    };
+    let mut board = Board::new(&mut Random(1));
+    let before = compiler.stats().emptied;
+    for _ in 0..200_000 {
+        let left = compiler.run(&mut board, 0x100, 0, 1, |_, builder| {
+            builder.source(0x100, 0x104);
+        });
+        assert_eq!(left, None);
+        board.write(0, 0x100, 4, 0);
+    }
+    assert!(compiler.stats().emptied > before);
 }

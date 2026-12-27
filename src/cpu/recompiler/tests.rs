@@ -432,6 +432,24 @@ fn code_can_overwrite_what_comes_later_in_the_same_block() {
         0x2529_0001, // addiu r9,r9,1   <- replaced
     ];
     compare(&program, &cpu(&bases()), "overwrites ahead");
+
+    // Through a mirror of RAM.
+    let mut mirrored = program;
+    mirrored[2] = 0x3c0a_8021;
+    compare(&mirrored, &cpu(&bases()), "overwrites ahead in a mirror");
+
+    // From the geometry unit.
+    let mut geometry = program;
+    geometry[3] = 0x4888_0000; // mtc2 r8,$0
+    geometry[4] = 0xe940_0018; // swc2 $0,24(r10)
+    compare(&geometry, &cpu(&bases()), "geometry overwrites ahead");
+
+    // As far as a block reaches, with a branch in every other place.
+    let mut far = program[..4].to_vec();
+    far.extend([0x1400_0001, 0].repeat(45)); // bne r0,r0,+1; nop
+    far[3] = 0xad48_0000 + far.len() as u32 * 4;
+    far.push(program[6]);
+    compare(&far, &cpu(&bases()), "overwrites far ahead");
 }
 
 #[test]

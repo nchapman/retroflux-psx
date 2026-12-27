@@ -60,8 +60,9 @@ pub(super) struct Recorder<'b, F> {
     state: State<'b>,
     // Where to start again if the instruction traps, and the cost until then.
     retry: (u32, u32),
-    // Whether the block stored over instructions that come next.
-    overwrites: bool,
+    // Words of RAM that the block probably stored to. It has to end before it
+    // gets there.
+    stored: Vec<u32>,
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
@@ -73,7 +74,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             geometry,
             pc: 0,
             retry: (0, 0),
-            overwrites: false,
+            stored: Vec::new(),
             state: State {
                 pending: None,
                 overlap: [0; 32],
@@ -92,14 +93,17 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         let mut rest = self.here();
         let mut count = 0;
         loop {
-            if self.overwrites || count >= MAX_INSTRUCTIONS && !self.would_notice(self.pc) {
+            // The next instruction can be a branch that brings its slot along.
+            let changed = self.has_stored(self.pc) || self.has_stored(self.pc.wrapping_add(4));
+            if (changed || count >= MAX_INSTRUCTIONS) && !self.would_notice(self.pc) {
                 return self.finish(Sym::Imm(self.pc));
             }
             if self.state.pending.is_none() {
                 rest = self.here();
             }
             let word = self.issue_word(self.pc);
-            let Some(word) = word.filter(|_| count < MAX_INSTRUCTIONS + MAX_OVERRUN) else {
+            let Some(word) = word.filter(|_| !changed && count < MAX_INSTRUCTIONS + MAX_OVERRUN)
+            else {
                 return self.stop(rest, None);
             };
             let here = self.here();
@@ -185,9 +189,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     // The instruction at `pc`. The block now depends on it.
     fn issue_word(&mut self, pc: u32) -> Option<u32> {
         let word = (self.fetch)(pc)?;
-        let address = physical(pc);
-        if address < 0x80_0000 {
-            let offset = address & 0x1f_ffff;
+        if let Some(offset) = ram_word(pc) {
             self.builder.source(offset, offset + 4);
         }
         Some(word)
@@ -250,6 +252,15 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         address
             .known()
             .or_else(|| self.builder.is_untouched(mem.rs).then(live))
+    }
+
+    fn remember_store(&mut self, mem: Mem, address: Sym<'b>) {
+        self.stored
+            .extend(self.probable(mem, address).and_then(ram_word));
+    }
+
+    fn has_stored(&self, pc: u32) -> bool {
+        ram_word(pc).is_some_and(|word| self.stored.contains(&word))
     }
 
     // Which memory generated code should try to reach directly.
@@ -458,10 +469,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         if self.is_partial_device(mem, address, access) {
             return Step::Refuse;
         }
-        if let Some(address) = self.probable(mem, address) {
-            let ahead = physical(address).wrapping_sub(physical(self.pc));
-            self.overwrites |= ahead < (MAX_INSTRUCTIONS + MAX_OVERRUN) * 4;
-        }
+        self.remember_store(mem, address);
         self.end_overlaps([mem.rs]);
         self.end_overlaps([mem.rt]);
         let region = self.region(mem, address);
@@ -571,6 +579,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
             register: mem.rt as u32,
         };
         let value = self.call(read, Sym::Imm(0));
+        self.remember_store(mem, address);
         let about = Access {
             width: Width::Word,
             region,
@@ -581,6 +590,12 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         self.commit();
         Step::Next
     }
+}
+
+// Where in RAM a word is, whichever of its addresses this is.
+fn ram_word(address: u32) -> Option<u32> {
+    let address = physical(address);
+    (address < 0x80_0000).then_some(address & 0x1f_fffc)
 }
 
 // ADDI, ADD and SUB.
