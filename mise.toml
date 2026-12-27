@@ -15,9 +15,9 @@ depends = ["lock"]
 run = "cargo build --locked --workspace"
 
 [tasks."build:export"]
-description = "Build the libretro core in target/release as releases do, with its play profile"
+description = "Build the libretro core in target/release (RETROFLUX_PGO=1: with its play profile, as releases do)"
 depends = ["lock"]
-run = "sh tools/pgo.sh build"
+run = "sh tools/pgo.sh export"
 
 [tasks."pgo:record"]
 description = "Replay trusted local suites and replace the play profile (libretro/pgo.txt.gz)"

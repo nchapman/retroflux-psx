@@ -81,7 +81,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/e82706cbab7a088ec7b9acd411016e72897aaff4).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/cbe4798818cacd29759f2a258a51afa369d57eba).
 These steps need no BIOS, disc or reference core:
 
 ```sh
@@ -93,6 +93,8 @@ mise run build:export
 
 `check` verifies formatting, runs Clippy, builds docs and code, and runs
 the public tests. `build:export` writes the library to `target/release/`.
+Releases are also compiled around recorded play. For the same optimization,
+use Python 3.12+ and run `RETROFLUX_PGO=1 mise run build:export`.
 The native [SDK adapter](src/lib.rs) and [libretro export](libretro/) run the
 same [PlayStation machine](src/system.rs).
 
