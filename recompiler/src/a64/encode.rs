@@ -6,6 +6,29 @@ use crate::emit::Label;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct W(pub u32);
 
+/// A register for floating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct S(pub u32);
+
+/// Operations in single precision, and some in double.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum Fp {
+    Move = 0x1e20_4000,
+    Abs = 0x1e20_c000,
+    Neg = 0x1e21_4000,
+    Sqrt = 0x1e21_c000,
+    Mul = 0x1e20_0800,
+    Div = 0x1e20_1800,
+    Add = 0x1e20_2800,
+    Sub = 0x1e20_3800,
+    /// To double precision.
+    Widen = 0x1e22_c000,
+    /// From double precision.
+    Narrow = 0x1e62_4000,
+    MulWide = 0x1e60_0800,
+}
+
 pub(super) const ZERO: W = W(31);
 /// The stack pointer, where an instruction takes one.
 pub(super) const SP: u32 = 31;
@@ -17,6 +40,7 @@ pub(super) enum Cc {
     Ne = 1,
     Hs = 2,
     Lo = 3,
+    Mi = 4,
     Ge = 10,
     Lt = 11,
     Le = 13,
@@ -263,6 +287,57 @@ impl Encoder {
             _ => 0xb820_6800,
         };
         self.put(op | index.0 << 16 | base << 5 | t.0);
+    }
+
+    pub(super) fn fp(&mut self, op: Fp, d: S, n: S) {
+        self.put(op as u32 | n.0 << 5 | d.0);
+    }
+    pub(super) fn fp2(&mut self, op: Fp, d: S, n: S, m: S) {
+        self.put(op as u32 | m.0 << 16 | n.0 << 5 | d.0);
+    }
+    /// `d = n * m + a`
+    pub(super) fn mul_add(&mut self, d: S, n: S, m: S, a: S) {
+        self.put(0x1f00_0000 | m.0 << 16 | a.0 << 10 | n.0 << 5 | d.0);
+    }
+    /// As `mul_add`, in double precision.
+    pub(super) fn mul_add_wide(&mut self, d: S, n: S, m: S, a: S) {
+        self.put(0x1f40_0000 | m.0 << 16 | a.0 << 10 | n.0 << 5 | d.0);
+    }
+    /// `Mi` if less, and neither that nor `Eq` for a NaN.
+    pub(super) fn fcmp(&mut self, n: S, m: S) {
+        self.put(0x1e20_2000 | m.0 << 16 | n.0 << 5);
+    }
+    pub(super) fn convert_int(&mut self, d: S, n: W) {
+        self.put(0x1e22_0000 | n.0 << 5 | d.0);
+    }
+    pub(super) fn chop_to_int(&mut self, d: W, n: S) {
+        self.put(0x1e38_0000 | n.0 << 5 | d.0);
+    }
+    /// Copy the bits to a register for floating point.
+    pub(super) fn number(&mut self, d: S, n: W) {
+        self.put(0x1e27_0000 | n.0 << 5 | d.0);
+    }
+    /// Copy them back.
+    pub(super) fn bits(&mut self, d: W, n: S) {
+        self.put(0x1e26_0000 | n.0 << 5 | d.0);
+    }
+    pub(super) fn ldr_float(&mut self, t: S, base: u32, offset: u32) {
+        debug_assert!(offset.is_multiple_of(4) && offset < 4096 * 4);
+        self.put(0xbd40_0000 | (offset / 4) << 10 | base << 5 | t.0);
+    }
+    pub(super) fn str_float(&mut self, t: S, base: u32, offset: u32) {
+        debug_assert!(offset.is_multiple_of(4) && offset < 4096 * 4);
+        self.put(0xbd00_0000 | (offset / 4) << 10 | base << 5 | t.0);
+    }
+    pub(super) fn load_float_at(&mut self, t: S, base: u32, index: W) {
+        self.put(0xbc60_6800 | index.0 << 16 | base << 5 | t.0);
+    }
+    pub(super) fn store_float_at(&mut self, t: S, base: u32, index: W) {
+        self.put(0xbc20_6800 | index.0 << 16 | base << 5 | t.0);
+    }
+    /// Set FPCR.
+    pub(super) fn set_control(&mut self, t: W) {
+        self.put(0xd51b_4400 | t.0);
     }
 
     pub(super) fn mov_x(&mut self, d: u32, m: u32) {

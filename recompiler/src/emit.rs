@@ -7,11 +7,18 @@
 use crate::compiler::{INTERPRET, LAST_CLOCK, describe};
 use crate::host::Asm;
 use crate::ir::{Access, Arg, Bin, Block, Cond, Leave, Op};
-use crate::{Layout, Region, Width};
+use crate::{FloatMode, FloatOp, Layout, Region, Width};
 
-/// A host register, numbered as the host does.
+/// A host register, numbered as the host does. Those for floating point
+/// follow from 32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct R(pub u8);
+
+impl R {
+    pub(crate) fn is_float(self) -> bool {
+        self.0 >= 32
+    }
+}
 
 /// Where an instruction finds a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +47,7 @@ pub(crate) enum Function {
     Store,
     Call,
     Divide { signed: bool },
+    MulAdd { flush: bool },
 }
 
 /// A branch to patch once its target, a guest address, is compiled.
@@ -50,6 +58,10 @@ pub(crate) type Site = (u32, u32);
 ///
 /// Operations may use [`Self::SCRATCH`] freely, except where noted. Nothing
 /// but `compare`, `spend` and what follows them depends on flags.
+///
+/// Those that copy, load or store whole words take both kinds of register, and
+/// `float` takes the kind that the operation says. The others are for general
+/// ones.
 pub(crate) trait Assembler: Sized {
     /// Free between operations. The first takes the result of a call, and the
     /// others its arguments after the runtime.
@@ -58,10 +70,15 @@ pub(crate) trait Assembler: Sized {
     const VOLATILE: &'static [R];
     /// Values live here too. Calls keep these.
     const PRESERVED: &'static [R];
+    /// For floating point. Calls destroy these. At least eight, for one
+    /// operation can read as many.
+    const FLOATS: &'static [R];
     /// Words on the stack.
     const STACK: u32;
     /// Whether [`Self::bin`] can divide. Otherwise [`Function::Divide`] does.
     const DIVIDES: bool;
+    /// Whether [`Self::float`] can round `a * b + c` to the nearest.
+    const FUSES: bool;
     /// Bytes of a [`Site`].
     const SITE: u32;
 
@@ -104,6 +121,14 @@ pub(crate) trait Assembler: Sized {
     /// Copy the low bytes and fill the rest.
     fn extend(&mut self, d: R, from: R, width: Width, signed: bool);
 
+    /// Expects the host to be in this mode.
+    fn float(&mut self, op: FloatOp, mode: FloatMode, d: R, args: &[Operand]);
+    /// The sum of products in double precision. Needs the mode too.
+    fn dot(&mut self, d: R, terms: &[[Operand; 2]]);
+    /// Branch if the host is not in a mode, by [`FloatMode::number`].
+    fn expect_mode(&mut self, number: u32) -> Label;
+    fn enter_mode(&mut self, number: u32);
+
     /// Branch if `address` is outside the region.
     /// Otherwise leave the offset within it in the second scratch register.
     fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label;
@@ -129,10 +154,11 @@ pub(crate) trait Assembler: Sized {
 
 const VOLATILE: &[R] = Asm::VOLATILE;
 const PRESERVED: &[R] = Asm::PRESERVED;
+const FLOATS: &[R] = Asm::FLOATS;
 const RESULT: R = Asm::SCRATCH[0];
 const ARGS: [R; 3] = [Asm::SCRATCH[1], Asm::SCRATCH[2], Asm::SCRATCH[3]];
 // The stack holds volatile registers during calls, then spilled values.
-const SPILLS: u32 = VOLATILE.len() as u32;
+const SPILLS: u32 = (VOLATILE.len() + FLOATS.len()) as u32;
 
 // Every branch within a block reaches this far, in bytes. ARM64 has the
 // shortest.
@@ -151,8 +177,35 @@ struct Miss {
     access: Access,
     address: Place,
     kind: MissKind,
-    // Positions in `VOLATILE`.
     live: Vec<usize>,
+    // What the code after `back` expects, by number.
+    mode: Option<u32>,
+}
+
+/// Leaves the usual way to change how the host computes.
+struct Switch {
+    at: Label,
+    back: u32,
+    mode: u32,
+}
+
+/// Which registers an operation needs a value in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    General,
+    Float,
+    Any,
+}
+
+// The host as Rust expects it.
+const USUAL: u32 = 0;
+
+/// A register that calls destroy, and the word on the stack that keeps it.
+fn volatile(n: usize) -> R {
+    VOLATILE
+        .get(n)
+        .copied()
+        .unwrap_or_else(|| FLOATS[n - VOLATILE.len()])
 }
 
 enum MissKind {
@@ -168,13 +221,18 @@ struct Emit<'a> {
     last: Vec<u32>,
     // Values that a call interrupts are better kept where it preserves them.
     crosses: Vec<bool>,
+    // Values that start in a register for floating point.
+    floats: Vec<bool>,
     held: Vec<Option<R>>,
     spilled: Vec<Option<u32>>,
-    owner: [Option<u32>; 32],
+    owner: [Option<u32>; 64],
     free_spills: Vec<u32>,
     spills: u32,
     exits: Vec<Exit>,
     misses: Vec<Miss>,
+    switches: Vec<Switch>,
+    // The mode that the host is in, by number, if we know.
+    mode: Option<u32>,
     sites: Vec<Site>,
     first_site: u32,
     leave: u32,
@@ -197,13 +255,16 @@ pub(crate) fn block(
         layout,
         last,
         crosses,
+        floats: floats(block),
         held: vec![None; count],
         spilled: vec![None; count],
-        owner: [None; 32],
+        owner: [None; 64],
         free_spills: Vec::new(),
         spills: 0,
         exits: Vec::new(),
         misses: Vec::new(),
+        switches: Vec::new(),
+        mode: None,
         sites: Vec::new(),
         first_site,
         leave,
@@ -217,6 +278,11 @@ pub(crate) fn block(
     }
     for miss in std::mem::take(&mut e.misses) {
         e.miss(&miss);
+    }
+    for switch in std::mem::take(&mut e.switches) {
+        e.a.bind(switch.at);
+        e.a.enter_mode(switch.mode);
+        e.a.jump(switch.back);
     }
     (e.a.here() - origin <= LONGEST).then(|| (e.a.finish(), e.sites))
 }
@@ -241,6 +307,12 @@ fn lifetimes(block: &Block) -> (Vec<u32>, Vec<bool>) {
             read(leave.target);
             leave.writes.iter().for_each(|&(_, value)| read(value));
         }
+        if let Op::Dot(_, terms) = op {
+            block.dots[*terms as usize]
+                .iter()
+                .flatten()
+                .for_each(|&arg| read(arg));
+        }
     }
     for (i, op) in block.ops.iter().enumerate() {
         calls[i + 1] = calls[i] + u32::from(calls_out(op));
@@ -251,9 +323,46 @@ fn lifetimes(block: &Block) -> (Vec<u32>, Vec<bool>) {
     (last, crosses)
 }
 
+fn fuses_in_rust(op: FloatOp, mode: FloatMode) -> bool {
+    op == FloatOp::MulAdd && !mode.toward_zero && !Asm::FUSES
+}
+
+// Results that are numbers, and whole words on their way to become operands.
+fn floats(block: &Block) -> Vec<bool> {
+    let mut floats = vec![false; block.ops.len()];
+    let mut operands = Vec::new();
+    for (i, op) in block.ops.iter().enumerate() {
+        match op {
+            Op::Float(op, _, args) => {
+                floats[i] = op.makes_float();
+                if op.takes_float() {
+                    operands.extend_from_slice(&args[..op.operands()]);
+                }
+            }
+            Op::Dot(_, terms) => {
+                floats[i] = true;
+                operands.extend(block.dots[*terms as usize].iter().flatten());
+            }
+            _ => {}
+        }
+    }
+    for arg in operands {
+        if let Arg::Val(id) = arg {
+            let id = id as usize;
+            floats[id] |= match block.ops[id] {
+                Op::Get(_) => true,
+                Op::Load(access, ..) => access.width == Width::Word,
+                _ => false,
+            };
+        }
+    }
+    floats
+}
+
 fn calls_out(op: &Op) -> bool {
     match op {
         Op::Call { .. } => true,
+        Op::Float(op, mode, _) => fuses_in_rust(*op, *mode),
         Op::Bin(Bin::DivSigned | Bin::DivUnsigned, ..) => !Asm::DIVIDES,
         Op::Load(access, ..) | Op::Store(access, ..) => access.region.is_none(),
         _ => false,
@@ -264,7 +373,13 @@ impl Emit<'_> {
     // --- Registers ---
 
     fn alloc(&mut self, id: u32, pinned: &[R]) -> Option<R> {
-        let (first, second) = if self.crosses[id as usize] {
+        self.alloc_as(id, self.floats[id as usize], pinned)
+    }
+
+    fn alloc_as(&mut self, id: u32, float: bool, pinned: &[R]) -> Option<R> {
+        let (first, second): (&[R], &[R]) = if float {
+            (FLOATS, &[])
+        } else if self.crosses[id as usize] {
             (PRESERVED, VOLATILE)
         } else {
             (VOLATILE, PRESERVED)
@@ -276,7 +391,7 @@ impl Emit<'_> {
             .find(|r| self.owner[usize::from(r.0)].is_none());
         let register = match free {
             Some(r) => r,
-            None => self.evict(pinned)?,
+            None => self.evict(float, pinned)?,
         };
         self.owner[usize::from(register.0)] = Some(id);
         self.held[id as usize] = Some(register);
@@ -284,11 +399,12 @@ impl Emit<'_> {
     }
 
     // Give up the register whose value lasts longest.
-    fn evict(&mut self, pinned: &[R]) -> Option<R> {
+    fn evict(&mut self, float: bool, pinned: &[R]) -> Option<R> {
         let (register, id) = VOLATILE
             .iter()
             .chain(PRESERVED)
-            .filter(|r| !pinned.contains(r))
+            .chain(FLOATS)
+            .filter(|r| r.is_float() == float && !pinned.contains(r))
             .filter_map(|&r| self.owner[usize::from(r.0)].map(|id| (r, id)))
             .max_by_key(|&(_, id)| self.last[id as usize])?;
         if self.spilled[id as usize].is_none() {
@@ -305,17 +421,28 @@ impl Emit<'_> {
         Some(register)
     }
 
-    // Bring an operand back from the stack if it went there.
     fn read(&mut self, arg: Arg, pinned: &mut Vec<R>) -> Option<Operand> {
+        self.read_as(arg, Kind::General, pinned)
+    }
+
+    // Bring an operand back from the stack if it went there, and move it to
+    // the other kind of register if it has to be there.
+    fn read_as(&mut self, arg: Arg, kind: Kind, pinned: &mut Vec<R>) -> Option<Operand> {
         let id = match arg {
             Arg::Imm(n) => return Some(Operand::Imm(n)),
             Arg::Val(id) => id,
         };
         let register = match self.held[id as usize] {
-            Some(register) => register,
+            Some(from) if kind == Kind::Any || from.is_float() == (kind == Kind::Float) => from,
+            Some(from) => {
+                let register = self.alloc_as(id, kind == Kind::Float, pinned)?;
+                self.a.copy(register, from);
+                self.owner[usize::from(from.0)] = None;
+                register
+            }
             None => {
                 let word = self.spilled[id as usize]?;
-                let register = self.alloc(id, pinned)?;
+                let register = self.alloc_as(id, kind == Kind::Float, pinned)?;
                 self.a.read_stack(register, word);
                 register
             }
@@ -344,9 +471,15 @@ impl Emit<'_> {
 
     // Free what operation `i` was the last to read.
     fn release(&mut self, i: u32) {
-        let args = self.block.ops[i as usize].args();
-        for arg in args.into_iter().flatten() {
+        let block = self.block;
+        let op = block.ops[i as usize];
+        for arg in op.args().into_iter().flatten() {
             self.release_arg(i, arg);
+        }
+        if let Op::Dot(_, terms) = op {
+            for &arg in block.dots[terms as usize].iter().flatten() {
+                self.release_arg(i, arg);
+            }
         }
     }
 
@@ -370,14 +503,15 @@ impl Emit<'_> {
         }
     }
 
-    // Volatile registers that a call at `i` must not lose.
+    // Volatile registers that a call at `i` must not lose, by their word on
+    // the stack.
     fn live(&self, i: u32, except: Option<R>) -> Vec<usize> {
         let lost = |r: &R| {
             Some(*r) != except
                 && self.owner[usize::from(r.0)].is_some_and(|id| self.last[id as usize] > i)
         };
-        (0..VOLATILE.len())
-            .filter(|&n| lost(&VOLATILE[n]))
+        (0..SPILLS as usize)
+            .filter(|&n| lost(&volatile(n)))
             .collect()
     }
 
@@ -398,6 +532,11 @@ impl Emit<'_> {
             Op::Get(slot) => {
                 let d = self.alloc(i, &[])?;
                 self.a.read_slot(d, slot);
+            }
+            Op::Put(slot, value) => {
+                let value = self.read_as(value, Kind::Any, &mut pins)?;
+                self.a.write_slot(slot, value);
+                self.release(i);
             }
             Op::Bin(Bin::DivSigned | Bin::DivUnsigned, a, b) if !Asm::DIVIDES => {
                 let signed = matches!(op, Op::Bin(Bin::DivSigned, ..));
@@ -426,6 +565,8 @@ impl Emit<'_> {
                 let d = self.alloc(i, &pins)?;
                 self.a.select(cond, d, compare, choose);
             }
+            Op::Float(op, mode, args) => self.float(i, op, mode, &args[..op.operands()])?,
+            Op::Dot(mode, terms) => self.dot(i, mode, terms)?,
             Op::Load(access, address, signed) => self.load(i, access, address, signed)?,
             Op::Store(access, address, value) => self.store(i, access, address, value)?,
             Op::Call { id, arg, clock } => {
@@ -453,6 +594,66 @@ impl Emit<'_> {
             }
         }
         Some(())
+    }
+
+    // --- Floating point ---
+
+    fn float(&mut self, i: u32, op: FloatOp, mode: FloatMode, args: &[Arg]) -> Option<()> {
+        if fuses_in_rust(op, mode) {
+            let args = args
+                .iter()
+                .map(|&arg| self.place(arg))
+                .collect::<Option<Vec<_>>>()?;
+            self.call(i, Function::MulAdd { flush: mode.flush }, &args)?;
+            return self.result(i, None);
+        }
+        if op.has_mode() {
+            self.switch(mode.number());
+        }
+        let kind = if op.takes_float() {
+            Kind::Float
+        } else {
+            Kind::General
+        };
+        let mut pins = Vec::with_capacity(4);
+        let args = args
+            .iter()
+            .map(|&arg| self.read_as(arg, kind, &mut pins))
+            .collect::<Option<Vec<_>>>()?;
+        self.release(i);
+        let d = self.alloc(i, &pins)?;
+        self.a.float(op, mode, d, &args);
+        Some(())
+    }
+
+    fn dot(&mut self, i: u32, mode: FloatMode, terms: u32) -> Option<()> {
+        self.switch(mode.number());
+        let block = self.block;
+        let mut pins = Vec::with_capacity(8);
+        let terms = block.dots[terms as usize]
+            .iter()
+            .map(|&[a, b]| {
+                let a = self.read_as(a, Kind::Float, &mut pins)?;
+                Some([a, self.read_as(b, Kind::Float, &mut pins)?])
+            })
+            .collect::<Option<Vec<_>>>()?;
+        self.release(i);
+        let d = self.alloc(i, &pins)?;
+        self.a.dot(d, &terms);
+        Some(())
+    }
+
+    // The mode stays until something needs another, or calls Rust.
+    fn switch(&mut self, mode: u32) {
+        match self.mode.replace(mode) {
+            Some(now) if now == mode => {}
+            Some(_) => self.a.enter_mode(mode),
+            None => {
+                let at = self.a.expect_mode(mode);
+                let back = self.a.here();
+                self.switches.push(Switch { at, back, mode });
+            }
+        }
     }
 
     // --- Memory ---
@@ -504,6 +705,7 @@ impl Emit<'_> {
                 address: settled(address),
                 kind: MissKind::Load { d, signed },
                 live: self.live(i, Some(d)),
+                mode: self.mode,
             });
         }
         Some(())
@@ -517,7 +719,7 @@ impl Emit<'_> {
         };
         let mut pins = Vec::with_capacity(2);
         let address = self.read(address, &mut pins)?;
-        let value = self.read(value, &mut pins)?;
+        let value = self.read_as(value, Kind::Any, &mut pins)?;
         let mut at = Vec::with_capacity(2);
         at.extend(self.offset(&region, address, access.width));
         if region.holds_code {
@@ -534,6 +736,7 @@ impl Emit<'_> {
                     value: settled(value),
                 },
                 live: self.live(i, None),
+                mode: self.mode,
             });
         }
         self.release(i);
@@ -558,6 +761,9 @@ impl Emit<'_> {
             }
         }
         self.restore(&miss.live);
+        if let Some(mode) = miss.mode.filter(|&mode| mode != USUAL) {
+            self.a.enter_mode(mode);
+        }
         self.a.jump(miss.back);
     }
 
@@ -565,13 +771,13 @@ impl Emit<'_> {
 
     fn save(&mut self, live: &[usize]) {
         for &n in live {
-            self.a.write_stack(n as u32, VOLATILE[n]);
+            self.a.write_stack(n as u32, volatile(n));
         }
     }
 
     fn restore(&mut self, live: &[usize]) {
         for &n in live {
-            self.a.read_stack(VOLATILE[n], n as u32);
+            self.a.read_stack(volatile(n), n as u32);
         }
     }
 
@@ -583,6 +789,9 @@ impl Emit<'_> {
             self.fetch(d, place);
         }
         self.a.call(function);
+        if !matches!(function, Function::Divide { .. }) {
+            self.mode = Some(USUAL);
+        }
         self.restore(&live);
         self.release(i);
         Some(())

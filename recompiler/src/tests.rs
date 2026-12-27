@@ -1,7 +1,10 @@
 //! What every host has to get right, with a guest that has no instructions of
 //! its own. Random programs run once as plain arithmetic and once generated.
 
-use crate::{Access, Builder, Clock, CodeMap, Compiler, Int, Layout, Machine, Region, Sym, Width};
+use crate::{
+    Access, Builder, Clock, CodeMap, Compiler, FloatMode, FloatOp, Int, Layout, Machine, Region,
+    Sym, Width,
+};
 use retroflux_cpu::Word;
 
 const RAM: u32 = 1 << 16;
@@ -9,6 +12,10 @@ const SLOTS: usize = 40;
 // Region 1 starts here, and nothing at all is at `DEVICE`.
 const SCRATCH: u32 = 0x1f80_0000;
 const DEVICE: u32 = 0x4000_0000;
+// Repeats within the addresses of its region.
+const SCRATCH_SIZE: u32 = 64;
+// Marks a call that uses registers. Which ones follow in the low bytes.
+const USES: u32 = 1 << 16;
 
 struct Board {
     registers: Vec<u32>,
@@ -18,12 +25,22 @@ struct Board {
     seen: Vec<(u64, u32, u32, u32)>,
 }
 
+// Generated code can leave the host's own arithmetic in another state.
+fn assert_usual_arithmetic() {
+    use std::hint::black_box;
+    assert_eq!((black_box(2f32) / black_box(3.)).to_bits(), 0x3f2a_aaab);
+    assert_eq!(
+        (black_box(f32::MIN_POSITIVE) / black_box(2.)).to_bits(),
+        1 << 22
+    );
+}
+
 impl Board {
     fn new(r: &mut Random) -> Self {
         Self {
             registers: (0..SLOTS).map(|_| r.value()).collect(),
             ram: (0..RAM).map(|_| r.next() as u8).collect(),
-            scratch: (0..1024).map(|_| r.next() as u8).collect(),
+            scratch: (0..SCRATCH_SIZE).map(|_| r.next() as u8).collect(),
             map: CodeMap::new(RAM as usize),
             seen: Vec::new(),
         }
@@ -34,7 +51,7 @@ impl Board {
         if address & 0x7f80_0000 == 0 {
             Some(&mut self.ram[offset & (RAM as usize - 1)..][..width as usize])
         } else if address & 0x7fff_fc00 == SCRATCH {
-            Some(&mut self.scratch[offset & 1023..][..width as usize])
+            Some(&mut self.scratch[offset & (SCRATCH_SIZE as usize - 1)..][..width as usize])
         } else {
             None
         }
@@ -42,6 +59,7 @@ impl Board {
 
     // At `now`, as seen by the guest.
     fn read(&mut self, now: u64, address: u32, width: u32) -> u32 {
+        assert_usual_arithmetic();
         if let Some(memory) = self.at(address, width) {
             let mut bytes = [0; 4];
             bytes[..width as usize].copy_from_slice(memory);
@@ -53,6 +71,7 @@ impl Board {
     }
 
     fn write(&mut self, now: u64, address: u32, width: u32, value: u32) {
+        assert_usual_arithmetic();
         if let Some(memory) = self.at(address, width) {
             memory.copy_from_slice(&value.to_le_bytes()[..width as usize]);
             if address & 0x7f80_0000 == 0 {
@@ -65,6 +84,16 @@ impl Board {
     }
 
     fn answer(&mut self, now: u64, id: u32, arg: u32) -> u32 {
+        assert_usual_arithmetic();
+        let mut arg = arg;
+        if id & USES != 0 {
+            let (read, changed) = ((id >> 8 & 0xff) as usize, (id & 0xff) as usize);
+            arg ^= self.registers[read];
+            // A core may find that it has nothing to change after all.
+            if arg & 1 != 0 {
+                self.registers[changed] = arg.wrapping_mul(3);
+            }
+        }
         self.seen.push((now, id, 0, arg));
         arg.rotate_left(id) ^ 0x5555_5555
     }
@@ -105,7 +134,7 @@ fn layout() -> Layout {
             Region {
                 mask: 0x7fff_fc00,
                 value: SCRATCH,
-                size: 1024,
+                size: SCRATCH_SIZE,
                 holds_code: false,
             },
         ],
@@ -145,15 +174,46 @@ impl Random {
         let any = self.next();
         ODD.get(any as usize >> 8 & 31).copied().unwrap_or(any)
     }
+    // Mostly numbers close enough to each other to matter.
+    fn float(&mut self) -> u32 {
+        const ODD: [u32; 16] = [
+            0,
+            1,
+            0x007f_ffff,
+            0x0080_0000,
+            0x0080_0001,
+            0x3f7f_ffff,
+            0x3f80_0000,
+            0x4eff_ffff,
+            0x4f00_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7f80_0001,
+            0x7fc0_0000,
+            0x7fff_ffff,
+            0x0c00_0000,
+            0x3400_0000,
+        ];
+        let any = self.next();
+        let near = match any >> 28 {
+            0..=7 => 0x3f80_0000 + ((any & 0x0fff_ffff) >> 3) - (8 << 20),
+            8..=10 => 0x0080_0000 + (any & 0x03ff_ffff),
+            _ => ODD[any as usize & 15],
+        };
+        near | self.next() & 1 << 31
+    }
 }
 
 /// Where a program's effects go: into a block, or straight to the board.
 trait Stage<I: Int> {
     fn get(&mut self, slot: usize) -> I;
     fn set(&mut self, slot: usize, value: I);
+    fn float(&mut self, op: FloatOp, mode: FloatMode, args: [I; 3]) -> I;
+    fn dot(&mut self, mode: FloatMode, terms: &[[I; 2]]) -> I;
     fn load(&mut self, address: I, width: Width, signed: bool, region: Option<u8>, at: u32) -> I;
     fn store(&mut self, address: I, value: I, width: Width, region: Option<u8>, at: u32);
     fn call(&mut self, id: u32, arg: I, at: u32) -> I;
+    fn call_with(&mut self, id: u32, arg: I, at: u32, reads: usize, changes: usize) -> I;
     /// Returns true if nothing after this counts.
     fn leave_if(&mut self, flag: I::Flag, target: u32, cost: u32, last: (usize, I)) -> bool;
     fn leave(&mut self, target: I, cost: u32);
@@ -176,6 +236,12 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
     }
     fn set(&mut self, slot: usize, value: Sym<'b>) {
         self.0.set(slot, value);
+    }
+    fn float(&mut self, op: FloatOp, mode: FloatMode, args: [Sym<'b>; 3]) -> Sym<'b> {
+        self.0.float(op, mode, args)
+    }
+    fn dot(&mut self, mode: FloatMode, terms: &[[Sym<'b>; 2]]) -> Sym<'b> {
+        self.0.dot(mode, terms)
     }
     fn load(
         &mut self,
@@ -200,6 +266,16 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
     fn call(&mut self, id: u32, arg: Sym<'b>, at: u32) -> Sym<'b> {
         self.0.call(id, arg, at)
     }
+    fn call_with(
+        &mut self,
+        id: u32,
+        arg: Sym<'b>,
+        at: u32,
+        reads: usize,
+        changes: usize,
+    ) -> Sym<'b> {
+        self.0.call_with(id, arg, at, &[reads], &[changes])
+    }
     fn leave_if(
         &mut self,
         flag: crate::Flag<'b>,
@@ -216,6 +292,8 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
 }
 
 struct Direct<'a> {
+    // The cycle at which the block starts.
+    start: u64,
     board: &'a mut Board,
     left: Option<(u32, u32)>,
 }
@@ -227,8 +305,16 @@ impl Stage<u32> for Direct<'_> {
     fn set(&mut self, slot: usize, value: u32) {
         self.board.registers[slot] = value;
     }
+    fn float(&mut self, op: FloatOp, mode: FloatMode, args: [u32; 3]) -> u32 {
+        mode.apply(op, args)
+    }
+    fn dot(&mut self, mode: FloatMode, terms: &[[u32; 2]]) -> u32 {
+        mode.dot(terms)
+    }
     fn load(&mut self, address: u32, width: Width, signed: bool, _: Option<u8>, at: u32) -> u32 {
-        let value = self.board.read(at.into(), address, width.bytes());
+        let value = self
+            .board
+            .read(self.start + u64::from(at), address, width.bytes());
         match (width, signed) {
             (Width::Byte, true) => value as i8 as u32,
             (Width::Byte, false) => value & 0xff,
@@ -238,10 +324,14 @@ impl Stage<u32> for Direct<'_> {
         }
     }
     fn store(&mut self, address: u32, value: u32, width: Width, _: Option<u8>, at: u32) {
-        self.board.write(at.into(), address, width.bytes(), value);
+        self.board
+            .write(self.start + u64::from(at), address, width.bytes(), value);
     }
     fn call(&mut self, id: u32, arg: u32, at: u32) -> u32 {
-        self.board.answer(at.into(), id, arg)
+        self.board.answer(self.start + u64::from(at), id, arg)
+    }
+    fn call_with(&mut self, id: u32, arg: u32, at: u32, _: usize, _: usize) -> u32 {
+        self.board.answer(self.start + u64::from(at), id, arg)
     }
     fn leave_if(&mut self, flag: bool, target: u32, cost: u32, last: (usize, u32)) -> bool {
         if flag {
@@ -300,10 +390,35 @@ fn pick<I: Int>(r: &mut Random, values: &[I]) -> I {
     values[values.len() - 1 - back]
 }
 
+const FLOAT_OPS: [FloatOp; 12] = [
+    FloatOp::Add,
+    FloatOp::Sub,
+    FloatOp::Mul,
+    FloatOp::Div,
+    FloatOp::MulAdd,
+    FloatOp::Sqrt,
+    FloatOp::Neg,
+    FloatOp::Abs,
+    FloatOp::FromInt,
+    FloatOp::ToInt,
+    FloatOp::Equal,
+    FloatOp::Less,
+];
+
+fn float_mode(r: &mut Random) -> FloatMode {
+    FloatMode {
+        toward_zero: r.below(2) == 0,
+        flush: r.below(2) == 0,
+    }
+}
+
 // Both runs draw the same numbers, so they do the same things.
-fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>) {
+/// Every way out leads to `next`, or if there is none to somewhere arbitrary.
+fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>, next: Option<u32>) {
     let mut values = vec![stage.get(0)];
     let length = 1 + r.below(80);
+    let mode = float_mode(r);
+    let floats = [0, 0, 6][r.below(3) as usize];
     for at in 1..=length {
         let (a, b) = (pick(r, &values), pick(r, &values));
         let slot = r.below(SLOTS as u32) as usize;
@@ -317,6 +432,22 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>) {
         } else {
             offset.wrapping_add(I::constant(place))
         };
+        if r.below(8) < floats {
+            let mode = if r.below(8) == 0 { float_mode(r) } else { mode };
+            let args = [a, b, pick(r, &values)].map(|arg| match r.below(4) {
+                0 => I::constant(r.float()),
+                _ => arg,
+            });
+            if r.below(8) == 0 {
+                let [x, y, z] = args;
+                let terms = [[x, y], [y, z], [z, z], [x, pick(r, &values)]];
+                let count = 1 + r.below(4) as usize;
+                values.push(stage.dot(mode, &terms[..count]));
+                continue;
+            }
+            values.push(stage.float(FLOAT_OPS[r.below(12) as usize], mode, args));
+            continue;
+        }
         match r.below(16) {
             0..=2 => values.push(stage.get(slot)),
             3..=5 => stage.set(slot, a),
@@ -332,9 +463,14 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>) {
                 } else {
                     a.equals(b)
                 };
-                if stage.leave_if(flag, 0x1000 + at * 4, at, (slot, b)) {
+                if stage.leave_if(flag, next.unwrap_or(0x1000 + at * 4), at, (slot, b)) {
                     return;
                 }
+            }
+            12 => {
+                let reads = r.below(SLOTS as u32);
+                let id = USES | reads << 8 | slot as u32;
+                values.push(stage.call_with(id, a, at, reads as usize, slot));
             }
             _ => arithmetic(r, a, b, &mut values),
         }
@@ -346,7 +482,7 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>) {
         }
     }
     let target = pick(r, &values) & I::constant(!3);
-    stage.leave(target, length + 1);
+    stage.leave(next.map_or(target, I::constant), length + 1);
 }
 
 fn compiler() -> Option<Compiler> {
@@ -365,16 +501,17 @@ fn generated_code_computes_what_the_operations_say() {
         let mut expected = Board::new(&mut r.clone());
         let mut actual = Board::new(&mut r);
         let mut direct = Direct {
+            start: 0,
             board: &mut expected,
             left: None,
         };
-        program(&mut r.clone(), &mut direct);
+        program(&mut r.clone(), &mut direct, None);
         let (pc, cost) = direct.left.unwrap();
         compiler.clear(&mut actual.map);
         let mut listing = String::new();
         let left = compiler
             .run(&mut actual, 0x100, 0, 1, |_, builder| {
-                program(&mut r, &mut Recording(builder));
+                program(&mut r, &mut Recording(builder), None);
                 listing = format!("round {round}\n{builder:?}");
             })
             .unwrap();
@@ -384,6 +521,104 @@ fn generated_code_computes_what_the_operations_say() {
         assert!(actual.ram == expected.ram, "{listing}");
         assert!(actual.scratch == expected.scratch, "{listing}");
     }
+}
+
+#[test]
+fn blocks_that_go_to_each_other_compute_the_same() {
+    const BLOCKS: u64 = 3;
+    let Some(mut compiler) = compiler() else {
+        return;
+    };
+    for round in 1..=2000u64 {
+        let seed = round.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut expected = Board::new(&mut Random(seed));
+        let mut actual = Board::new(&mut Random(seed));
+        // Each block has its own program, and leads to the next in a circle.
+        let block = |n: u64| {
+            let next = 0x100 + 4 * ((n + 1) % BLOCKS) as u32;
+            (Random(seed ^ ((n + 1) << 40 | 1)), Some(next))
+        };
+        let mut end = 0;
+        for n in 0..8 * BLOCKS {
+            let mut direct = Direct {
+                start: end,
+                board: &mut expected,
+                left: None,
+            };
+            let (mut r, next) = block(n % BLOCKS);
+            program(&mut r, &mut direct, next);
+            end += u64::from(direct.left.unwrap().1);
+        }
+
+        compiler.clear(&mut actual.map);
+        let (mut pc, mut now) = (0x100, 0);
+        while now < end {
+            let left = compiler.run(&mut actual, pc, now, end, |_, builder| {
+                let (mut r, next) = block(u64::from(pc - 0x100) / 4);
+                program(&mut r, &mut Recording(builder), next);
+            });
+            assert_usual_arithmetic();
+            let left = left.unwrap();
+            (pc, now) = (left.pc, left.now);
+        }
+
+        assert_eq!((pc, now), (0x100, end), "round {round}");
+        assert_eq!(actual.registers, expected.registers, "round {round}");
+        assert_eq!(actual.seen, expected.seen, "round {round}");
+        assert!(actual.ram == expected.ram, "round {round}");
+        assert!(actual.scratch == expected.scratch, "round {round}");
+    }
+}
+
+#[test]
+fn hosts_agree_about_floating_point() {
+    let Some(mut compiler) = compiler() else {
+        return;
+    };
+    let mut r = Random(7);
+    let mut board = Board::new(&mut r);
+    let mut pc = 0;
+    for op in FLOAT_OPS {
+        for mode in 0..4 {
+            let mode = FloatMode {
+                toward_zero: mode & 1 != 0,
+                flush: mode & 2 != 0,
+            };
+            pc += 4;
+            for _ in 0..20_000 {
+                let args = [r.float(), r.float(), r.float()];
+                board.registers[..3].copy_from_slice(&args);
+                compiler.run(&mut board, pc, 0, 1, |_, builder| {
+                    let args = [0, 1, 2].map(|slot| builder.get(slot));
+                    builder.set(3, builder.float(op, mode, args));
+                    builder.exit(Sym::Imm(0), 1, None);
+                });
+                let (actual, expected) = (board.registers[3], mode.apply(op, args));
+                assert_eq!(actual, expected, "{op:?} {mode:?} {args:08x?}");
+            }
+        }
+    }
+    for mode in [
+        FloatMode::default(),
+        FloatMode {
+            toward_zero: true,
+            flush: true,
+        },
+    ] {
+        pc += 4;
+        for _ in 0..50_000 {
+            let args: [u32; 8] = std::array::from_fn(|_| r.float());
+            board.registers[..8].copy_from_slice(&args);
+            compiler.run(&mut board, pc, 0, 1, |_, builder| {
+                let terms = [0, 2, 4, 6].map(|i| [builder.get(i), builder.get(i + 1)]);
+                builder.set(8, builder.dot(mode, &terms));
+                builder.exit(Sym::Imm(0), 1, None);
+            });
+            let expected = mode.dot(args.as_chunks().0);
+            assert_eq!(board.registers[8], expected, "{mode:?} {args:08x?}");
+        }
+    }
+    assert_usual_arithmetic();
 }
 
 // Counts slot 1 down to zero from block 0x100, adding to slot 2 in block 0x200.
@@ -581,4 +816,24 @@ fn addresses_that_we_decline_do_not_pile_up() {
         board.write(0, 0x100, 4, 0);
     }
     assert!(compiler.stats().emptied > before);
+}
+
+#[test]
+fn an_estimate_follows_registers_from_the_start_of_the_block() {
+    let builder = Builder::new(SLOTS);
+    let entry = [0x1000, 7];
+    let index = builder.get(1).shl(Sym::Imm(2));
+    let address = builder.get(0).wrapping_add(index);
+    assert_eq!(builder.estimate(address, &entry), Some(0x101c));
+    builder.set(0, address);
+    let next = builder.get(0).wrapping_add(Sym::Imm(4));
+    assert_eq!(builder.estimate(next, &entry), Some(0x1020));
+
+    let loaded = builder.load(address, false, access(Width::Word, None, 0));
+    assert_eq!(builder.estimate(loaded, &entry), None);
+    let mark = builder.mark();
+    builder.call_with(0, Sym::Imm(0), 0, &[], &[1]);
+    assert_eq!(builder.estimate(builder.get(1), &entry), None);
+    builder.rewind(mark);
+    assert_eq!(builder.estimate(index, &entry), Some(28));
 }

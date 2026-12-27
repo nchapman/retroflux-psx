@@ -1,6 +1,6 @@
 //! One block as a flat list of operations on numbered values.
 
-use crate::Int;
+use crate::{FloatMode, FloatOp, Int};
 use retroflux_cpu::Word;
 use std::cell::RefCell;
 use std::fmt;
@@ -38,6 +38,24 @@ pub(crate) enum Cond {
     GeSigned,
     LtUnsigned,
     GeUnsigned,
+}
+
+impl Bin {
+    // Leaves out what addresses are not made with.
+    fn apply(self, a: u32, b: u32) -> Option<u32> {
+        Some(match self {
+            Self::Add => a.wrapping_add(b),
+            Self::Sub => a.wrapping_sub(b),
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::Xor => a ^ b,
+            Self::Shl => a.shl(b),
+            Self::Shr => a.shr(b),
+            Self::Sar => a.sar(b),
+            Self::Mul => a.wrapping_mul(b),
+            _ => return None,
+        })
+    }
 }
 
 impl Cond {
@@ -104,9 +122,15 @@ pub struct Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
     Get(u8),
+    // Write a guest register now, for a call that reads it.
+    Put(u8, Arg),
     Bin(Bin, Arg, Arg),
     Test(Cond, Arg, Arg),
     Select(Cond, Arg, Arg, Arg, Arg),
+    // The operation has as many operands as it needs.
+    Float(FloatOp, FloatMode, [Arg; 3]),
+    // Which of the lists of products to add.
+    Dot(FloatMode, u32),
     Load(Access, Arg, bool),
     Store(Access, Arg, Arg),
     Call { id: u32, arg: Arg, clock: u32 },
@@ -115,15 +139,22 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    // See `Block::dots` and `Block::leaves` for the others.
     pub(crate) fn args(&self) -> [Option<Arg>; 4] {
         match *self {
-            Self::Get(_) | Self::Exit(_) => [None; 4],
+            Self::Get(_) | Self::Exit(_) | Self::Dot(..) => [None; 4],
             Self::Bin(_, a, b) | Self::Test(_, a, b) | Self::Store(_, a, b) => {
                 [Some(a), Some(b), None, None]
             }
             Self::ExitIf(_, a, b, _) => [Some(a), Some(b), None, None],
             Self::Select(_, a, b, x, y) => [Some(a), Some(b), Some(x), Some(y)],
-            Self::Load(_, a, _) | Self::Call { arg: a, .. } => [Some(a), None, None, None],
+            Self::Float(op, _, args) => {
+                let used = |i: usize| (i < op.operands()).then(|| args[i]);
+                [used(0), used(1), used(2), None]
+            }
+            Self::Load(_, a, _) | Self::Call { arg: a, .. } | Self::Put(_, a) => {
+                [Some(a), None, None, None]
+            }
         }
     }
 
@@ -131,7 +162,12 @@ impl Op {
     pub(crate) fn is_pure(&self) -> bool {
         matches!(
             self,
-            Self::Get(_) | Self::Bin(..) | Self::Test(..) | Self::Select(..)
+            Self::Get(_)
+                | Self::Bin(..)
+                | Self::Test(..)
+                | Self::Select(..)
+                | Self::Float(..)
+                | Self::Dot(..)
         )
     }
 }
@@ -149,14 +185,20 @@ pub(crate) struct Leave {
 #[derive(Clone, Copy, Default)]
 struct Slot {
     value: Option<Arg>,
+    // Differs from what is in memory.
     dirty: bool,
+    // Differs from what it was at the start of the block.
+    changed: bool,
 }
 
 struct Inner {
     ops: Vec<Op>,
     leaves: Vec<Leave>,
+    dots: Vec<Vec<[Arg; 2]>>,
     slots: Vec<Slot>,
     sources: Vec<(u32, u32)>,
+    // Reads of registers after a call changed them.
+    later: Vec<u32>,
 }
 
 /// Records one block. Values borrow it, so use them only while it is open.
@@ -186,6 +228,7 @@ pub struct Mark {
 pub(crate) struct Block {
     pub ops: Vec<Op>,
     pub leaves: Vec<Leave>,
+    pub dots: Vec<Vec<[Arg; 2]>>,
     pub sources: Vec<(u32, u32)>,
 }
 
@@ -194,8 +237,10 @@ impl Builder {
         Self(RefCell::new(Inner {
             ops: Vec::with_capacity(128),
             leaves: Vec::new(),
+            dots: Vec::new(),
             slots: vec![Slot::default(); slots],
             sources: Vec::new(),
+            later: Vec::new(),
         }))
     }
 
@@ -204,6 +249,7 @@ impl Builder {
         Block {
             ops: inner.ops,
             leaves: inner.leaves,
+            dots: inner.dots,
             sources: inner.sources,
         }
     }
@@ -222,7 +268,13 @@ impl Builder {
             Some(Arg::Val(id)) => Sym::Val(self, id),
             None => {
                 let value = self.push(Op::Get(slot as u8));
-                self.0.borrow_mut().slots[slot].value = Some(value.arg());
+                let mut inner = self.0.borrow_mut();
+                let id = inner.ops.len() as u32 - 1;
+                let current = &mut inner.slots[slot];
+                current.value = Some(value.arg());
+                if current.changed {
+                    inner.later.push(id);
+                }
                 value
             }
         }
@@ -237,13 +289,62 @@ impl Builder {
             *current = Slot {
                 value: Some(value),
                 dirty: true,
+                changed: true,
             };
         }
     }
 
     /// Whether `slot` still holds what it did when the block was entered.
     pub fn is_untouched(&self, slot: usize) -> bool {
-        !self.0.borrow().slots[slot].dirty
+        !self.0.borrow().slots[slot].changed
+    }
+
+    /// What `value` would be if every register held at the start of the block
+    /// what `entry` says. A core can record a block for the registers it first
+    /// meets, for example to guess which memory an address leads to.
+    ///
+    /// `None` if it depends on memory or a call, or takes long to find out.
+    pub fn estimate(&self, value: Sym<'_>, entry: &[u32]) -> Option<u32> {
+        fn find(inner: &Inner, arg: Arg, entry: &[u32], depth: u32) -> Option<u32> {
+            let id = match arg {
+                Arg::Imm(n) => return Some(n),
+                Arg::Val(id) => id,
+            };
+            let deeper = |arg| find(inner, arg, entry, depth.checked_sub(1)?);
+            match inner.ops[id as usize] {
+                Op::Get(slot) if !inner.later.contains(&id) => {
+                    entry.get(usize::from(slot)).copied()
+                }
+                Op::Bin(bin, a, b) => bin.apply(deeper(a)?, deeper(b)?),
+                _ => None,
+            }
+        }
+        find(&self.0.borrow(), value.arg(), entry, 6)
+    }
+
+    /// Compute in single precision what [`FloatMode::apply`] says, on bits.
+    /// Unused operands can be anything.
+    pub fn float<'b>(&'b self, op: FloatOp, mode: FloatMode, args: [Sym<'b>; 3]) -> Sym<'b> {
+        let mut known = [0; 3];
+        let all_known = (0..op.operands()).all(|i| args[i].known().map(|n| known[i] = n).is_some());
+        if all_known {
+            return Sym::Imm(mode.apply(op, known));
+        }
+        self.push(Op::Float(op, mode, args.map(Sym::arg)))
+    }
+
+    /// Compute the sum of up to four products, as [`FloatMode::dot`] says.
+    ///
+    /// # Panics
+    /// If there are more, or none.
+    pub fn dot<'b>(&'b self, mode: FloatMode, terms: &[[Sym<'b>; 2]]) -> Sym<'b> {
+        assert!((1..=4).contains(&terms.len()));
+        let terms = terms.iter().map(|term| term.map(Sym::arg)).collect();
+        let mut inner = self.0.borrow_mut();
+        inner.dots.push(terms);
+        let index = inner.dots.len() as u32 - 1;
+        drop(inner);
+        self.push(Op::Dot(mode, index))
     }
 
     /// Read memory, extending the result with its sign if `signed`.
@@ -256,13 +357,43 @@ impl Builder {
         self.push(Op::Store(access, address.arg(), value.arg()));
     }
 
-    /// Run [`crate::Machine::call`]. It cannot see or change registers.
+    /// Run [`crate::Machine::call`]. It must not use registers. If it has to,
+    /// see [`Self::call_with`].
     pub fn call<'b>(&'b self, id: u32, arg: Sym<'b>, clock: u32) -> Sym<'b> {
         self.push(Op::Call {
             id,
             arg: arg.arg(),
             clock,
         })
+    }
+
+    /// As [`Self::call`], for one that reads and changes registers of the
+    /// machine. Name every slot that it does either to, but only those: the
+    /// others stay in host registers. It need not change all of `changes`.
+    pub fn call_with<'b>(
+        &'b self,
+        id: u32,
+        arg: Sym<'b>,
+        clock: u32,
+        reads: &[usize],
+        changes: &[usize],
+    ) -> Sym<'b> {
+        for &slot in reads.iter().chain(changes) {
+            let current = self.0.borrow().slots[slot];
+            if let (true, Some(value)) = (current.dirty, current.value) {
+                self.push(Op::Put(slot as u8, value));
+                self.0.borrow_mut().slots[slot].dirty = false;
+            }
+        }
+        let result = self.call(id, arg, clock);
+        for &slot in changes {
+            self.0.borrow_mut().slots[slot] = Slot {
+                value: None,
+                dirty: false,
+                changed: true,
+            };
+        }
+        result
     }
 
     fn leave(&self, target: Sym<'_>, cost: u32, last: Option<(usize, Sym<'_>)>) -> u32 {
@@ -331,9 +462,12 @@ impl Builder {
     }
 
     /// The block depends on this memory, by offset into its [`crate::CodeMap`].
+    /// Name whole words.
     pub fn source(&self, start: u32, end: u32) {
         let mut inner = self.0.borrow_mut();
         match inner.sources.last_mut() {
+            // Guests with short instructions name each word more than once.
+            Some(last) if last.0 <= start && end <= last.1 => {}
             Some(last) if last.1 == start => last.1 = end,
             _ => inner.sources.push((start, end)),
         }
@@ -355,6 +489,7 @@ impl Builder {
         inner.ops.truncate(mark.ops);
         inner.leaves.truncate(mark.leaves);
         inner.slots = mark.slots;
+        inner.later.retain(|&id| (id as usize) < mark.ops);
     }
 
     fn defined(&self, id: u32) -> Op {

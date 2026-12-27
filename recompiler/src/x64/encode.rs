@@ -6,6 +6,33 @@ use crate::emit::Label;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct E(pub u8);
 
+/// A register for floating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct F(pub u8);
+
+/// Operations on those, by prefix and number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub(super) enum Fp {
+    // Of all lanes, to avoid waiting for what the others hold.
+    Move = 0x28,
+    /// Sets flags. `P` if either is a NaN.
+    Compare = 0x2e,
+    And = 0x54,
+    Xor = 0x57,
+    Sqrt = 0xf351,
+    Add = 0xf358,
+    Mul = 0xf359,
+    Sub = 0xf35c,
+    Div = 0xf35e,
+    /// To double precision.
+    Widen = 0xf35a,
+    /// From double precision.
+    Narrow = 0xf25a,
+    AddWide = 0xf258,
+    MulWide = 0xf259,
+}
+
 pub(super) const AX: E = E(0);
 pub(super) const CX: E = E(1);
 pub(super) const DX: E = E(2);
@@ -22,6 +49,8 @@ pub(super) enum Cc {
     Ae = 3,
     E = 4,
     Ne = 5,
+    P = 10,
+    Np = 11,
     L = 12,
     Ge = 13,
     Le = 14,
@@ -257,6 +286,71 @@ impl Encoder {
         self.rr(WIDE, false, &[0xc1], E(Shift::Left as u8), d);
         self.put(&[4]);
         self.rr(WIDE, false, &[0x01], base, d);
+    }
+
+    fn fp_prefix(&mut self, op: Fp) -> [u8; 2] {
+        let [prefix, op] = (op as u16).to_be_bytes();
+        if prefix != 0 {
+            self.put(&[prefix]);
+        }
+        [0x0f, op]
+    }
+    /// `d = d op m`, or `d = op m`
+    pub(super) fn fp(&mut self, op: Fp, d: F, m: F) {
+        let op = self.fp_prefix(op);
+        self.rr(NARROW, false, &op, E(d.0), E(m.0));
+    }
+    pub(super) fn fp_mov(&mut self, d: F, m: F) {
+        if d != m {
+            self.fp(Fp::Move, d, m);
+        }
+    }
+    /// All ones if `d < m`, or if they are equal, or else zero.
+    pub(super) fn fp_test(&mut self, d: F, m: F, less: bool) {
+        self.put(&[0xf3]);
+        self.rr(NARROW, false, &[0x0f, 0xc2], E(d.0), E(m.0));
+        self.put(&[u8::from(less)]);
+    }
+    pub(super) fn convert_int(&mut self, d: F, m: E) {
+        // It would wait for what the other lanes hold.
+        self.fp(Fp::Xor, d, d);
+        self.put(&[0xf3]);
+        self.rr(NARROW, false, &[0x0f, 0x2a], E(d.0), m);
+    }
+    /// 1 << 31 for what is out of range.
+    pub(super) fn chop_to_int(&mut self, d: E, m: F) {
+        self.put(&[0xf3]);
+        self.rr(NARROW, false, &[0x0f, 0x2c], d, E(m.0));
+    }
+    /// Copy the bits to a register for floating point.
+    pub(super) fn number(&mut self, d: F, m: E) {
+        self.put(&[0x66]);
+        self.rr(NARROW, false, &[0x0f, 0x6e], E(d.0), m);
+    }
+    /// Copy them back.
+    pub(super) fn bits(&mut self, d: E, m: F) {
+        self.put(&[0x66]);
+        self.rr(NARROW, false, &[0x0f, 0x7e], E(m.0), d);
+    }
+    pub(super) fn load_float(&mut self, d: F, base: E, offset: u32) {
+        self.put(&[0xf3]);
+        self.rm(NARROW, &[0x0f, 0x10], E(d.0), base, offset);
+    }
+    pub(super) fn store_float(&mut self, base: E, offset: u32, from: F) {
+        self.put(&[0xf3]);
+        self.rm(NARROW, &[0x0f, 0x11], E(from.0), base, offset);
+    }
+    pub(super) fn load_float_at(&mut self, d: F, base: E, index: E) {
+        self.put(&[0xf3]);
+        self.indexed(false, &[0x0f, 0x10], E(d.0), base, index);
+    }
+    pub(super) fn store_float_at(&mut self, from: F, base: E, index: E) {
+        self.put(&[0xf3]);
+        self.indexed(false, &[0x0f, 0x11], E(from.0), base, index);
+    }
+    /// Set MXCSR.
+    pub(super) fn set_control(&mut self, base: E, offset: u32) {
+        self.rm(NARROW, &[0x0f, 0xae], E(2), base, offset);
     }
 
     pub(super) fn push(&mut self, r: E) {

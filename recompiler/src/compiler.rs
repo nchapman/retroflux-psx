@@ -6,7 +6,8 @@
 )]
 
 use crate::CodeMap;
-use crate::ir::{Block, Builder};
+use crate::float::{FloatMode, FloatOp};
+use crate::ir::{Block, Builder, Op};
 use crate::memory::{Code, Refused};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -18,7 +19,8 @@ pub struct Region {
     pub mask: u32,
     /// See `mask`.
     pub value: u32,
-    /// Bytes in the region, a power of two. Its addresses repeat every `size`.
+    /// Bytes in the region, a power of two of at least 16, or 256 if it holds
+    /// code. Its addresses repeat every `size`.
     pub size: u32,
     /// Whether code can run from it. Its writes go through a [`CodeMap`].
     pub holds_code: bool,
@@ -119,6 +121,7 @@ callable!(type LoadFn = fn(*mut Runtime, u32, u32) -> u32);
 callable!(type StoreFn = fn(*mut Runtime, u32, u32, u32));
 callable!(type CallFn = fn(*mut Runtime, u32, u32, u32) -> u32);
 callable!(type DivideFn = fn(*mut Runtime, u32, u32) -> u32);
+callable!(type MulAddFn = fn(*mut Runtime, u32, u32, u32) -> u32);
 
 /// Shared with generated code, which knows these offsets.
 #[repr(C)]
@@ -132,6 +135,11 @@ pub(crate) struct Runtime {
     pub store: StoreFn,
     pub call: CallFn,
     divide: [DivideFn; 2],
+    mul_add: [MulAddFn; 2],
+    // How the host computes now, by `FloatMode::number`, and the register
+    // that says so for each. The first is what Rust expects.
+    pub mode: u32,
+    pub controls: [u32; FloatMode::COUNT],
     pub targets: *const Target,
     machine: *mut c_void,
     pub registers: *mut u32,
@@ -151,8 +159,23 @@ impl Runtime {
             Function::Divide { signed } => {
                 offset_of!(Self, divide) + usize::from(signed) * size_of::<DivideFn>()
             }
+            Function::MulAdd { flush } => {
+                offset_of!(Self, mul_add) + usize::from(flush) * size_of::<MulAddFn>()
+            }
         };
         offset as u32
+    }
+
+    /// Have the host compute as Rust expects, if generated code changed that.
+    /// Takes the values that computations will use, so that none can move to
+    /// before this.
+    #[inline(always)]
+    fn compute_as_usual<const N: usize>(&mut self, values: [u32; N]) -> [u32; N] {
+        if self.mode == 0 {
+            return values;
+        }
+        self.mode = 0;
+        crate::memory::set_control(self.controls[0], values)
     }
 
     fn now(&self) -> u64 {
@@ -201,6 +224,7 @@ fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
     // SAFETY: `run` made the runtime and its machine pointer from exclusive
     // borrows of these types, which last until generated code returns.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
+    let [address] = runtime.compute_as_usual([address]);
     let mut clock = Clock {
         runtime,
         offset: about >> 16,
@@ -211,6 +235,7 @@ fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
 fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
+    let [address, value] = runtime.compute_as_usual([address, value]);
     let mut clock = Clock {
         runtime,
         offset: about >> 16,
@@ -224,7 +249,21 @@ fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
 fn call<M>(runtime: *mut Runtime, id: u32, offset: u32, arg: u32) -> u32 {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
+    let [arg] = runtime.compute_as_usual([arg]);
     machine.call(&mut Clock { runtime, offset }, id, arg)
+}
+
+// For hosts that round the product too.
+fn mul_add_flushed(runtime: *mut Runtime, a: u32, b: u32, c: u32) -> u32 {
+    // SAFETY: `run` made the runtime.
+    let args = unsafe { &mut *runtime }.compute_as_usual([a, b, c]);
+    FloatMode { toward_zero: false, flush: true }.apply(FloatOp::MulAdd, args)
+}
+
+fn mul_add(runtime: *mut Runtime, a: u32, b: u32, c: u32) -> u32 {
+    // SAFETY: `run` made the runtime.
+    let args = unsafe { &mut *runtime }.compute_as_usual([a, b, c]);
+    FloatMode::default().apply(FloatOp::MulAdd, args)
 }
 
 // For hosts that cannot divide. `Int::divide` defines the odd cases.
@@ -287,6 +326,8 @@ pub struct Compiler {
     by_page: HashMap<u32, Vec<u32>, Spread>,
     sites: Vec<Site>,
     targets: Box<[Target]>,
+    // Whether any block computes with floating point.
+    has_floats: bool,
     stats: Stats,
 }
 
@@ -330,7 +371,8 @@ impl Compiler {
         assert!(layout.slots <= 64, "too many registers");
         assert!(layout.regions.len() <= 2, "too many regions");
         for (i, region) in layout.regions.iter().enumerate() {
-            assert!(region.size.is_power_of_two() && region.size >= 256);
+            let least = if region.holds_code { 256 } else { 16 };
+            assert!(region.size.is_power_of_two() && region.size >= least);
             assert!(!region.holds_code || i == 0, "code outside region 0");
         }
         Some(Self {
@@ -341,6 +383,7 @@ impl Compiler {
             by_page: HashMap::default(),
             sites: Vec::new(),
             targets: no_targets(),
+            has_floats: false,
             stats: Stats::default(),
         })
     }
@@ -407,6 +450,13 @@ impl Compiler {
             store: store::<M>,
             call: call::<M>,
             divide: [divide_unsigned, divide_signed],
+            mul_add: [mul_add, mul_add_flushed],
+            mode: 0,
+            controls: if self.has_floats {
+                crate::memory::controls()
+            } else {
+                [0; FloatMode::COUNT]
+            },
             targets: self.targets.as_ptr(),
             machine: std::ptr::from_mut(machine).cast(),
             registers: std::ptr::null_mut(),
@@ -429,6 +479,7 @@ impl Compiler {
             }
         }
         self.code.run(&mut runtime, self.code.address(entry));
+        runtime.compute_as_usual([]);
         let Runtime { pc, site, .. } = runtime;
         if site != 0 && site != INTERPRET {
             self.link(site - 1);
@@ -456,6 +507,10 @@ impl Compiler {
             }
             if let Ok(emitted) = emitted {
                 self.stats.blocks += 1;
+                self.has_floats |= block
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Float(..) | Op::Dot(..)));
                 code = Some(emitted.entry);
                 self.sites
                     .extend(emitted.sites.into_iter().map(|(branch, pc)| Site {

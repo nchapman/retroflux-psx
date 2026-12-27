@@ -6,6 +6,50 @@ use crate::emit::Label;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct G(pub u32);
 
+/// A register for single precision. Each two of them make one for double.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct S(pub u32);
+
+/// A register for double precision, one of the first eight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct D(pub u32);
+
+impl D {
+    /// The first of its two parts.
+    pub(super) fn half(self) -> S {
+        S(self.0 * 2)
+    }
+}
+
+/// Operations in single precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum Fp {
+    Move = 0x0eb0_0a40,
+    Abs = 0x0eb0_0ac0,
+    Neg = 0x0eb1_0a40,
+    Sqrt = 0x0eb1_0ac0,
+    FromInt = 0x0eb8_0ac0,
+    ToInt = 0x0ebd_0ac0,
+    Mul = 0x0e20_0a00,
+    Add = 0x0e30_0a00,
+    Sub = 0x0e30_0a40,
+    Div = 0x0e80_0a00,
+}
+
+impl S {
+    // Its number is split, and in another place for each operand.
+    fn to(self) -> u32 {
+        (self.0 & 1) << 22 | (self.0 >> 1) << 12
+    }
+    fn first(self) -> u32 {
+        (self.0 & 1) << 7 | (self.0 >> 1) << 16
+    }
+    fn last(self) -> u32 {
+        (self.0 & 1) << 5 | self.0 >> 1
+    }
+}
+
 pub(super) const FAR: G = G(12);
 pub(super) const SP: G = G(13);
 
@@ -17,6 +61,7 @@ pub(super) enum Cc {
     Ne = 1 << 28,
     Hs = 2 << 28,
     Lo = 3 << 28,
+    Mi = 4 << 28,
     Ge = 10 << 28,
     Lt = 11 << 28,
     Le = 13 << 28,
@@ -32,7 +77,7 @@ impl Cc {
             Self::Lo => Self::Hs,
             Self::Ge => Self::Lt,
             Self::Lt => Self::Ge,
-            Self::Le | Self::Always => unreachable!("never inverted"),
+            Self::Mi | Self::Le | Self::Always => unreachable!("never inverted"),
         }
     }
 }
@@ -183,6 +228,52 @@ impl Encoder {
             _ => 0x0780_0000,
         };
         self.put(ALWAYS | op | base.0 << 16 | from.0 << 12 | index.0);
+    }
+
+    pub(super) fn fp(&mut self, op: Fp, d: S, m: S) {
+        self.put(ALWAYS | op as u32 | d.to() | m.last());
+    }
+    pub(super) fn fp2(&mut self, op: Fp, d: S, n: S, m: S) {
+        self.put(ALWAYS | op as u32 | d.to() | n.first() | m.last());
+    }
+    /// `Mi` if less, and neither that nor `Eq` for a NaN.
+    pub(super) fn fp_compare(&mut self, n: S, m: S) {
+        self.put(ALWAYS | 0x0eb4_0a40 | n.to() | m.last());
+        self.put(ALWAYS | 0x0ef1_fa10);
+    }
+    pub(super) fn widen(&mut self, d: D, m: S) {
+        self.put(ALWAYS | 0x0eb7_0ac0 | d.0 << 12 | m.last());
+    }
+    pub(super) fn narrow(&mut self, d: S, m: D) {
+        self.put(ALWAYS | 0x0eb7_0bc0 | d.to() | m.0);
+    }
+    /// `d = d * m`
+    pub(super) fn mul_wide(&mut self, d: D, m: D) {
+        self.put(ALWAYS | 0x0e20_0b00 | d.0 << 16 | d.0 << 12 | m.0);
+    }
+    /// `d = d + m`
+    pub(super) fn add_wide(&mut self, d: D, m: D) {
+        self.put(ALWAYS | 0x0e30_0b00 | d.0 << 16 | d.0 << 12 | m.0);
+    }
+    /// Copy the bits to a register for floating point.
+    pub(super) fn number(&mut self, d: S, n: G) {
+        self.put(ALWAYS | 0x0e00_0a10 | d.first() | n.0 << 12);
+    }
+    /// Copy them back.
+    pub(super) fn bits(&mut self, d: G, n: S) {
+        self.put(ALWAYS | 0x0e10_0a10 | n.first() | d.0 << 12);
+    }
+    pub(super) fn ldr_float(&mut self, d: S, base: G, offset: u32) {
+        debug_assert!(offset.is_multiple_of(4) && offset < 1024);
+        self.put(ALWAYS | 0x0d90_0a00 | base.0 << 16 | d.to() | offset / 4);
+    }
+    pub(super) fn str_float(&mut self, d: S, base: G, offset: u32) {
+        debug_assert!(offset.is_multiple_of(4) && offset < 1024);
+        self.put(ALWAYS | 0x0d80_0a00 | base.0 << 16 | d.to() | offset / 4);
+    }
+    /// Set FPSCR.
+    pub(super) fn set_control(&mut self, from: G) {
+        self.put(ALWAYS | 0x0ee1_0a10 | from.0 << 12);
     }
 
     /// By a set of register numbers, as bits.

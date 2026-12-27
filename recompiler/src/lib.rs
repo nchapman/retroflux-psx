@@ -16,7 +16,8 @@
 //!
 //! All unsafe code lives here. A core implements [`Machine`] in safe Rust.
 //! On other hosts [`Compiler::new`] returns `None` and the core interprets.
-
+//!
+#![doc = include_str!("../README.md")]
 #![cfg_attr(
     not(generates),
     allow(dead_code, reason = "most of it serves the generator")
@@ -24,6 +25,7 @@
 
 mod code_map;
 mod compiler;
+mod float;
 mod int;
 mod ir;
 
@@ -53,5 +55,8 @@ mod tests;
 
 pub use code_map::CodeMap;
 pub use compiler::{Clock, Compiler, Layout, Left, Machine, Region, Stats};
+pub use float::{FloatMode, FloatOp};
 pub use int::Int;
 pub use ir::{Access, Builder, Flag, Mark, Sym, Width};
+/// What [`Int`] builds on, so that a core needs no matching version of it.
+pub use retroflux_cpu::Word;

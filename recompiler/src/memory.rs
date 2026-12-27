@@ -2,11 +2,11 @@
 
 #![allow(unsafe_code, reason = "maps, fills and enters executable memory")]
 
-use crate::Layout;
 use crate::compiler::Runtime;
 use crate::emit::{self, Assembler, Site};
 use crate::host::{self, Asm};
 use crate::ir::Block;
+use crate::{FloatMode, Layout};
 use std::ptr::NonNull;
 
 /// Generated code. Positions are in bytes.
@@ -115,6 +115,30 @@ impl Code {
             enter(runtime, address);
         }
     }
+}
+
+/// What the control register for floating point should hold for each mode, by
+/// [`FloatMode::number`]. The first is what it holds now.
+pub(crate) fn controls() -> [u32; FloatMode::COUNT] {
+    let mut controls = [host::control(); FloatMode::COUNT];
+    for toward_zero in [false, true] {
+        for flush in [false, true] {
+            let mode = FloatMode { toward_zero, flush };
+            controls[mode.number() as usize] = host::control_for(mode);
+        }
+    }
+    controls
+}
+
+/// Change that register. Compute only with what this returns, so that
+/// nothing moves to before the change.
+#[cold]
+#[inline(always)]
+pub(crate) fn set_control<const N: usize>(control: u32, values: [u32; N]) -> [u32; N] {
+    // SAFETY: this comes from `controls`, so it is what was there before
+    // generated code ran.
+    unsafe { host::set_control(control) };
+    values.map(std::hint::black_box)
 }
 
 impl Drop for Code {

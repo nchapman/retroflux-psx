@@ -1,6 +1,7 @@
 //! A host that we cannot generate code for. Nothing here can be reached,
 //! because no [`Code`] can be made.
 
+use crate::FloatMode;
 use crate::compiler::Runtime;
 use crate::ir::Block;
 
@@ -13,6 +14,14 @@ pub(crate) struct Emitted {
 
 pub(crate) enum Refused {
     Full,
+}
+
+pub(crate) fn controls() -> [u32; FloatMode::COUNT] {
+    [0; FloatMode::COUNT]
+}
+
+pub(crate) fn set_control<const N: usize>(_: u32, values: [u32; N]) -> [u32; N] {
+    values
 }
 
 impl Code {

@@ -5,8 +5,8 @@ mod encode;
 use crate::compiler::{Runtime, TARGETS, Target};
 use crate::emit::{Assembler, Function, Label, Operand, R};
 use crate::ir::{Bin, Cond};
-use crate::{CodeMap, Region, Width};
-use encode::{Cc, Dp, Encoder, FAR, G, SP, Shift};
+use crate::{CodeMap, FloatMode, FloatOp, Region, Width};
+use encode::{Cc, D, Dp, Encoder, FAR, Fp, G, S, SP, Shift};
 use std::mem::{offset_of, size_of};
 
 /// Takes a block's address too.
@@ -21,6 +21,13 @@ const T0: G = G(0);
 const T1: G = G(1);
 const T2: G = G(2);
 const T3: G = G(3);
+
+const F0: S = S(0);
+const F1: S = S(1);
+// For double precision, in the first six of the others.
+const D0: D = D(0);
+const D1: D = D(1);
+const D2: D = D(2);
 
 // r4 to r11 and the link register, with r3 to keep the stack aligned.
 const SAVED: u32 = 0x0ff8;
@@ -41,7 +48,13 @@ pub(crate) struct Asm {
 }
 
 fn g(r: R) -> G {
+    debug_assert!(!r.is_float());
     G(u32::from(r.0))
+}
+
+fn s(r: R) -> S {
+    debug_assert!(r.is_float());
+    S(u32::from(r.0) - 32)
 }
 
 fn condition(cond: Cond) -> Cc {
@@ -58,9 +71,25 @@ fn condition(cond: Cond) -> Cc {
 impl Asm {
     fn get(&mut self, operand: Operand, scratch: G) -> G {
         match operand {
+            Operand::Reg(r) if r.is_float() => {
+                self.e.bits(scratch, s(r));
+                scratch
+            }
             Operand::Reg(r) => g(r),
             Operand::Imm(n) => {
                 self.e.imm(scratch, n);
+                scratch
+            }
+        }
+    }
+
+    // Constants go through `FAR`.
+    fn number(&mut self, operand: Operand, scratch: S) -> S {
+        match operand {
+            Operand::Reg(r) => s(r),
+            Operand::Imm(n) => {
+                self.e.imm(FAR, n);
+                self.e.number(scratch, FAR);
                 scratch
             }
         }
@@ -117,6 +146,12 @@ impl Assembler for Asm {
     const SCRATCH: [R; 4] = [R(0), R(1), R(2), R(3)];
     const VOLATILE: &'static [R] = &[R(14)];
     const PRESERVED: &'static [R] = &[R(6), R(8), R(9), R(10), R(11)];
+    #[rustfmt::skip]
+    const FLOATS: &'static [R] = &[
+        R(38), R(39), R(40), R(41), R(42), R(43), R(44), R(45), R(46), R(47),
+    ];
+    // Some of these processors cannot.
+    const FUSES: bool = false;
     const STACK: u32 = SECOND_REGION / 4;
     // Some of these processors cannot.
     const DIVIDES: bool = false;
@@ -177,22 +212,30 @@ impl Assembler for Asm {
     }
 
     fn copy(&mut self, d: R, from: R) {
-        self.e.mov(g(d), g(from));
+        match (d.is_float(), from.is_float()) {
+            (false, false) => self.e.mov(g(d), g(from)),
+            (false, true) => self.e.bits(g(d), s(from)),
+            (true, false) => self.e.number(s(d), g(from)),
+            (true, true) => self.e.fp(Fp::Move, s(d), s(from)),
+        }
     }
 
     fn read_stack(&mut self, d: R, word: u32) {
-        self.e.ldr(g(d), SP, word * 4);
+        self.read(d, SP, word * 4);
     }
 
     fn write_stack(&mut self, word: u32, from: R) {
-        self.e.str(g(from), SP, word * 4);
+        self.write(from, SP, word * 4);
     }
 
     fn read_slot(&mut self, d: R, slot: u8) {
-        self.e.ldr(g(d), REGISTERS, u32::from(slot) * 4);
+        self.read(d, REGISTERS, u32::from(slot) * 4);
     }
 
     fn write_slot(&mut self, slot: u8, value: Operand) {
+        if let Operand::Reg(r) = value {
+            return self.write(r, REGISTERS, u32::from(slot) * 4);
+        }
         let value = self.get(value, T1);
         self.e.str(value, REGISTERS, u32::from(slot) * 4);
     }
@@ -252,9 +295,81 @@ impl Assembler for Asm {
 
     fn extend(&mut self, d: R, from: R, width: Width, signed: bool) {
         match width {
-            Width::Word => self.e.mov(g(d), g(from)),
+            Width::Word => self.copy(d, from),
             _ => self.e.extend(g(d), g(from), width.bytes(), signed),
         }
+    }
+
+    fn float(&mut self, op: FloatOp, _: FloatMode, d: R, args: &[Operand]) {
+        if op == FloatOp::FromInt {
+            let from = self.get(args[0], T0);
+            self.e.number(F0, from);
+            return self.e.fp(Fp::FromInt, s(d), F0);
+        }
+        let a = self.number(args[0], F0);
+        if op == FloatOp::MulAdd {
+            // Exact until the sum, and cutting off digits twice is no
+            // different from once.
+            self.e.widen(D0, a);
+            let b = self.number(args[1], D1.half());
+            self.e.widen(D1, b);
+            self.e.mul_wide(D0, D1);
+            let c = self.number(args[2], D1.half());
+            self.e.widen(D1, c);
+            self.e.add_wide(D0, D1);
+            return self.e.narrow(s(d), D0);
+        }
+        let b = args.get(1).map_or(a, |&b| self.number(b, F1));
+        let e = &mut self.e;
+        match op {
+            FloatOp::Add => e.fp2(Fp::Add, s(d), a, b),
+            FloatOp::Sub => e.fp2(Fp::Sub, s(d), a, b),
+            FloatOp::Mul => e.fp2(Fp::Mul, s(d), a, b),
+            FloatOp::Div => e.fp2(Fp::Div, s(d), a, b),
+            FloatOp::Sqrt => e.fp(Fp::Sqrt, s(d), a),
+            FloatOp::Neg => e.fp(Fp::Neg, s(d), a),
+            FloatOp::Abs => e.fp(Fp::Abs, s(d), a),
+            FloatOp::ToInt => {
+                e.fp(Fp::ToInt, F0, a);
+                e.bits(g(d), F0);
+            }
+            FloatOp::Equal | FloatOp::Less => {
+                e.fp_compare(a, b);
+                e.flag(if op == FloatOp::Equal { Cc::Eq } else { Cc::Mi }, g(d));
+            }
+            FloatOp::FromInt | FloatOp::MulAdd => {}
+        }
+    }
+
+    fn dot(&mut self, d: R, terms: &[[Operand; 2]]) {
+        for (i, &[a, b]) in terms.iter().enumerate() {
+            let first = if i == 0 { D0 } else { D1 };
+            let a = self.number(a, first.half());
+            self.e.widen(first, a);
+            let b = self.number(b, D2.half());
+            self.e.widen(D2, b);
+            self.e.mul_wide(first, D2);
+            if i > 0 {
+                self.e.add_wide(D0, D1);
+            }
+        }
+        self.e.narrow(s(d), D0);
+    }
+
+    fn expect_mode(&mut self, number: u32) -> Label {
+        self.e.ldr(FAR, SP, RUNTIME);
+        self.e.ldr(FAR, FAR, offset_of!(Runtime, mode) as u32);
+        self.e.dp_imm(Dp::Cmp, T0_UNUSED, FAR, number);
+        self.e.branch_if(Cc::Ne)
+    }
+
+    fn enter_mode(&mut self, number: u32) {
+        self.e.ldr(T1, SP, RUNTIME);
+        self.e.imm(FAR, number);
+        self.e.str(FAR, T1, offset_of!(Runtime, mode) as u32);
+        let control = offset_of!(Runtime, controls) as u32 + number * 4;
+        self.e.ldr(FAR, T1, control);
+        self.e.set_control(FAR);
     }
 
     fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label {
@@ -295,7 +410,12 @@ impl Assembler for Asm {
 
     fn load(&mut self, d: R, region: usize, width: Width, signed: bool) {
         let base = self.base(region);
-        self.e.load_at(g(d), base, T1, width.bytes(), signed);
+        if d.is_float() {
+            self.e.load_at(T2, base, T1, 4, false);
+            self.e.number(s(d), T2);
+        } else {
+            self.e.load_at(g(d), base, T1, width.bytes(), signed);
+        }
     }
 
     fn store(&mut self, value: Operand, region: usize, width: Width) {
@@ -346,6 +466,22 @@ impl Assembler for Asm {
 }
 
 impl Asm {
+    fn read(&mut self, d: R, base: G, offset: u32) {
+        if d.is_float() {
+            self.e.ldr_float(s(d), base, offset);
+        } else {
+            self.e.ldr(g(d), base, offset);
+        }
+    }
+
+    fn write(&mut self, from: R, base: G, offset: u32) {
+        if from.is_float() {
+            self.e.str_float(s(from), base, offset);
+        } else {
+            self.e.str(g(from), base, offset);
+        }
+    }
+
     fn base(&mut self, region: usize) -> G {
         if region == 0 {
             return FIRST_REGION;
@@ -353,6 +489,27 @@ impl Asm {
         self.e.ldr(FAR, SP, SECOND_REGION);
         FAR
     }
+}
+
+/// FPSCR for a mode. NaNs always have one form.
+pub(crate) fn control_for(mode: FloatMode) -> u32 {
+    1 << 25 | u32::from(mode.flush) << 24 | if mode.toward_zero { 3 << 22 } else { 0 }
+}
+
+/// FPSCR.
+#[allow(unsafe_code, reason = "Rust has no name for this register")]
+pub(crate) fn control() -> u32 {
+    let control: u32;
+    // SAFETY: only reads.
+    unsafe { std::arch::asm!("vmrs {}, fpscr", out(reg) control, options(nomem, nostack)) };
+    control
+}
+
+/// Set FPSCR.
+#[allow(unsafe_code, reason = "Rust has no name for this register")]
+pub(crate) unsafe fn set_control(control: u32) {
+    // SAFETY: the caller restores what Rust expects.
+    unsafe { std::arch::asm!("vmsr fpscr, {}", in(reg) control, options(nostack)) };
 }
 
 /// Make the instruction side see what the data side wrote.
