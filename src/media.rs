@@ -4,6 +4,7 @@
 //! `0e58788ab10521f18a96c5b0a956589044a7c6c1` (Mednafen and libretro contributors).
 //! The drive, not this cache, owns guest time and decides how to play gaps.
 
+mod ahead;
 mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playlist;
@@ -14,6 +15,7 @@ pub use raw::DiscImage;
 #[cfg(test)]
 mod tests;
 
+use ahead::Hunks;
 use chd::Chd;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -93,16 +95,13 @@ pub struct Sector {
 }
 
 /// A self-contained CHD v5 CD, backed by an immutable seekable source.
-/// Keeps the bounded map, codec scratch space and a single decoded hunk.
+/// Keeps the bounded map, codec scratch space and two decoded hunks.
 pub struct ChdDisc<R: Read + Seek = File> {
-    image: Chd<R>,
+    hunks: Hunks<R>,
     identity: [u8; 32],
     byte_len: u64,
     tracks: Vec<Track>,
     lead_out: u32,
-    compressed: Vec<u8>,
-    decoded: Vec<u8>,
-    cached: Option<u32>,
 }
 
 impl ChdDisc {
@@ -127,7 +126,8 @@ impl ChdDisc {
 }
 
 impl<R: Read + Seek> ChdDisc<R> {
-    /// Mount an already opened image. The source must remain unchanged.
+    /// Mount an already opened image. The source must remain unchanged, and
+    /// nothing else may move its position.
     ///
     /// # Errors
     /// Rejects short reads, missing tracks, parents and unsupported disc layouts.
@@ -147,14 +147,11 @@ impl<R: Read + Seek> ChdDisc<R> {
         let image = decode(|| Chd::open(source, None))?;
         layout::check_map(&image, byte_len)?;
         Ok(Self {
-            decoded: image.get_hunksized_buffer(),
-            image,
+            hunks: Hunks::new(image),
             identity,
             byte_len,
             tracks,
             lead_out,
-            compressed: Vec::new(),
-            cached: None,
         })
     }
 
@@ -177,7 +174,9 @@ impl<R: Read + Seek> ChdDisc<R> {
     pub fn lead_out_lba(&self) -> u32 {
         self.lead_out
     }
+}
 
+impl<R: Read + Seek + Send + 'static> ChdDisc<R> {
     /// Read one recorded sector by logical block address.
     ///
     /// # Errors
@@ -185,26 +184,11 @@ impl<R: Read + Seek> ChdDisc<R> {
     /// Host read and decode failures never return substitute sectors.
     pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
         let (track, frame) = locate(&self.tracks, lba)?;
-        let per_hunk = self.image.header().hunk_size() / FRAME_BYTES;
-        let hunk = frame / per_hunk;
-        if self.cached != Some(hunk) {
-            // A failed decode can partially overwrite the previous hunk.
-            self.cached = None;
-            let size = decode(|| {
-                self.image
-                    .hunk(hunk)?
-                    .read_hunk_in(&mut self.compressed, &mut self.decoded)
-            })?;
-            if size != self.decoded.len() {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            #[cfg(feature = "profile")]
-            crate::profile::add(crate::profile::Counter::MediaHunksDecoded, 1);
-            self.cached = Some(hunk);
-        }
+        let per_hunk = self.hunks.size() as u32 / FRAME_BYTES;
+        let hunk = self.hunks.read(frame / per_hunk)?;
         let offset = ((frame % per_hunk) * FRAME_BYTES) as usize;
         let mut bytes = [0; SECTOR_BYTES];
-        bytes.copy_from_slice(&self.decoded[offset..offset + SECTOR_BYTES]);
+        bytes.copy_from_slice(&hunk[offset..offset + SECTOR_BYTES]);
         if track.kind == SectorType::Audio {
             for sample in bytes.as_chunks_mut::<2>().0 {
                 sample.swap(0, 1);
