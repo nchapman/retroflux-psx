@@ -247,8 +247,9 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     // value of a register that is still being loaded.
     fn would_notice(&mut self, pc: u32) -> bool {
         self.landing().is_some_and(|(reg, _)| {
+            // What the block wrote there is not known yet.
             let word = self.issue_word(pc);
-            word.is_some_and(|word| may_read(word, reg))
+            self.has_stored(pc) || word.is_some_and(|word| may_read(word, reg))
         })
     }
 

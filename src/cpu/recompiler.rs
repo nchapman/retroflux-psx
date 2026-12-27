@@ -8,6 +8,8 @@
 //! - A load in the last branch slot of a block has landed by the next block.
 //!   Where the target is known and would notice, the interpreter runs instead.
 //! - Misaligned addresses are rounded down, not faults.
+//! - Storing part of a word to a device (SWL, SWR) through an address computed
+//!   in the same block reads and writes the whole word.
 //! - A block that overwrites its own later instructions can still run the old
 //!   ones, if it computed the address. Hardware does so too for instructions
 //!   that it already fetched.
@@ -23,7 +25,12 @@
 //! - GPU commands issue without waiting for the time that drawing takes, which
 //!   is estimated from their size.
 //! - Texels come straight from VRAM. A program that changes a texture and draws
-//!   with what the console still has cached looks different.
+//!   with what the console still has cached looks different. So does one that
+//!   draws with the area that it is drawing to.
+//! - What a block costs depends on the registers when it was first recorded.
+//!   Loading a state discards the blocks, so the game goes on correctly but
+//!   not identically to a machine that kept running. Netplay and run-ahead
+//!   need the interpreter.
 
 mod record;
 #[cfg(test)]

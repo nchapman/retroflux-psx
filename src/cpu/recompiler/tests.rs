@@ -504,3 +504,23 @@ fn only_the_segments_with_memory_reach_memory() {
         compare(&program, &cpu(&start), &format!("segment {segment}"));
     }
 }
+
+#[test]
+fn an_instruction_that_changed_sees_a_load_in_the_slot_land_late() {
+    let start = cpu(&[
+        (1, 0x0060_2021),
+        (3, 5),
+        (25, 0xa000_0000 | PROGRAM),
+        (26, 0x8000_0000 | DATA),
+    ]);
+    // A branch to the last word, and one past it that is not taken.
+    for branch in [0x1000_0001, 0x1020_0002] {
+        let program = [
+            0xaf21_000c, // sw   r1,12(r25)     over the last word
+            branch,
+            0x8f43_0000, // lw   r3,0(r26)
+            0x0000_0000, // becomes addu r4,r3,zero
+        ];
+        compare(&program, &start, "late load");
+    }
+}
