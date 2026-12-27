@@ -1,0 +1,27 @@
+[package]
+name = "retroflux-recompiler"
+description = "Build a recompiler from the instructions that a core already describes"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# Original work with no guest code. It is meant to move into the Retroflux SDK.
+license = "MIT"
+
+[dependencies]
+retroflux-cpu.workspace = true
+
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android", target_os = "macos")))'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+# Only the runtime and code memory modules override this.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "warn"
+dbg_macro = "deny"
+todo = "deny"

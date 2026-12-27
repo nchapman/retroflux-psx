@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Generated code against the interpreter, on the same programs.
+use super::*;
+use crate::cpu::{BatchBus, Bus, SLOTS};
+
+const PROGRAM: u32 = 0x1_0000;
+const DATA: u32 = 0x4_0000;
+
+struct Board {
+    ram: Vec<u8>,
+    scratch: Vec<u8>,
+    map: CodeMap,
+    // Device reads and writes, in order.
+    device: Vec<(u32, u32, u32)>,
+}
+
+impl Board {
+    fn new() -> Self {
+        Self {
+            ram: vec![0; 2 << 20],
+            scratch: vec![0; 1024],
+            map: CodeMap::new(2 << 20),
+            device: Vec::new(),
+        }
+    }
+
+    // Step over an instruction that traps, with its branch if it has one.
+    fn place_handler(&mut self) {
+        self.place(
+            0x80,
+            &[
+                0x401f_6800, // mfc0 r31,cause
+                0x401e_7000, // mfc0 r30,epc
+                0x07e1_0002, // bgez r31,+2
+                0x27de_0004, // addiu r30,r30,4
+                0x27de_0004, // addiu r30,r30,4
+                0x03c0_0008, // jr r30
+                0x4200_0010, // rfe
+            ],
+        );
+    }
+
+    fn place(&mut self, at: u32, words: &[u32]) {
+        for (i, word) in words.iter().enumerate() {
+            self.write(at + i as u32 * 4, 4, *word);
+        }
+    }
+
+    fn memory(&mut self, address: u32) -> Option<&mut [u8]> {
+        match address {
+            0..0x80_0000 => Some(&mut self.ram[address as usize & 0x1f_ffff..]),
+            0x1f80_0000..0x1f80_0400 => Some(&mut self.scratch[address as usize & 1023..]),
+            _ => None,
+        }
+    }
+}
+
+impl Bus for Board {
+    fn read(&mut self, address: u32, width: u32) -> u32 {
+        if let Some(memory) = self.memory(address) {
+            return (0..width).fold(0, |n, i| n | u32::from(memory[i as usize]) << (8 * i));
+        }
+        let value = 0x8181_0000 | self.device.len() as u32;
+        self.device.push((address, width, value));
+        value
+    }
+
+    fn write(&mut self, address: u32, width: u32, value: u32) {
+        if let Some(memory) = self.memory(address) {
+            let width = width as usize;
+            memory[..width].copy_from_slice(&value.to_le_bytes()[..width]);
+            if address < 0x80_0000 {
+                self.map.wrote(address & 0x1f_ffff);
+            }
+        } else {
+            self.device.push((address, width, value));
+        }
+    }
+}
+
+impl BatchBus for Board {
+    fn accessed(&self) -> bool {
+        false
+    }
+}
+
+impl Compiled for Board {
+    fn ram(&mut self) -> &mut [u8] {
+        &mut self.ram
+    }
+    fn scratch(&mut self) -> &mut [u8] {
+        &mut self.scratch
+    }
+    fn code_map(&mut self) -> Option<&mut CodeMap> {
+        Some(&mut self.map)
+    }
+}
+
+// Uncached, so that both sides pay the same for every fetch.
+fn cpu(registers: &[(usize, u32)]) -> Cpu {
+    let mut cpu = Cpu {
+        pc: 0xa000_0000 | PROGRAM,
+        next: 0xa000_0004 | PROGRAM,
+        ..Cpu::default()
+    };
+    cpu.cop0[SR] = COP2_ENABLE;
+    for &(reg, value) in registers {
+        cpu.gpr[reg] = value;
+    }
+    cpu
+}
+
+struct Outcome {
+    gpr: [u32; SLOTS],
+    cycles: u64,
+    board: Board,
+    cpu: Cpu,
+}
+
+// The jump to itself that a program ends in.
+fn end(program: &[u32]) -> u32 {
+    0xa000_0000 + PROGRAM + (program.len() as u32 - 2) * 4
+}
+
+// Every program ends in a jump to itself.
+fn interpret(program: &[u32], start: &Cpu) -> Outcome {
+    let mut board = Board::new();
+    board.place_handler();
+    board.place(PROGRAM, program);
+    let mut cpu = start.clone();
+    let end = end(program);
+    for _ in 0..20_000 {
+        if cpu.pc == end && cpu.load.is_none() {
+            break;
+        }
+        cpu.step(&mut board);
+    }
+    assert_eq!(cpu.pc, end, "the interpreter never finished");
+    Outcome {
+        gpr: cpu.gpr,
+        cycles: cpu.cycles,
+        board,
+        cpu,
+    }
+}
+
+fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
+    let mut board = Board::new();
+    let mut recompiler = Recompiler::new()?;
+    board.place_handler();
+    board.place(PROGRAM, program);
+    let mut cpu = start.clone();
+    let end = end(program);
+    for _ in 0..20_000 {
+        if cpu.pc == end && cpu.load.is_none() {
+            break;
+        }
+        // One block, or whatever it links to within the same cycle.
+        let deadline = cpu.cycles + 1;
+        recompiler.run(&mut cpu, &mut board, deadline);
+    }
+    assert_eq!(cpu.pc, end, "generated code never finished");
+    Some(Outcome {
+        gpr: cpu.gpr,
+        cycles: cpu.cycles,
+        board,
+        cpu,
+    })
+}
+
+const LOOP: [u32; 2] = [0x1000_ffff, 0]; // b .; nop
+
+fn compare(program: &[u32], start: &Cpu, name: &str) {
+    let program: Vec<u32> = program.iter().copied().chain([0]).chain(LOOP).collect();
+    let expected = interpret(&program, start);
+    let Some(actual) = recompile(&program, start) else {
+        return;
+    };
+    let listing = || {
+        let words: Vec<String> = program.iter().map(|w| format!("{w:08x}")).collect();
+        format!("{name}: {}", words.join(" "))
+    };
+    for reg in 0..SLOTS {
+        assert_eq!(
+            actual.gpr[reg],
+            expected.gpr[reg],
+            "register {reg} in {}",
+            listing()
+        );
+    }
+    assert!(
+        actual.board.ram == expected.board.ram,
+        "RAM in {}",
+        listing()
+    );
+    assert!(
+        actual.board.scratch == expected.board.scratch,
+        "scratchpad in {}",
+        listing()
+    );
+    assert_eq!(actual.board.device, expected.board.device, "{}", listing());
+    for reg in 0..32 {
+        assert_eq!(
+            actual.cpu.gte.read_data(reg),
+            expected.cpu.gte.read_data(reg),
+            "geometry register {reg} in {}",
+            listing()
+        );
+    }
+    let (a, b) = (actual.cycles, expected.cycles);
+    // Overlap and the length of a multiplication are lost between blocks.
+    // The trap handler is cached, which only the interpreter pays for.
+    let slack = if actual.cpu.cop0[14] == 0 { 8 } else { 40 };
+    assert!(
+        a.abs_diff(b) <= slack + b / 4,
+        "{a} cycles, not {b}, in {}",
+        listing()
+    );
+}
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as u32
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len() as u32) as usize]
+    }
+}
+
+// r26 points at RAM, r27 at the scratchpad, r28 at a device and r29 at the
+// last word of RAM. Nothing else is used as a base, or changes them.
+fn bases() -> [(usize, u32); 4] {
+    [
+        (26, 0x8000_0000 | DATA),
+        (27, 0x1f80_0200),
+        (28, 0x1f80_1c00),
+        (29, 0x801f_fff0),
+    ]
+}
+
+fn instruction(r: &mut Random) -> u32 {
+    let (rs, rt, rd) = (r.below(12), r.below(12), r.below(12));
+    let imm = r.pick(&[0, 1, 0x7fff, 0x8000, 0xffff, 0xfff0, r.0 as u32 & 0xffff]);
+    let base = r.pick(&[26, 26, 26, 27, 27, 28, 29]);
+    let i = |op: u32, rs: u32, rt: u32, imm: u32| op << 26 | rs << 21 | rt << 16 | imm;
+    match r.below(12) {
+        0..=2 => i(r.pick(&[8, 9, 10, 11, 12, 13, 14, 15]), rs, rt, imm),
+        3..=5 => {
+            let function = r.pick(&[4, 6, 7, 32, 33, 34, 35, 36, 37, 38, 39, 42, 43]);
+            rs << 21 | rt << 16 | rd << 11 | function
+        }
+        6 => rt << 16 | rd << 11 | r.below(32) << 6 | r.pick(&[0, 2, 3]),
+        7 => rs << 21 | rt << 16 | r.pick(&[24, 25, 26, 27]),
+        8 => match r.below(2) {
+            0 => rd << 11 | r.pick(&[16, 18]),
+            _ => rs << 21 | r.pick(&[17, 19]),
+        },
+        9 => {
+            let (op, step) = r.pick(&[
+                (32, 1),
+                (36, 1),
+                (33, 2),
+                (37, 2),
+                (35, 4),
+                (34, 1),
+                (38, 1),
+            ]);
+            i(op, base, rt, r.below(16 / step) * step)
+        }
+        10 => {
+            let (op, step) = r.pick(&[(40, 1), (41, 2), (43, 4), (42, 1), (46, 1)]);
+            i(op, base, rt, r.below(16 / step) * step)
+        }
+        _ => {
+            let register = r.below(8);
+            match r.below(4) {
+                0 => 0x4800_0000 | rt << 16 | register << 11, // mfc2
+                1 => 0x4880_0000 | rt << 16 | register << 11, // mtc2
+                2 => i(50, 26, register, r.below(4) * 4),     // lwc2
+                _ => i(58, 26, register, r.below(4) * 4),     // swc2
+            }
+        }
+    }
+}
+
+#[test]
+fn random_programs_agree() {
+    let mut r = Random(0x1234_5678_9abc_def1);
+    for round in 0..4000 {
+        let mut start: Vec<(usize, u32)> = bases().into();
+        for reg in 1..12 {
+            let value = r.pick(&[0, 1, 2, 31, 0x7fff_ffff, 0x8000_0000, u32::MAX, r.0 as u32]);
+            start.push((reg, value));
+        }
+        let length = 1 + r.below(100);
+        let mut program: Vec<u32> = (0..length).map(|_| instruction(&mut r)).collect();
+        // Forward branches, so that every program ends.
+        let mut at = 0;
+        while at + 2 < program.len() {
+            if r.below(8) == 0 {
+                let most = (program.len() - at - 1).min(12) as u32;
+                let (rs, rt, offset) = (r.below(12), r.below(12), 1 + r.below(most));
+                program[at] = match r.below(6) {
+                    0 => 4 << 26 | rs << 21 | rt << 16 | offset,
+                    1 => 5 << 26 | rs << 21 | rt << 16 | offset,
+                    2 => 6 << 26 | rs << 21 | offset,
+                    3 => 7 << 26 | rs << 21 | offset,
+                    n => 1 << 26 | rs << 21 | (n - 4) << 16 | offset,
+                };
+                at += 1;
+            }
+            at += 1;
+        }
+        compare(&program, &cpu(&start), &format!("round {round}"));
+    }
+}
+
+#[test]
+fn loops_link_to_themselves() {
+    let program = [
+        0x2408_0064, // li r8,100
+        0x0109_4821, // addu r9,r8,r9
+        0xaf49_0000, // sw r9,0(r26)
+        0x8f4a_0000, // lw r10,0(r26)
+        0x2508_ffff, // addiu r8,r8,-1
+        0x1500_fffb, // bne r8,r0,-5
+        0x016a_5821, // addu r11,r11,r10
+    ];
+    compare(&program, &cpu(&bases()), "loop");
+}
+
+#[test]
+fn calls_return_through_a_register() {
+    let program = [
+        0x0c00_0000 | (PROGRAM / 4 + 6), // jal
+        0x2408_0001,                     // li r8,1
+        0x0c00_0000 | (PROGRAM / 4 + 6), // jal
+        0x2508_0004,                     // addiu r8,r8,4
+        0x1000_0004,                     // b past the function
+        0,
+        0x03e0_0008, // jr ra
+        0x2508_0010, // addiu r8,r8,16
+        0,
+    ];
+    compare(&program, &cpu(&bases()), "calls");
+}
+
+#[test]
+fn a_branch_target_sees_the_value_before_a_load_in_the_slot() {
+    let program = [
+        0x2408_0007, // li r8,7
+        0x1000_0002, // b +2
+        0x8f48_0000, // lw r8,0(r26)
+        0,
+        0x0100_4821, // move r9,r8
+        0x0100_5021, // move r10,r8
+    ];
+    compare(&program, &cpu(&bases()), "slot load");
+}
+
+#[test]
+fn overflow_traps_even_at_the_start_of_a_block() {
+    // Exceptions go to RAM at 0x80, where only the interpreter's return counts.
+    let program = [0x0128_4020, 0]; // add r8,r9,r8
+    let mut start = cpu(&[(8, 1), (9, i32::MAX as u32)]);
+    let mut board = Board::new();
+    board.place(PROGRAM, &program);
+    let Some(mut recompiler) = Recompiler::new() else {
+        return;
+    };
+    recompiler.run(&mut start, &mut board, 1);
+    assert_eq!(start.cop0[13] >> 2 & 31, 12);
+    assert_eq!(start.cop0[14], 0xa000_0000 | PROGRAM);
+    assert_eq!(start.gpr[8], 1);
+}
+
+#[test]
+fn overwritten_code_runs_as_written() {
+    let Some(mut recompiler) = Recompiler::new() else {
+        return;
+    };
+    // r9 += 1, until something else is written there.
+    let program = [0x2529_0001, 0x1000_fffe, 0]; // addiu r9,r9,1; b -2; nop
+    let mut board = Board::new();
+    board.place(PROGRAM, &program);
+    let mut cpu = cpu(&[]);
+    recompiler.run(&mut cpu, &mut board, 1000);
+    let before = cpu.gpr[9];
+    assert!(before > 10);
+    assert_eq!(recompiler.stats().discarded, 0);
+    board.write(PROGRAM, 4, 0x2529_0100); // addiu r9,r9,256
+    let now = cpu.cycles;
+    recompiler.run(&mut cpu, &mut board, now + 100);
+    assert!(cpu.gpr[9] >= before + 256, "{} after {before}", cpu.gpr[9]);
+    assert!(recompiler.stats().discarded > 0);
+}
+
+#[test]
+fn code_can_overwrite_what_comes_next() {
+    // Store a new instruction over the loop's own body from inside it.
+    let program = [
+        0x3c08_2529, // lui r8,0x2529
+        0x3508_0100, // ori r8,r8,0x100 (addiu r9,r9,256)
+        0x3c0a_8001, // lui r10,0x8001
+        0x2529_0001, // addiu r9,r9,1   <- replaced
+        0xad48_000c, // sw r8,12(r10)
+        0x292b_0200, // slti r11,r9,512
+        0x1560_fffc, // bne r11,r0,-4
+        0,
+    ];
+    compare(&program, &cpu(&bases()), "self-modifying loop");
+}

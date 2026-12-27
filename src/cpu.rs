@@ -10,7 +10,9 @@ pub(crate) use dispatch::BatchBus;
 mod cop2;
 mod memory;
 mod poll;
+mod recompiler;
 pub(crate) use poll::PollWindow;
+pub(crate) use recompiler::{Compiled, Recompiler};
 mod state;
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,10 @@ use crate::gte::Gte;
 use crate::precision::{Move, Source, Tag};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
+
+const HI: usize = 32;
+const LO: usize = 33;
+const SLOTS: usize = 34;
 
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
@@ -72,10 +78,9 @@ pub struct Cpu {
     pc: u32,
     next: u32,
     delay_taken: Option<bool>,
-    gpr: [u32; 32],
+    // HI and LO follow the general registers.
+    gpr: [u32; SLOTS],
     cop0: [u32; 16],
-    hi: u32,
-    lo: u32,
     muldiv_done: u64,
     gte: Gte,
     gte_done: u64,
@@ -98,10 +103,8 @@ impl Default for Cpu {
             pc: 0xbfc0_0000,
             next: 0xbfc0_0004,
             delay_taken: None,
-            gpr: [0; 32],
+            gpr: [0; SLOTS],
             cop0,
-            hi: 0,
-            lo: 0,
             muldiv_done: 0,
             gte: Gte::default(),
             gte_done: 0,
@@ -215,7 +218,12 @@ impl Cpu {
             return None;
         }
         let word = self.timed_fetch(bus);
+        self.arbitrate(word)
+    }
 
+    // Take a pending interrupt instead of the instruction just fetched.
+    #[inline(always)]
+    fn arbitrate(&mut self, word: u32) -> Option<u32> {
         let irq = self.irq_pending();
         // COP2 defers the interrupt, unlike LWC2/SWC2. The fetched word
         // supplies Cause.CE even when an interrupt preempts its execution.

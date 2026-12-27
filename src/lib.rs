@@ -259,6 +259,7 @@ const GEOMETRY: &str = "retroflux_psx_geometry_correction";
 const DEINTERLACING: &str = "retroflux_psx_deinterlacing";
 #[cfg(feature = "hardware")]
 const RENDERER: &str = "retroflux_psx_renderer";
+const CPU: &str = "retroflux_psx_cpu";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
@@ -360,6 +361,12 @@ impl Emulator for Core {
             values: &["enabled", "disabled"],
         },
         CoreOption {
+            key: CPU,
+            description: "CPU (recompiler = faster, less exact timing, reload required)",
+            default: "interpreter",
+            values: &["interpreter", "recompiler"],
+        },
+        CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
             default: "1",
@@ -377,6 +384,7 @@ impl Emulator for Core {
         RENDERER,
         GEOMETRY,
         DEINTERLACING,
+        CPU,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -446,6 +454,7 @@ impl Emulator for Core {
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
         system.enhance(enhancements(options));
+        system.recompile(options.contains(&(CPU, "recompiler")));
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),

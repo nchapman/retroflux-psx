@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Runs the instruction table in [`super::toolkit`] as generated code.
+//!
+//! Load delays, branch slots and overlapping loads are resolved while
+//! recording, so they cost nothing later. What differs from the interpreter:
+//!
+//! - Fetches from the instruction cache always hit.
+//! - A load in the last branch slot of a block has landed by the next block.
+//!   Where the target is known and would notice, the interpreter runs instead.
+//! - Misaligned addresses are rounded down, not faults.
+//!
+//! Anything that can change the CPU's mode is left to the interpreter.
+
+mod record;
+#[cfg(test)]
+mod tests;
+
+use super::memory::{LoadTarget, physical};
+use super::{BatchBus, Cpu, SLOTS, SR};
+use record::Recorder;
+use retroflux_recompiler::{Clock, CodeMap, Compiler, Layout, Machine, Region, Stats};
+
+const RAM: u8 = 0;
+const SCRATCH: u8 = 1;
+const COP2_ENABLE: u32 = 1 << 30;
+
+/// Memory that generated code may reach without the bus.
+pub(crate) trait Compiled: BatchBus {
+    fn ram(&mut self) -> &mut [u8];
+    fn scratch(&mut self) -> &mut [u8];
+    /// Present while recompiling.
+    fn code_map(&mut self) -> Option<&mut CodeMap>;
+}
+
+/// Work that generated code hands back, packed into one number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    Command(u32),
+    ReadGte { control: bool, register: u32 },
+    WriteGte { control: bool, register: u32 },
+    ReadCop0(u32),
+}
+
+impl Task {
+    fn encode(self) -> u32 {
+        match self {
+            Self::Command(word) => word & 0x01ff_ffff,
+            Self::ReadGte { control, register } => 1 << 28 | u32::from(control) << 5 | register,
+            Self::WriteGte { control, register } => 2 << 28 | u32::from(control) << 5 | register,
+            Self::ReadCop0(register) => 3 << 28 | register,
+        }
+    }
+
+    fn decode(id: u32) -> Self {
+        let (control, register) = (id & 32 != 0, id & 31);
+        match id >> 28 {
+            0 => Self::Command(id),
+            1 => Self::ReadGte { control, register },
+            2 => Self::WriteGte { control, register },
+            _ => Self::ReadCop0(register),
+        }
+    }
+}
+
+// What an access was expected to cost, for the machine to correct.
+fn note(expected: u32, consecutive: bool, coprocessor: bool) -> u8 {
+    expected.min(63) as u8 | u8::from(consecutive) << 6 | u8::from(coprocessor) << 7
+}
+
+struct Session<'a, B> {
+    cpu: &'a mut Cpu,
+    bus: &'a mut B,
+}
+
+impl<B: Compiled> Machine for Session<'_, B> {
+    #[inline]
+    fn registers(&mut self) -> &mut [u32] {
+        &mut self.cpu.gpr
+    }
+
+    #[inline]
+    fn region(&mut self, index: usize) -> &mut [u8] {
+        if index == usize::from(RAM) {
+            self.bus.ram()
+        } else {
+            self.bus.scratch()
+        }
+    }
+
+    #[inline]
+    fn code_map(&mut self) -> &mut CodeMap {
+        self.bus.code_map().expect("follows code while recompiling")
+    }
+
+    fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> u32 {
+        let now = clock.now();
+        self.cpu.cycles = now;
+        let target = if note & 0x80 != 0 {
+            LoadTarget::Coprocessor
+        } else {
+            LoadTarget::Gpr
+        };
+        let address = address & !(width - 1);
+        let consecutive = note & 0x40 != 0;
+        let (value, _) = self
+            .cpu
+            .read_data(self.bus, address, width, consecutive, target);
+        clock.charge((self.cpu.cycles - now) as i32 - i32::from(note & 63));
+        if self.bus.accessed() {
+            clock.stop();
+        }
+        value
+    }
+
+    fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) {
+        self.cpu.cycles = clock.now();
+        let address = address & !(width - 1);
+        self.cpu.write_data(self.bus, address, width, value);
+        if self.bus.accessed() {
+            clock.stop();
+        }
+    }
+
+    fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        let now = clock.now();
+        let cpu = &mut *self.cpu;
+        cpu.cycles = now;
+        let result = match Task::decode(id) {
+            Task::Command(word) => {
+                cpu.wait_gte();
+                cpu.gte_done = cpu.cycles + cpu.gte.execute(word);
+                0
+            }
+            Task::ReadGte { control, register } => {
+                cpu.wait_gte();
+                if control {
+                    cpu.gte.read_control(register as usize)
+                } else {
+                    cpu.gte.read_data(register as usize)
+                }
+            }
+            Task::WriteGte { control, register } => {
+                cpu.wait_gte();
+                if control {
+                    cpu.gte.write_control(register as usize, arg);
+                } else {
+                    cpu.gte.write_data(register as usize, arg);
+                }
+                0
+            }
+            Task::ReadCop0(register) => cpu.cop0[register as usize],
+        };
+        clock.charge((cpu.cycles - now) as i32);
+        result
+    }
+}
+
+/// The CPU as generated code.
+pub(crate) struct Recompiler {
+    compiler: Compiler,
+    // Blocks assume whether the geometry unit can be used.
+    geometry: bool,
+}
+
+impl Recompiler {
+    /// `None` if this host cannot run generated code.
+    pub(crate) fn new() -> Option<Self> {
+        let compiler = Compiler::new(Layout {
+            slots: SLOTS,
+            regions: vec![
+                // KUSEG, KSEG0 and KSEG1 all reach RAM, four times over.
+                Region {
+                    mask: 0x1f80_0000,
+                    value: 0,
+                    size: 2 << 20,
+                    holds_code: true,
+                },
+                Region {
+                    mask: 0x1fff_fc00,
+                    value: 0x1f80_0000,
+                    size: 1024,
+                    holds_code: false,
+                },
+            ],
+        })?;
+        Some(Self {
+            compiler,
+            geometry: false,
+        })
+    }
+
+    pub(crate) fn clear(&mut self, map: &mut CodeMap) {
+        self.compiler.clear(map);
+    }
+
+    #[allow(dead_code, reason = "for tests and tuning")]
+    pub(crate) fn stats(&self) -> Stats {
+        self.compiler.stats()
+    }
+
+    /// Run until `deadline`, or a device access that ends the window.
+    pub(crate) fn run<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) {
+        while cpu.cycles < deadline && !bus.accessed() {
+            let geometry = cpu.cop0[SR] & COP2_ENABLE != 0;
+            if geometry != self.geometry {
+                self.geometry = geometry;
+                if let Some(map) = bus.code_map() {
+                    self.compiler.clear(map);
+                }
+            }
+            if !cpu.at_rest() || !self.enter(cpu, bus, deadline) {
+                cpu.step_uncached(bus);
+            }
+        }
+    }
+
+    // Returns false if the next instruction is one for the interpreter.
+    fn enter<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) -> bool {
+        let (pc, now, geometry) = (cpu.pc, cpu.cycles, self.geometry);
+        let mut session = Session { cpu, bus };
+        let left = self
+            .compiler
+            .run(&mut session, pc, now, deadline, |session, builder| {
+                let registers = session.cpu.gpr;
+                let fetch = |pc| fetch(session.bus, pc);
+                Recorder::new(builder, registers, fetch, geometry).record(pc);
+            });
+        let Some(left) = left else {
+            return false;
+        };
+        cpu.pc = left.pc;
+        cpu.next = left.pc.wrapping_add(4);
+        cpu.cycles = left.now;
+        cpu.stop_overlap();
+        !left.interpret
+    }
+}
+
+// Instructions come from RAM or the BIOS. Reading either changes nothing.
+fn fetch(bus: &mut impl Compiled, pc: u32) -> Option<u32> {
+    let address = physical(pc);
+    let plain = address < 0x80_0000 || (0x1fc0_0000..0x1fc8_0000).contains(&address);
+    (plain && pc & 3 == 0).then(|| bus.read(address, 4))
+}
+
+impl Cpu {
+    // Generated code starts between instructions, with nothing in flight.
+    fn at_rest(&self) -> bool {
+        self.load.is_none()
+            && self.delay_taken.is_none()
+            && self.next == self.pc.wrapping_add(4)
+            && self.pc & 3 == 0
+            && !self.isolated()
+            && !self.irq_pending()
+    }
+
+    // As `step`, with an instruction cache that always hits.
+    fn step_uncached(&mut self, bus: &mut impl BatchBus) {
+        if self.pc & 3 != 0 {
+            return self.step(bus);
+        }
+        if self.pc >= 0xa000_0000 {
+            self.stop_overlap();
+            self.cycles += 4;
+        }
+        let word = bus.read(physical(self.pc), 4);
+        self.tick();
+        if let Some(word) = self.arbitrate(word) {
+            let result = self.execute(bus, word);
+            self.retire(word, result);
+        }
+    }
+}

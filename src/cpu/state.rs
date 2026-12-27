@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::{CAUSE, Cache, Cpu, Gte, Load, SR};
+use super::{CAUSE, Cache, Cpu, Gte, HI, LO, Load, SLOTS, SR};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 // Register zero is a real delayed-load destination, including for timing.
@@ -18,10 +18,12 @@ impl State for Cpu {
         w.write(&self.pc)?;
         w.write(&self.next)?;
         w.write(&self.delay_taken.map_or(0, |taken| 1 + u8::from(taken)))?;
-        w.write(&self.gpr)?;
+        for register in &self.gpr[..32] {
+            w.write(register)?;
+        }
         w.write(&self.cop0)?;
-        w.write(&self.hi)?;
-        w.write(&self.lo)?;
+        w.write(&self.gpr[HI])?;
+        w.write(&self.gpr[LO])?;
         w.write(&self.cycles)?;
         w.write(&self.muldiv_done)?;
         w.write(&self.gte_done)?;
@@ -37,7 +39,7 @@ impl State for Cpu {
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let offset = r.position();
-        let cpu = Self {
+        let mut cpu = Self {
             pc: r.read()?,
             next: r.read()?,
             delay_taken: match r.read::<u8>()? {
@@ -54,10 +56,13 @@ impl State for Cpu {
                     ));
                 }
             },
-            gpr: r.read()?,
+            gpr: read_registers(r)?,
             cop0: r.read()?,
-            hi: r.read()?,
-            lo: r.read()?,
+            ..Self::default()
+        };
+        cpu.gpr[HI] = r.read()?;
+        cpu.gpr[LO] = r.read()?;
+        cpu = Self {
             cycles: r.read()?,
             muldiv_done: r.read()?,
             gte_done: r.read()?,
@@ -67,12 +72,19 @@ impl State for Cpu {
             active: usize::from(r.read::<u8>()?),
             gte: r.read()?,
             cache: r.read()?,
-            #[cfg(test)]
-            poll_folded: false,
+            ..cpu
         };
         cpu.validate(offset)?;
         Ok(cpu)
     }
+}
+
+fn read_registers(r: &mut Reader<'_>) -> Result<[u32; SLOTS]> {
+    let mut gpr = [0; SLOTS];
+    for register in &mut gpr[..32] {
+        *register = r.read()?;
+    }
+    Ok(gpr)
 }
 
 fn read_load(r: &mut Reader<'_>) -> Result<Option<Load>> {
@@ -239,7 +251,7 @@ mod tests {
             cpu.step(&mut ram);
         }
         let mut restored: Cpu = decode(&save(&cpu)).unwrap();
-        assert_eq!((restored.lo, restored.hi), (5, 2));
+        assert_eq!((restored.gpr[LO], restored.gpr[HI]), (5, 2));
         assert!(restored.muldiv_done > restored.cycles && restored.gte_done > restored.cycles);
         for _ in 0..2 {
             cpu.step(&mut ram);

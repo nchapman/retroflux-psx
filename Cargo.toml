@@ -1,5 +1,5 @@
 [workspace]
-members = ["libretro"]
+members = ["libretro", "recompiler"]
 resolver = "3"
 
 [workspace.dependencies]
@@ -40,6 +40,7 @@ hardware = ["dep:naga", "dep:retroflux-graphics"]
 [dependencies]
 retroflux-cpu.workspace = true
 retroflux-dsp.workspace = true
+retroflux-recompiler = { path = "recompiler" }
 blake3 = "1"
 chd = { version = "0.4", features = ["verify_block_crc"] }
 retroflux-state.workspace = true

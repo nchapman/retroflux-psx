@@ -3,6 +3,7 @@
 // Copyright (C) 2011-2016 Mednafen Team. See NOTICE-Beetle.
 //! Integer results from latched operands. Issue, traps and writeback stay in the CPU.
 use retroflux_cpu::Word;
+use retroflux_recompiler::Int;
 
 pub(super) fn add<W: Word>(a: W, b: W) -> (W, W::Flag) {
     a.overflowing_signed_add(b)
@@ -21,69 +22,80 @@ pub(super) fn subu<W: Word>(a: W, b: W) -> W {
 }
 
 // Wrapping shifts use only the low five bits of a variable count.
-pub(super) fn sll<W: Word>(value: W, shift: u32) -> W {
-    value.wrapping_shl(shift)
+#[inline(always)]
+pub(super) fn sll<I: Int>(value: I, shift: I) -> I {
+    value.shl(shift)
 }
 
-pub(super) fn srl(value: u32, shift: u32) -> u32 {
-    value.wrapping_shr(shift)
+#[inline(always)]
+pub(super) fn srl<I: Int>(value: I, shift: I) -> I {
+    value.shr(shift)
 }
 
-pub(super) fn sra(value: u32, shift: u32) -> u32 {
-    (value as i32).wrapping_shr(shift) as u32
+#[inline(always)]
+pub(super) fn sra<I: Int>(value: I, shift: I) -> I {
+    value.sar(shift)
 }
 
-pub(super) fn slt(a: u32, b: u32) -> u32 {
-    u32::from((a as i32) < b as i32)
+#[inline(always)]
+pub(super) fn slt<I: Int>(a: I, b: I) -> I {
+    I::from_flag(a.less_signed(b))
 }
 
-pub(super) fn sltu(a: u32, b: u32) -> u32 {
-    u32::from(a < b)
+#[inline(always)]
+pub(super) fn sltu<I: Int>(a: I, b: I) -> I {
+    I::from_flag(a.less_unsigned(b))
 }
 
-pub(super) struct HiLo {
-    pub hi: u32,
-    pub lo: u32,
-    pub latency: u64,
+/// LO and HI.
+#[inline(always)]
+pub(super) fn multiply<I: Int>(a: I, b: I, unsigned: bool) -> (I, I) {
+    a.multiply(b, !unsigned)
 }
 
-pub(super) fn multiply(a: u32, b: u32, unsigned: bool) -> HiLo {
-    // Only rs sets the latency. MULT counts redundant sign bits, not abs(rs).
-    let (product, timing_bits) = if unsigned {
-        (u64::from(a) * u64::from(b), a)
+/// LO and HI. Neither a zero divisor nor MIN / -1 traps.
+#[inline(always)]
+pub(super) fn divide<I: Int>(a: I, b: I, unsigned: bool) -> (I, I) {
+    let (quotient, remainder) = a.divide(b, !unsigned);
+    let all = I::constant(u32::MAX);
+    let nothing = if unsigned {
+        all
     } else {
-        let product = i64::from(a as i32) * i64::from(b as i32);
-        (product as u64, if (a as i32) < 0 { !a } else { a })
+        I::select(a.high_bit(), I::constant(1), all)
     };
-    HiLo {
-        hi: (product >> 32) as u32,
-        lo: product as u32,
-        latency: match timing_bits.leading_zeros() {
+    (I::select(b.is_zero(), nothing, quotient), remainder)
+}
+
+/// How long HI and LO take.
+#[derive(Clone, Copy)]
+pub(in crate::cpu) enum Duration {
+    // A zero divisor does not shorten the wait.
+    Divide,
+    Signed,
+    Unsigned,
+}
+
+impl Duration {
+    pub(super) fn multiply(unsigned: bool) -> Self {
+        if unsigned {
+            Self::Unsigned
+        } else {
+            Self::Signed
+        }
+    }
+
+    // Only rs sets the latency. MULT counts redundant sign bits, not abs(rs).
+    #[inline(always)]
+    pub(in crate::cpu) fn cycles(self, source: u32) -> u64 {
+        let bits = match self {
+            Self::Divide => return 37,
+            Self::Signed if (source as i32) < 0 => !source,
+            Self::Signed | Self::Unsigned => source,
+        };
+        match bits.leading_zeros() {
             0..=11 => 14,
             12..=20 => 10,
             _ => 7,
-        },
-    }
-}
-
-pub(super) fn divide(a: u32, b: u32, unsigned: bool) -> HiLo {
-    // Neither a zero divisor nor MIN / -1 traps or shortens the wait.
-    let (lo, hi) = if b == 0 {
-        let quotient = if unsigned || (a as i32) >= 0 {
-            u32::MAX
-        } else {
-            1
-        };
-        (quotient, a)
-    } else if unsigned {
-        (a / b, a % b)
-    } else {
-        let (a, b) = (a as i32, b as i32);
-        (a.wrapping_div(b) as u32, a.wrapping_rem(b) as u32)
-    };
-    HiLo {
-        hi,
-        lo,
-        latency: 37,
+        }
     }
 }

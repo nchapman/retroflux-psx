@@ -1,0 +1,33 @@
+//! A host that we cannot generate code for. Nothing here can be reached,
+//! because no [`Code`] can be made.
+
+use crate::compiler::Runtime;
+use crate::ir::Block;
+
+pub(crate) enum Code {}
+
+pub(crate) struct Emitted {
+    pub entry: u32,
+    pub sites: Vec<(u32, u32)>,
+}
+
+impl Code {
+    pub(crate) fn new(_: u32) -> Option<Self> {
+        None
+    }
+    pub(crate) fn emit(&mut self, _: &Block, _: &crate::Layout, _: u32) -> Option<Emitted> {
+        match *self {}
+    }
+    pub(crate) fn clear(&mut self) {
+        match *self {}
+    }
+    pub(crate) fn link(&mut self, _: u32, _: u32) {
+        match *self {}
+    }
+    pub(crate) fn address(&self, _: u32) -> usize {
+        match *self {}
+    }
+    pub(crate) fn run(&self, _: &mut Runtime, _: usize) -> (u32, u32) {
+        match *self {}
+    }
+}

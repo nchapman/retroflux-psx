@@ -144,6 +144,7 @@ impl System {
         // through the live control path would restart spin-up and raise an IRQ.
         bus.selected = selected;
         bus.devices.cd = cd;
+        self.restart_recompiler();
         Ok(())
     }
 }

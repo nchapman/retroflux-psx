@@ -700,6 +700,7 @@ dependencies = [
  "retroflux-dsp",
  "retroflux-graphics",
  "retroflux-libretro",
+ "retroflux-recompiler",
  "retroflux-recording",
  "retroflux-sdk",
  "retroflux-state",
@@ -721,6 +722,14 @@ dependencies = [
  "retroflux-recording",
  "retroflux-sdk",
  "retroflux-test-host",
+]
+
+[[package]]
+name = "retroflux-recompiler"
+version = "0.2.1"
+dependencies = [
+ "libc",
+ "retroflux-cpu",
 ]
 
 [[package]]

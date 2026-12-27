@@ -192,7 +192,16 @@ impl Cpu {
         (slot.address == pc).then_some(slot.data)
     }
 
-    fn stop_overlap(&mut self) {
+    /// Empty the instruction cache. Generated code does not maintain it, so
+    /// nothing may find old instructions there afterwards.
+    pub(crate) fn forget_cache(&mut self) {
+        for line in &mut self.cache.lines {
+            let tag = line.0[0].address & !15;
+            line.retag(tag, 0);
+        }
+    }
+
+    pub(super) fn stop_overlap(&mut self) {
         *self.active_overlap() = 0;
         self.active = 0;
     }

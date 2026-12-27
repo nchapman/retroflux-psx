@@ -7,7 +7,7 @@ mod discs;
 mod link;
 mod state;
 use crate::bus::{Interrupts, Memory, mask};
-use crate::cpu::{Bus, Cpu};
+use crate::cpu::{Bus, Compiled, Cpu, Recompiler};
 use crate::dma::Dma;
 use crate::frontio::{FrontIo, Socket2};
 use crate::gpu::{Geometry, Settings};
@@ -17,11 +17,14 @@ use crate::media::DiscImage;
 use crate::precision::{Move, Tag, Tracker};
 use crate::timers::Timers;
 use devices::Devices;
+use retroflux_recompiler::CodeMap;
 use std::io;
 
 /// All mutable console state belongs to one instance.
 pub struct System {
     cpu: Cpu,
+    // Derived from RAM. Never part of a state.
+    recompiler: Option<Recompiler>,
     bus: SystemBus,
     // Only standalone run_frame callers retain audio for later inspection.
     // The SDK borrows the SPU batch directly and never allocates this buffer.
@@ -60,6 +63,7 @@ impl System {
         timers.set_vblank(true);
         Self {
             cpu: Cpu::default(),
+            recompiler: None,
             bus: SystemBus {
                 devices: Devices::new(memory),
                 interrupts: Interrupts::default(),
@@ -100,6 +104,29 @@ impl System {
         Ok(system)
     }
 
+    /// Run the CPU as generated code, where the host allows it. That is much
+    /// faster, but it does not time the instruction cache. Returns whether it
+    /// is on. Geometry correction needs the interpreter and turns it off.
+    pub fn recompile(&mut self, on: bool) -> bool {
+        self.recompiler = (on && self.bus.devices.tracker.is_none())
+            .then(Recompiler::new)
+            .flatten();
+        let on = self.recompiler.is_some();
+        self.bus.devices.memory.follow_code(on);
+        self.cpu.forget_cache();
+        on
+    }
+
+    // Guest memory was replaced behind the recompiler's back.
+    fn restart_recompiler(&mut self) {
+        if let (Some(recompiler), Some(map)) =
+            (&mut self.recompiler, self.bus.devices.memory.code_map())
+        {
+            recompiler.clear(map);
+            self.cpu.forget_cache();
+        }
+    }
+
     /// Reset guest hardware without replacing media, RAM mappings or card bytes.
     pub fn reset(&mut self) {
         self.cpu = Cpu::default();
@@ -121,6 +148,7 @@ impl System {
         bus.timers.set_vblank(true);
         bus.dma = Default::default();
         bus.dma_elapsed = 0;
+        self.restart_recompiler();
     }
 
     #[cfg(feature = "diagnostics")]
@@ -267,7 +295,11 @@ impl System {
         if port.bus.dma.cpu_halted(&port.bus.devices) {
             let until_event = port.bus.next_event();
             port.scheduled = until_event;
-            self.cpu.halt_fetch(&mut port, until_event);
+            if self.recompiler.is_some() {
+                self.cpu.stall(until_event);
+            } else {
+                self.cpu.halt_fetch(&mut port, until_event);
+            }
             #[cfg(feature = "profile")]
             crate::profile::add(
                 crate::profile::Counter::SystemDmaHaltCycles,
@@ -289,7 +321,9 @@ impl System {
                     u64::from(port.scheduled),
                 );
                 let deadline = before + u64::from(port.scheduled);
-                if port.scheduled >= 64 {
+                if let Some(recompiler) = &mut self.recompiler {
+                    recompiler.run(&mut self.cpu, &mut port, deadline);
+                } else if port.scheduled >= 64 {
                     let window = crate::cpu::PollWindow {
                         scanlines: port.bus.timers.counts_scanlines(),
                         gpu_status: port.bus.devices.gpu.status_stable_until_event(),
@@ -482,6 +516,18 @@ struct CpuPort<'a, const TRACKED: bool> {
 impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
     fn accessed(&self) -> bool {
         self.accessed
+    }
+}
+
+impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
+    fn ram(&mut self) -> &mut [u8] {
+        self.bus.devices.memory.ram_mut()
+    }
+    fn scratch(&mut self) -> &mut [u8] {
+        self.bus.devices.memory.scratch_mut()
+    }
+    fn code_map(&mut self) -> Option<&mut CodeMap> {
+        self.bus.devices.memory.code_map()
     }
 }
 

@@ -18,7 +18,7 @@ pub(crate) struct PollWindow {
 struct Head {
     pc: u32,
     cycles: u64,
-    gpr: [u32; 32],
+    gpr: [u32; super::SLOTS],
     overlap: [u8; 32],
     active: usize,
     pending: Load,
