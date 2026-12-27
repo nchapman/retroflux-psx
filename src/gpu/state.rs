@@ -180,6 +180,8 @@ impl State for Gpu {
             pixels,
             published,
             enhanced: None,
+            loose: false,
+            scratch: Default::default(),
         };
         Ok(Self {
             pending,
@@ -195,6 +197,7 @@ impl State for Gpu {
             canvas: canvas.into(),
             worker: Worker::default(),
             enhancement: None,
+            loose: false,
         })
     }
 }

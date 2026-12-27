@@ -153,10 +153,13 @@ impl Worker {
     }
 
     /// Record an operation and return its cost, if the canvas is away.
-    pub fn record(&mut self, op: Op, area: i32) -> i32 {
-        let keys = self.keys.as_mut().expect("the canvas is away");
-        op.time(keys);
-        let cost = std::mem::take(&mut keys.cost);
+    /// An estimate replaces working it out.
+    pub fn record(&mut self, op: Op, area: i32, estimate: Option<i32>) -> i32 {
+        let cost = estimate.unwrap_or_else(|| {
+            let keys = self.keys.as_mut().expect("the canvas is away");
+            op.time(keys);
+            std::mem::take(&mut keys.cost)
+        });
         self.push(op, area.max(cost) as usize);
         cost
     }

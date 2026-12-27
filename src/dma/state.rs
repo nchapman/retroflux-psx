@@ -68,12 +68,9 @@ impl Transfer {
         } else {
             self.control & !CHANNEL_MASK == 0
         };
-        // Only the last word or list header may overrun the budget.
-        let max_debt = match index {
-            SPU => 47,
-            OTC | 5 => 0,
-            _ => 14,
-        };
+        // The last packet may overrun the budget, and loose timing runs ahead.
+        // Even so, no packet has more words than this, at 48 clocks each.
+        let max_debt = i64::from(AHEAD) + 48 * 0x1_0000;
         control_ok
             && self.base <= ADDRESS
             && self.cursor <= ADDRESS

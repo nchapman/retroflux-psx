@@ -193,6 +193,7 @@ impl Gpu {
         gpu.enhancement = self.enhancement.take();
         gpu.canvas.enhanced = self.canvas.enhanced.take();
         gpu.worker = std::mem::take(&mut self.worker);
+        gpu.set_loose(self.loose);
         *self = gpu;
         self.rebuild_enhanced();
     }
@@ -338,6 +339,23 @@ impl Gpu {
         ((s.remaining << 16) - s.fraction).div_ceil(CLOCK_RATIO)
     }
 
+    /// No more than the clocks until the vertical blank or the picture can
+    /// change, or line zero latches the mode.
+    pub(crate) fn picture_deadline(&self) -> u32 {
+        let s = &self.scan;
+        let [first, last] = self.display.vertical;
+        let next = [first, last, 256, s.lines]
+            .into_iter()
+            .filter(|&line| line > s.line)
+            .fold(s.lines, u32::min);
+        // Lines vary by a few clocks. Later calls make up for the shortest.
+        const SHORTEST: u32 = 3205 + 200;
+        let blank = if s.hblank { 0 } else { 200 };
+        let clocks = s.remaining + blank + (next - s.line - 1) * SHORTEST;
+        let ticks = (u64::from(clocks) << 16) - u64::from(s.fraction);
+        ticks.div_ceil(u64::from(CLOCK_RATIO)) as u32
+    }
+
     pub(crate) fn elapsed_draw(&self) -> u32 {
         self.scan.draw_elapsed
     }
@@ -354,7 +372,7 @@ impl Gpu {
         if elapsed != 0 {
             self.credit = (self.credit + 2 * elapsed as i32).min(256);
             if !self.fifo.is_empty() {
-                self.issue();
+                self.issue_ready();
             }
         }
     }

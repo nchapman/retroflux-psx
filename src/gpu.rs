@@ -56,6 +56,9 @@ pub struct Gpu {
     // Never part of a save state, and never read back by the console. The
     // picture itself is with the canvas.
     enhancement: Option<Box<Enhancement>>,
+    /// Trade exact timing for speed: run commands as they arrive, and only
+    /// estimate how long they take. A setting, not part of a save state.
+    loose: bool,
 }
 
 impl Default for Gpu {
@@ -74,6 +77,7 @@ impl Default for Gpu {
             data: 0,
             latch: 0,
             enhancement: None,
+            loose: false,
         }
     }
 }
@@ -98,11 +102,21 @@ impl Gpu {
                 if let Some(e) = &mut self.enhancement {
                     e.vertices.push(word);
                 }
-                self.issue();
+                self.issue_ready();
             }
             0x1f80_1814 => self.control(word),
             _ => {}
         }
+    }
+
+    /// See [`Self::loose`]. Not while the canvas is lent.
+    pub(crate) fn set_loose(&mut self, on: bool) {
+        self.loose = on;
+        self.canvas.loose = on;
+    }
+
+    pub(crate) fn loose(&self) -> bool {
+        self.loose
     }
 
     /// Describe the vertex that the next GP0 word is a copy of.
@@ -258,6 +272,10 @@ impl Gpu {
         let Some(&first) = self.fifo.front() else {
             return u32::MAX;
         };
+        if self.loose {
+            // What is left waits for more words, or for a download to end.
+            return u32::MAX;
+        }
         let op = match self.pending {
             Pending::Command => (first >> 24) as u8,
             Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
@@ -268,6 +286,24 @@ impl Gpu {
         }
         let unpaid = (self.credit.unsigned_abs() - 1) / 2;
         unpaid.saturating_sub(self.elapsed_draw())
+    }
+
+    /// Clocks until the drawing so far would be done.
+    pub(crate) fn busy_clocks(&self) -> u32 {
+        let owed = self.credit.min(0).unsigned_abs().div_ceil(2);
+        owed.saturating_sub(self.elapsed_draw())
+    }
+
+    fn issue_ready(&mut self) {
+        self.issue();
+        // Exact timing leaves the next command to the next service.
+        while self.loose && !self.fifo.is_empty() {
+            let before = self.fifo.len();
+            self.issue();
+            if self.fifo.len() == before {
+                break;
+            }
+        }
     }
 
     fn issue(&mut self) {
@@ -286,7 +322,7 @@ impl Gpu {
             Pending::Command => (first >> 24) as u8,
         };
         let timed = Self::needs_credit(op);
-        if timed && self.credit < 0 {
+        if timed && self.credit < 0 && !self.loose {
             return;
         }
         let shaded = usize::from(op & 16 != 0);

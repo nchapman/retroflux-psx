@@ -5,7 +5,7 @@
 //! What a draw costs depends on which cache lines it fetches, but not on what
 //! they hold. [`Keys`] alone therefore times the operations that [`Canvas`]
 //! carries out, by way of the same code.
-use super::draw::{Drawing, Line, Rectangle, Span, Style, Triangle};
+use super::draw::{Drawing, Line, Rectangle, Scratch, Span, Style, Triangle};
 use super::enhanced::{self, Enhanced, Line as Shown, LineSource, Source};
 use super::transfer::{Cursor, address, dimensions, position};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
@@ -64,6 +64,15 @@ impl Op {
         }
     }
 
+    /// Roughly the cost, from the size alone.
+    pub fn estimate(&self) -> i32 {
+        match self {
+            Self::Triangle(t) => t.estimate(),
+            Self::Rectangle(r) => r.estimate(),
+            _ => 0,
+        }
+    }
+
     /// Uploads index `words`.
     #[inline]
     pub fn run(&self, canvas: &mut Canvas, words: &[u32]) {
@@ -74,11 +83,19 @@ impl Op {
             Self::Reset => canvas.cache = Cache::default(),
             Self::Triangle(t) => {
                 canvas.enhance(|e, source| t.enhance(e, source));
-                t.draw(canvas);
+                if canvas.loose {
+                    t.draw_loosely(canvas);
+                } else {
+                    t.draw(canvas);
+                }
             }
             Self::Rectangle(r) => {
                 canvas.enhance(|e, source| r.enhance(e, source));
-                r.draw(canvas);
+                if canvas.loose {
+                    r.draw_loosely(canvas);
+                } else {
+                    r.draw(canvas);
+                }
             }
             Self::Line(line) => {
                 canvas.enhance(|e, source| line.enhance(e, source));
@@ -354,6 +371,10 @@ pub(super) struct Canvas {
     pub published: Vec<u32>,
     /// Another picture, drawn from the same operations.
     pub enhanced: Option<Box<Enhanced>>,
+    /// Read texels straight from VRAM, not through the latches.
+    pub loose: bool,
+    /// For drawing loosely.
+    pub scratch: Scratch,
 }
 
 impl Default for Canvas {
@@ -364,6 +385,8 @@ impl Default for Canvas {
             pixels: vec![0; STRIDE * MAX_ROWS],
             published: Vec::new(),
             enhanced: None,
+            loose: false,
+            scratch: Scratch::default(),
         }
     }
 }

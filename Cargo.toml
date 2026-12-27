@@ -71,8 +71,8 @@ serde_json = "1"
 workspace = true
 
 [workspace.lints.rust]
-# Only src/gpu/enhanced/{gles,vulkan}.rs override this. Without the hardware feature,
-# src/lib.rs forbids overrides.
+# Only src/gpu/enhanced/{gles,vulkan}.rs and src/gpu/draw/loose/neon.rs override
+# this. src/lib.rs forbids overrides in builds that have none of them.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"

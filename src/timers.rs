@@ -164,6 +164,11 @@ impl Timers {
         self.counts_scanlines().then_some(self.channels[1].count)
     }
 
+    /// Whether a counter depends on where each scan line ends.
+    pub(crate) fn follows_lines(&self) -> bool {
+        self.counts_scanlines() || self.channels[0].mode & (GPU_CLOCK | 1) != 0
+    }
+
     pub(crate) fn counts_scanlines(&self) -> bool {
         self.channels[1].mode & GPU_CLOCK != 0
     }

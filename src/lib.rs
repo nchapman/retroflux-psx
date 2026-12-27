@@ -1,5 +1,8 @@
 //! Native SDK adapter for the NTSC-U PlayStation.
-#![cfg_attr(not(feature = "hardware"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(feature = "hardware", target_arch = "aarch64")),
+    forbid(unsafe_code)
+)]
 
 pub mod bus;
 pub mod cd;

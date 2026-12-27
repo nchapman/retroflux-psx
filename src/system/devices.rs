@@ -110,6 +110,12 @@ impl DmaBus for Devices {
     fn gpu_can_write(&self) -> bool {
         self.gpu.dma_ready()
     }
+    fn loose(&self) -> bool {
+        self.gpu.loose()
+    }
+    fn gpu_busy_clocks(&self) -> u32 {
+        self.gpu.busy_clocks()
+    }
     fn gpu_write(&mut self, address: u32, value: u32) {
         if let Some(tracker) = &self.tracker {
             self.gpu.tag(tracker.memory(address & 0x7f_ffff));

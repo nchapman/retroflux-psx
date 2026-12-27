@@ -113,6 +113,7 @@ impl System {
             .flatten();
         let on = self.recompiler.is_some();
         self.bus.devices.memory.follow_code(on);
+        self.bus.devices.gpu.set_loose(on);
         self.cpu.forget_cache();
         on
     }
@@ -293,7 +294,11 @@ impl System {
             result: Ok(()),
         };
         if port.bus.dma.cpu_halted(&port.bus.devices) {
-            let until_event = port.bus.next_event();
+            let until_event = if port.bus.devices.gpu.loose() {
+                port.bus.cpu_window()
+            } else {
+                port.bus.next_event()
+            };
             port.scheduled = until_event;
             if self.recompiler.is_some() {
                 self.cpu.stall(until_event);
@@ -393,6 +398,9 @@ impl SystemBus {
     // and carry handling on a single large increment is order-sensitive.
     fn cpu_window(&self) -> u32 {
         let d = &self.devices;
+        if d.gpu.loose() {
+            return self.loose_window();
+        }
         let quiet = d.gpu.quiet_clocks();
         if quiet >= 128 && (self.dma.idle() || self.dma.waiting_for_gpu(d)) && d.mdec.is_blocked() {
             // Preserve real timer edges, not the periodic service cap. With
@@ -415,6 +423,39 @@ impl SystemBus {
             }
         }
         self.next_event()
+    }
+
+    // Generated code is slow to enter and leave, so only stop it for what a
+    // program could notice. Drawing and transfers have run ahead already.
+    fn loose_window(&self) -> u32 {
+        let d = &self.devices;
+        // The decoder still works in small steps.
+        let window = if d.mdec.is_blocked() {
+            self.dma.quiet_clocks(self.dma_elapsed, d)
+        } else {
+            0
+        };
+        let window = window
+            .min(self.timers.irq_deadline())
+            // A counter must not wrap and reach its target in one step.
+            .min(self.timers.quiet_limit() - 1)
+            .min(self.serial_deadline())
+            .min(if self.timers.follows_lines() {
+                d.gpu.scan_deadline()
+            } else {
+                d.gpu.picture_deadline()
+            })
+            .min(d.cd.next_event().unwrap_or(u32::MAX))
+            .min(if d.spu.irq_enabled() {
+                d.spu.cycles_until_sample()
+            } else {
+                u32::MAX
+            });
+        if window == 0 {
+            self.next_event()
+        } else {
+            window
+        }
     }
 
     fn next_event(&self) -> u32 {
@@ -484,6 +525,11 @@ impl SystemBus {
                 self.timers.set_vblank(d.gpu.vblank());
                 self.interrupts.set(1, d.gpu.vblank());
             }
+        }
+        if d.gpu.loose() {
+            // Whole lines may have passed, and with them that edge.
+            self.timers.set_vblank(d.gpu.vblank());
+            self.interrupts.set(1, d.gpu.vblank());
         }
         if let Some(disc) = self.discs.get_mut(usize::from(self.selected)) {
             d.cd.advance_step(step, disc)?;
@@ -585,7 +631,10 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
                     return self.bus.interrupts.read(address) & mask(width);
                 }
                 0x1f80_1080..=0x1f80_10ff => return self.bus.dma.read(address) & mask(width),
-                0x1f80_1814..=0x1f80_1817 if self.bus.devices.gpu.status_stable_until_event() => {
+                0x1f80_1814..=0x1f80_1817
+                    if self.bus.devices.gpu.status_stable_until_event()
+                        && elapsed < self.bus.devices.gpu.scan_deadline() =>
+                {
                     return self.bus.devices.gpu.read(address) & mask(width);
                 }
                 // Timer reads include an additional cycle before the sample.
