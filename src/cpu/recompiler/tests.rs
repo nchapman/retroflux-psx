@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Generated code against the interpreter, on the same programs.
+use super::record::can_overflow;
 use super::*;
 use crate::cpu::{BatchBus, Bus, SLOTS};
 
@@ -591,7 +592,11 @@ fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
         let mut board = Board::new();
         board.place_handler();
         board.place(PROGRAM, &program);
-        let mut cpu = cpu(&start);
+        let mut cpu = if round % 2 == 0 {
+            cpu(&start)
+        } else {
+            cached(&start)
+        };
         let stops: Vec<u64> = (0..60).map(|_| u64::from(1 + r.below(120))).collect();
         let saved_at = r.below(30) as usize;
         let mut saved = None;
@@ -608,6 +613,13 @@ fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
             go(&mut cpu, &mut board, &mut recompiler, stop, &mut old);
         }
         let (mut cpu, mut board) = saved.expect("saved during the run");
+        // A state holds the cache itself, not our notes on it.
+        cpu.recall_cache(|address| {
+            let at = address as usize & 0x1f_ffff;
+            u32::from_le_bytes(board.ram[at..at + 4].try_into().expect("a word"))
+        });
+        cpu.registers.lines.fill(0);
+        cpu.note_cache();
         let mut recompiler = Recompiler::new().expect("worked before");
         for &stop in &stops[saved_at..] {
             go(&mut cpu, &mut board, &mut recompiler, stop, &mut new);
@@ -770,8 +782,80 @@ fn code_that_shares_a_line_of_the_cache_takes_turns() {
 fn a_miss_ends_the_time_that_a_load_hides() {
     for at in 0..8 {
         let mut program = vec![0x2508_0001; 16];
-        program[at] = 0x8f49_0000; // lw r9,0(r26)
+        program[at] = 0x8f42_0000; // lw r2,0(r26), which can hide the most
         assert_cached_takes_as_long(&program, "load before a miss");
+    }
+}
+
+#[test]
+fn a_flushed_line_is_fetched_again() {
+    let mut program = vec![0x240c_0003]; // li r12,3
+    program.extend([0x2508_0001; 11]);
+    let control = |bits: u32| [0x3409_0000 | bits, 0xad69_0130]; // li r9,bits; sw r9,0x130(r11)
+    program.push(0x3c0b_fffe); // lui r11,0xfffe
+    program.extend(control(0x804));
+    program.extend([0x3c0a_4001, 0x408a_6000, 0, 0]); // isolate
+    program.extend([0x3c0d_8001, 0xada0_0010, 0xada0_0020]); // sw r0 to two lines
+    program.extend([0x3c0a_4000, 0x408a_6000, 0, 0]);
+    program.extend(control(0x800));
+    let back = 0xffff - program.len() as u32;
+    program.extend([0x258c_ffff, 0x1580_0000 | back, 0]); // to the second instruction
+    assert_cached_takes_as_long(&program, "flushed");
+}
+
+#[test]
+fn misses_during_a_wait_do_not_make_it_longer() {
+    let start = [&bases()[..], &[(10, 100), (9, 7)]].concat();
+    for (first, last) in [(0x0149_001a, 0x0000_5812), (0x4a00_003f, 0x4808_7000)] {
+        for between in 0..12 {
+            // div, then mflo, and NCCT, then mfc2.
+            let mut program = vec![first];
+            program.extend(vec![0; between]);
+            program.push(last);
+            assert_takes_as_long_from(&program, &cached(&start), "wait over a miss");
+        }
+        // The block cannot know how long a load from each of these takes.
+        for base in 26..29 {
+            let load = 0x8c02_0000 | base << 21; // lw r2
+            let program = [first, load, 0, 0, last];
+            assert_takes_as_long_from(&program, &cpu(&start), "wait over a load");
+        }
+        // The second wait starts later because of the first.
+        let both = [0x0149_001a, 0, 0, 0, 0x4a00_003f, 0x0000_5812, 0x4808_7000];
+        assert_takes_as_long_from(&both, &cached(&start), "two waits");
+    }
+}
+
+#[test]
+fn turning_the_cache_off_counts_from_the_next_block() {
+    // The last fifty times around the loop turn it off.
+    let mut program = vec![
+        0x3c08_fffe, // lui   r8,0xfffe
+        0x3508_0130, // ori   r8,r8,0x130
+        0x240a_0100, // li    r10,256
+        0x2949_0032, // slti  r9,r10,50
+        0x3929_0001, // xori  r9,r9,1
+        0x0009_4ac0, // sll   r9,r9,11
+        0xad09_0000, // sw    r9,0(r8)
+        0x254a_ffff, // addiu r10,r10,-1
+        0x1540_fffa, // bne   r10,r0,slti
+        0,
+    ];
+    program.extend(LOOP);
+    for saved_at in (1300..1480).step_by(3) {
+        let run = |fresh: bool| {
+            let mut board = Board::new();
+            board.place(PROGRAM, &program);
+            let mut cpu = cached(&[]);
+            let mut recompiler = Recompiler::new()?;
+            recompiler.run(&mut cpu, &mut board, saved_at);
+            if fresh {
+                recompiler = Recompiler::new()?;
+            }
+            recompiler.run(&mut cpu, &mut board, saved_at + 400);
+            Some((cpu.cycles, cpu.registers.gpr[10]))
+        };
+        assert_eq!(run(false), run(true), "saved at {saved_at}");
     }
 }
 
@@ -804,4 +888,42 @@ fn the_target_of_a_computed_jump_sees_a_load_in_the_slot_land_late() {
     let mut start = bases().to_vec();
     start.push((25, 0xa000_0000 + PROGRAM + 16));
     compare(&program, &cpu(&start), "load before a computed target");
+}
+
+#[test]
+fn random_programs_take_as_long() {
+    let mut r = Random(0x1234_5678_9abc_def1);
+    for from_cache in [false, true] {
+        let mut exact = 0;
+        for _ in 0..300 {
+            let mut start: Vec<(usize, u32)> = bases().into();
+            start.extend((1..12).map(|reg| (reg, r.next() & 0xffff)));
+            let length = 1 + r.below(40);
+            // Without what the interpreter may have to run.
+            let refused = |word: &u32| matches!(word >> 26, 34 | 38 | 42 | 46);
+            let mut program: Vec<u32> = (0..length)
+                .map(|_| instruction(&mut r))
+                .filter(|word| !can_overflow(*word) && !refused(word))
+                .collect();
+            program.extend([0, 0x1000_0001, 0]);
+            program.extend(LOOP);
+            let start = if from_cache {
+                cached(&start)
+            } else {
+                cpu(&start)
+            };
+            let expected = interpret(&program, &start).cycles;
+            let Some(actual) = recompile(&program, &start) else {
+                return;
+            };
+            let off = actual.cycles.abs_diff(expected);
+            // See the list of differences for the second.
+            assert!(
+                off <= if from_cache { 16 } else { 0 },
+                "{off}: {program:x?}"
+            );
+            exact += u32::from(off == 0);
+        }
+        assert!(exact > 220, "only {exact} exact");
+    }
 }

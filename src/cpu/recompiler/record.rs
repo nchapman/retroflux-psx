@@ -41,19 +41,20 @@ struct State<'b> {
     active: usize,
     // Cycles since the block began.
     cost: u32,
-    product: Product,
-    // Unknown until the block has waited for it.
-    geometry_done: Option<u32>,
+    // HI and LO, and the geometry unit.
+    product: Done,
+    command: Done,
     // The last line fetched since a load began to hide time.
     fetched: Option<Fetch>,
 }
 
-/// When HI and LO are done.
+/// When something that runs on its own is done.
 #[derive(Clone, Copy)]
-enum Product {
+enum Done {
     // It started before the block.
     Unknown,
-    // Only the generated code will know how long the operand takes.
+    // Only the generated code will know, for it depends on an operand, or on
+    // how long something else took since the start.
     Around(u32),
     At(u32),
 }
@@ -131,8 +132,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
                 origin: [0; 32],
                 active: 0,
                 cost: 0,
-                product: Product::Unknown,
-                geometry_done: None,
+                product: Done::Unknown,
+                command: Done::Unknown,
                 fetched: None,
             },
         }
@@ -273,6 +274,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             let place = Place::of(self.pc);
             let (word, cycles) = (place.word as u8, place.cycles() as u8);
             let fetch = self.builder.fetch(place.line, place.tag, word, cycles);
+            self.lose_track();
             self.state.fetched = Some(fetch);
         }
         let overlap = &mut self.state.overlap[self.state.active];
@@ -284,6 +286,35 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             self.hidden.extend((origin != 0).then_some(origin));
             self.exposed.extend(self.state.fetched);
         }
+    }
+
+    // Something takes a time that only the generated code will know. Whatever
+    // still runs by then has less left than it seems.
+    fn lose_track(&mut self) {
+        let now = self.state.cost;
+        for done in [&mut self.state.product, &mut self.state.command] {
+            if let Done::At(cycle) = *done
+                && cycle > now
+            {
+                *done = Done::Around(cycle);
+            }
+        }
+    }
+
+    // Returns how long that takes, as far as the block can know. Only if the
+    // answer is certain does the block have to charge for it.
+    fn wait(&mut self, done: Done, task: Task) -> (u32, bool) {
+        let left = |cycle: u32| cycle.saturating_sub(self.state.cost);
+        let (stall, is_certain) = match done {
+            Done::Unknown => (0, false),
+            Done::Around(cycle) => (left(cycle), false),
+            Done::At(cycle) => (left(cycle), true),
+        };
+        if !is_certain {
+            self.lose_track();
+            self.call(task, Sym::Imm(0));
+        }
+        (stall, is_certain)
     }
 
     fn stop_overlap(&mut self) {
@@ -385,6 +416,9 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         retry: Option<Retry>,
     ) -> Sym<'b> {
         self.stop_overlap();
+        if !target.known || target.region.is_none() {
+            self.lose_track();
+        }
         let latency = if coprocessor { LOAD_COP } else { LOAD };
         let ram = latency + if consecutive { 0 } else { FIRST };
         let is_scratch = target.known && target.region == Some(SCRATCH);
@@ -446,14 +480,9 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
 
     // Returns how long that took, as far as the block can know.
     fn wait_geometry(&mut self) -> u8 {
-        let Some(done) = self.state.geometry_done else {
-            // A command from before the block could still be running.
-            self.call(Task::WaitGeometry, Sym::Imm(0));
-            self.state.geometry_done = Some(self.state.cost);
-            return 0;
-        };
-        let stall = done.saturating_sub(self.state.cost);
-        self.state.cost += stall;
+        let (stall, is_certain) = self.wait(self.state.command, Task::WaitGeometry);
+        self.state.cost += if is_certain { stall } else { 0 };
+        self.state.command = Done::At(self.state.cost);
         stall as u8
     }
 
@@ -605,28 +634,19 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let cycles = duration.cycles(source.known().unwrap_or(0x1000)) as u32;
         let done = self.state.cost + cycles;
         self.state.product = match (duration, source.known()) {
-            (Duration::Divide, _) | (_, Some(_)) => Product::At(done),
-            _ => Product::Around(done),
+            (Duration::Divide, _) | (_, Some(_)) => Done::At(done),
+            _ => Done::Around(done),
         };
     }
 
     fn wait_product(&mut self) {
-        let now = self.state.cost;
-        let (done, is_known) = match self.state.product {
-            Product::Unknown => (now, false),
-            Product::Around(done) => (done, false),
-            Product::At(done) => (done, true),
-        };
-        let stall = done.saturating_sub(now);
-        if !is_known {
-            self.call(Task::WaitProduct, Sym::Imm(0));
-        }
+        let (stall, is_certain) = self.wait(self.state.product, Task::WaitProduct);
         if stall != 1 {
             let overlap = &mut self.state.overlap[self.state.active];
             *overlap = overlap.saturating_sub(stall as u8);
-            self.state.cost += if is_known { stall } else { 0 };
+            self.state.cost += if is_certain { stall } else { 0 };
         }
-        self.state.product = Product::At(self.state.cost);
+        self.state.product = Done::At(self.state.cost);
     }
 
     fn load_memory(&mut self, mem: Mem, access: Lane) -> Step<'b> {
@@ -757,12 +777,14 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let (rt, register) = ((word >> 16 & 31) as usize, (word >> 11 & 31) as usize);
         if word >> 25 & 1 != 0 {
             self.commit();
-            // The first in a block waits as it runs.
-            if self.state.geometry_done.is_some() {
+            // The command itself waits, if we cannot tell how long.
+            if let Done::At(_) = self.state.command {
                 self.wait_geometry();
+            } else {
+                self.lose_track();
             }
             self.command(word);
-            self.state.geometry_done = Some(self.state.cost + Gte::duration(word) as u32);
+            self.state.command = Done::At(self.state.cost + Gte::duration(word) as u32);
             return Step::Next;
         }
         match word >> 21 & 31 {
@@ -858,7 +880,7 @@ fn ram_word(address: u32) -> Option<u32> {
 }
 
 // ADDI, ADD and SUB.
-fn can_overflow(word: u32) -> bool {
+pub(super) fn can_overflow(word: u32) -> bool {
     word >> 26 == 8 || word >> 26 == 0 && matches!(word & 63, 32 | 34)
 }
 

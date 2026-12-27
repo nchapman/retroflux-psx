@@ -5,6 +5,10 @@
 //! recording, so they cost nothing later. What differs from the interpreter:
 //!
 //! - The time that a load hides ends with the block.
+//! - Where that time spans a miss in the instruction cache, it can be a few
+//!   cycles off: after a load from the scratchpad, if the block is left before
+//!   the end of it, or if the line after that one is there.
+//! - Turning the instruction cache off counts from the next block.
 //! - The instruction cache only takes time. A program that overwrites itself
 //!   runs what it wrote, even where the console still has the old code cached.
 //!
@@ -155,8 +159,10 @@ impl<B: Compiled> Machine for Session<'_, B> {
     fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) {
         self.cpu.cycles = clock.now();
         let address = address & !(width - 1);
+        let cached = self.cpu.cache_enabled();
         self.cpu.write_data(self.bus, address, width, value);
-        if self.bus.accessed() {
+        // Every block after this one takes as long as fetches do now.
+        if self.bus.accessed() || self.cpu.cache_enabled() != cached {
             clock.stop();
         }
     }

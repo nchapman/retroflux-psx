@@ -1110,6 +1110,84 @@ mod tests {
         assert!(loose.2 < 40, "stopped {} times", loose.2);
     }
 
+    // Counts at 0x100 how often it went around, from the instruction cache.
+    fn cached_loop() -> System {
+        let program = [
+            0x3c01_fffe, // lui r1,0xfffe
+            0x3402_0804, // li  r2,0x804
+            0xac22_0130, // sw  r2,0x130(r1) (cache on)
+            0x3c03_8000, // lui r3,0x8000
+            0x3463_1000, // ori r3,r3,0x1000
+            0x0060_0008, // jr  r3
+            0,
+        ];
+        let mut machine = System::from_memory(Memory::with_program(&program));
+        let body = [0x2508_0001, 0xac08_0100] // addiu r8,r8,1; sw r8,0x100(zero)
+            .into_iter()
+            .chain([0x2529_0001; 80])
+            .chain([0x0800_0400, 0]); // j 0x1000
+        for (at, word) in (0x1000..).step_by(4).zip(body) {
+            machine.bus.devices.memory.write(at, 4, word);
+        }
+        machine
+    }
+
+    #[test]
+    fn a_saved_state_keeps_what_the_instruction_cache_holds() {
+        let count = |machine: &System| machine.bus.devices.memory.read(0x100, 4);
+        let mut machine = cached_loop();
+        if !machine.recompile(true) {
+            return;
+        }
+        while count(&machine) < 5 {
+            machine.execute(true).unwrap();
+        }
+        let mut state = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut state).unwrap();
+        let loaded = |recompile| {
+            let mut machine = cached_loop();
+            machine.recompile(recompile);
+            machine.unserialize(&state).unwrap();
+            machine
+        };
+
+        // In the same mode, nothing at all may differ.
+        let go_on = |machine: &mut System| {
+            for _ in 0..20 {
+                machine.execute(true).unwrap();
+            }
+            (machine.cpu.cycles(), machine.cpu.pc(), count(machine))
+        };
+        let mut other = loaded(true);
+        assert_eq!(go_on(&mut machine), go_on(&mut other));
+
+        // Once around takes the interpreter as long as when it had run all
+        // along, whether the state or the mode changed.
+        machine.recompile(false);
+        let mut always = cached_loop();
+        while count(&always) < 5 {
+            always.step().unwrap();
+        }
+        let around = |machine: &mut System| {
+            let at = |machine: &mut System| {
+                let before = count(machine);
+                while count(machine) == before {
+                    machine.step().unwrap();
+                }
+                machine.cpu.cycles()
+            };
+            let start = machine.cpu.cycles();
+            let (first, second) = (at(machine), at(machine));
+            (first - start, second - first)
+        };
+        let (_, usual) = around(&mut always);
+        for mut machine in [loaded(false), machine] {
+            let (first, second) = around(&mut machine);
+            assert!(first <= usual + 2, "{first} cycles, usually {usual}");
+            assert_eq!(second, usual);
+        }
+    }
+
     #[test]
     fn disconnected_link_retains_control_and_shifts_without_a_peer() {
         let mut machine = System::from_memory(Memory::with_program(&[]));
