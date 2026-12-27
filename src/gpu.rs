@@ -63,6 +63,11 @@ pub struct Gpu {
     palette: Option<Clut>,
 }
 
+/// The most that drawing can owe: at most one primitive issues on positive
+/// credit, for two clocks per pixel plus a four-clock texture miss and
+/// setup/palette costs.
+const MAX_COST: i32 = 6 * 1024 * 512 + 1024;
+
 const LONGEST_COMMAND: usize = 9;
 
 fn ends_polyline(word: u32) -> bool {
@@ -304,6 +309,14 @@ impl Gpu {
         owed.saturating_sub(self.elapsed_draw())
     }
 
+    /// Commands do not wait with loose timing, so what they owe adds up. Stay
+    /// within what a state may hold.
+    fn limit_debt(&mut self) {
+        if self.loose {
+            self.credit = self.credit.max(-MAX_COST);
+        }
+    }
+
     fn issue_ready(&mut self) {
         self.issue();
         // Exact timing leaves the next command to the next service.
@@ -342,6 +355,7 @@ impl Gpu {
             *dst = word;
         }
         self.execute(op, &packet);
+        self.limit_debt();
     }
 
     /// Run whole commands from many GP0 words at once. Any other timing than
@@ -364,6 +378,7 @@ impl Gpu {
                             let mut packet = [0; LONGEST_COMMAND];
                             packet[..len].copy_from_slice(command);
                             self.execute(op, &packet);
+                            self.limit_debt();
                             words = rest;
                             continue;
                         }

@@ -261,3 +261,29 @@ impl State for Envelope {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resting_is_the_same_as_clocking_a_released_voice() {
+        // The exponential bit changes nothing at level zero, but goes along.
+        for high in 0..64 {
+            for start in (0..0x8000).step_by(0x123).chain([1, 0x7fff]) {
+                let mut stepped = Envelope::default();
+                stepped.stop();
+                stepped.divider.0 = start;
+                let begun = stepped.clone();
+                for count in 0..=600 {
+                    let mut rested = begun.clone();
+                    rested.rest(high, count);
+                    let context = (high, start, count);
+                    assert_eq!(rested.divider.0, stepped.divider.0, "{context:?}");
+                    assert_eq!(rested.level, stepped.level, "{context:?}");
+                    stepped.clock_released(high);
+                }
+            }
+        }
+    }
+}

@@ -1047,6 +1047,24 @@ fn loose_commands_do_the_same_in_a_run_as_word_by_word() {
 }
 
 #[test]
+fn a_loose_state_loads_however_much_drawing_is_owed() {
+    let mut gpu = Gpu::default();
+    gpu.set_loose(true);
+    // Copy all of VRAM, again and again.
+    let copies = [0x8000_0000, 0, 0, 0].repeat(5);
+
+    gpu.write_loosely(&copies);
+    let at_once = snapshot(&gpu);
+    for &word in &copies {
+        gpu.write(0x1f80_1810, word);
+    }
+
+    for bytes in [at_once, snapshot(&gpu)] {
+        assert!(retroflux_state::decode::<Gpu>(&bytes).is_ok());
+    }
+}
+
+#[test]
 fn a_loose_picture_is_the_same_without_a_copy() {
     let mut copied = Gpu::default();
     // 320 pixels, the lower half in another colour.

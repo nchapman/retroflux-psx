@@ -1,6 +1,6 @@
 //! Fixed-width continuation records. The enclosing machine versions the layout.
 use super::canvas::Cache;
-use super::{Canvas, Display, Drawing, Gpu, Pending, Scan, Vertex, Worker};
+use super::{Canvas, Display, Drawing, Gpu, MAX_COST, Pending, Scan, Vertex, Worker};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const FIFO_WORDS: usize = 16 + 3;
@@ -150,9 +150,6 @@ impl State for Gpu {
         let offset = r.position();
         let credit = r.read()?;
         let dma = r.read()?;
-        // At most one primitive can issue on positive credit: two clocks per
-        // pixel plus a four-clock texture miss and setup/palette costs.
-        const MAX_COST: i32 = 6 * 1024 * 512 + 1024;
         if !(-MAX_COST..=256).contains(&credit) || dma > 3 {
             return Err(Error::new(
                 offset,
