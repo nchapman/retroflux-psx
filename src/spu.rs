@@ -7,6 +7,7 @@
 //! Poll [`Spu::irq_asserted`] after accesses and sample edges; SPUSTAT is delayed.
 //! Draining output does not disturb the sample clock, capture rings or filters.
 
+mod block;
 mod envelope;
 mod gaussian;
 mod reverb;
@@ -16,6 +17,7 @@ mod tests;
 mod voice;
 
 use crate::saturate_pcm as sat;
+use block::Waiting;
 use envelope::Sweep;
 use retroflux_dsp::StereoQueue;
 use reverb::Reverb;
@@ -100,6 +102,7 @@ pub struct Spu {
     noise: Noise,
     reverb: Reverb,
     elapsed: u32,
+    waiting: Waiting,
     output: StereoQueue<MAX_PENDING>,
 }
 
@@ -111,6 +114,7 @@ impl Spu {
 
     /// Read a halfword at a physical address. Reading the data port advances it.
     pub fn read(&mut self, address: u32) -> u16 {
+        self.settle();
         let offset = address as usize & 0x3fe;
         match offset {
             0..0x180 => self.voices[offset / 16].read(offset % 16 / 2),
@@ -128,6 +132,7 @@ impl Spu {
     /// Write a physical register. Key strobes take effect after the next mix;
     /// at stock CPU speed the last write to each half wins.
     pub fn write(&mut self, address: u32, value: u16) {
+        self.settle();
         let offset = address as usize & 0x3fe;
         match offset {
             0..0x180 => self.voices[offset / 16].write(offset % 16 / 2, value),
@@ -186,12 +191,14 @@ impl Spu {
 
     /// DMA channel 4, low halfword first. The port is always ready.
     pub fn dma_write(&mut self, value: u32) {
+        self.settle();
         self.write_data(value as u16);
         self.write_data((value >> 16) as u16);
     }
 
     /// DMA channel 4 read, sharing the CPU data-port cursor.
     pub fn dma_read(&mut self) -> u32 {
+        self.settle();
         let low = u32::from(self.read_data());
         low | (u32::from(self.read_data()) << 16)
     }
@@ -215,7 +222,7 @@ impl Spu {
         while cycles >= self.cycles_until_sample() {
             cycles -= self.cycles_until_sample();
             self.elapsed = 0;
-            self.mix(cd());
+            self.queue(cd());
         }
         self.elapsed += cycles;
     }
@@ -223,12 +230,14 @@ impl Spu {
     /// Drain completed stereo frames in chronological order. Drain once per
     /// video frame; only the first 4096 pairs between drains are retained.
     pub fn drain_samples(&mut self) -> impl Iterator<Item = [i16; 2]> + '_ {
+        self.settle();
         self.output.drain(self.output.len())
     }
 
     /// Submit all pending pairs in order as one borrowed batch, even if empty.
     /// A failed submission consumes the batch too.
     pub fn drain_batch<T>(&mut self, write: impl FnOnce(&[[i16; 2]]) -> T) -> T {
+        self.settle();
         self.output.drain_batch(write)
     }
 
@@ -273,15 +282,19 @@ impl Spu {
             control & 128 != 0,
             self.global[2] | self.global[3] != 0,
         );
-        let mut pair = [0; 2];
-        for ch in 0..2 {
-            dry[ch] += (i32::from(echo[ch]) * i32::from(self.global[2 + ch] as i16)) >> 15;
-            let out = sat(self.master[ch].apply(i32::from(sat(dry[ch])), self.global[ch]));
-            pair[ch] = ((i32::from(out) * 3 + 2) >> 2) as i16;
-        }
+        let pair = std::array::from_fn(|ch| {
+            let echo = (i32::from(echo[ch]) * i32::from(self.global[2 + ch] as i16)) >> 15;
+            self.finish(ch, dry[ch] + echo)
+        });
         // The machine drains once per frame. Keep clocking hardware even if a
         // standalone caller fails to drain before the snapshot buffer fills.
         self.output.try_push(pair);
+    }
+
+    // Master volume and headroom.
+    fn finish(&mut self, ch: usize, sample: i32) -> i16 {
+        let out = sat(self.master[ch].apply(i32::from(sat(sample)), self.global[ch]));
+        ((i32::from(out) * 3 + 2) >> 2) as i16
     }
 
     fn mix_voices(&mut self, control: u16) -> ([i32; 2], [i32; 2]) {

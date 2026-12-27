@@ -6,16 +6,16 @@ use super::{
 };
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Voice {
     regs: [u16; 6],
     pub volume: [Sweep; 2],
     envelope: Envelope,
     sustain_threshold: u16,
-    loop_address: usize,
+    pub loop_address: usize,
     manual_loop: bool,
-    address: usize,
-    header: u16,
+    pub address: usize,
+    pub header: u16,
     history: [i32; 2],
     decoded: [i16; 32],
     read_pos: usize,
@@ -131,17 +131,18 @@ impl Voice {
         end
     }
 
+    /// Released, with nothing left that sweeps. Only a key strobe ends that.
+    pub fn is_resting(&self) -> bool {
+        self.delay == 0 && (self.regs[0] | self.regs[1]) & 0x8000 == 0 && self.envelope.released()
+    }
+
     // Called after decoder/IRQ processing, with no key-on. Key-off and
     // disabling the SPU both leave a fully released envelope unchanged.
     pub fn advance_released(&mut self, modulation: i32) -> bool {
-        if self.delay != 0
-            || (self.regs[0] | self.regs[1]) & 0x8000 != 0
-            || !self.envelope.clock_released(self.regs[5])
-        {
+        if !self.is_resting() || !self.envelope.clock_released(self.regs[5]) {
             return false;
         }
-        self.volume[0].current = self.regs[0] << 1;
-        self.volume[1].current = self.regs[1] << 1;
+        self.settle_volume();
         self.advance_pitch(modulation);
         true
     }
@@ -170,6 +171,48 @@ impl Voice {
         self.phase &= 0xfff;
         self.read_pos = (self.read_pos + used) & 31;
         self.available -= used;
+    }
+
+    // Unmodulated.
+    fn pitch_step(&self) -> usize {
+        usize::from(self.regs[2]).min(0x3fff)
+    }
+
+    /// How long it can go on without [`Self::decode`], from the sample that it
+    /// just decoded for. At least 1.
+    pub fn samples_before_decoding(&self) -> usize {
+        let step = self.pitch_step();
+        let Some(spare) = self.available.checked_sub(10).filter(|&spare| spare != 0) else {
+            return 1;
+        };
+        if step == 0 {
+            return usize::MAX;
+        }
+        ((spare << 12) - self.phase).div_ceil(step)
+    }
+
+    /// Move on by `count` samples, no more than the above.
+    pub fn skip(&mut self, count: usize) {
+        self.phase += count * self.pitch_step();
+        let used = self.phase >> 12;
+        self.phase &= 0xfff;
+        self.read_pos = (self.read_pos + used) & 31;
+        self.available -= used;
+    }
+
+    /// The rest of what `count` of [`Self::advance_released`] do.
+    pub fn rest(&mut self, count: usize) {
+        if count != 0 {
+            self.settle_volume();
+            self.envelope.rest(self.regs[5], count);
+        }
+    }
+
+    // Without sweeps.
+    fn settle_volume(&mut self) {
+        for (volume, control) in self.volume.iter_mut().zip(self.regs) {
+            volume.current = control << 1;
+        }
     }
 
     pub fn advance(&mut self, modulation: i32, on: bool, off: bool, enabled: bool) {

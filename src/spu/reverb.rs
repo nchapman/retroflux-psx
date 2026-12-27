@@ -24,6 +24,24 @@ impl Reverb {
         self.cursor = base;
     }
 
+    /// Where the lowest address that this can write is. Past the end of RAM
+    /// if it writes nothing.
+    pub fn first_write(&self, enabled: bool) -> usize {
+        if !enabled {
+            return RAM_MASK + 1;
+        }
+        let furthest = [10, 11, 18, 19, 26, 27, 28, 29]
+            .map(|r| usize::from(self.regs[r]) * 4)
+            .into_iter()
+            .fold(0, usize::max);
+        // An address beyond the end wraps to the base, but only once.
+        if furthest <= RAM_MASK + 1 - self.base {
+            self.base
+        } else {
+            0
+        }
+    }
+
     fn address(&self, offset: u16, previous: bool) -> usize {
         let relative = (usize::from(offset) * 4).wrapping_sub(usize::from(previous)) & RAM_MASK;
         let address = self.cursor + relative;

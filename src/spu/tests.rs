@@ -130,6 +130,7 @@ fn released_loop_preserves_pitch_volume_and_divider_state() {
     s.advance(22 * TICK);
     s.write(BASE + 0x18c, 1);
     s.advance(2 * TICK);
+    s.settle();
     let mut expected = vec![0; super::Voice::SIZE];
     let mut actual = expected.clone();
     for high in 0..64 {
@@ -273,6 +274,7 @@ fn muted_reverb_keeps_history_for_the_first_unmuted_sample() {
     }
     for s in [&mut audible, &mut muted] {
         s.advance_with_cd(71 * TICK, || [12000, -8000]);
+        s.settle();
     }
     assert_ne!(audible.output, muted.output);
     audible.output.clear();
@@ -468,4 +470,91 @@ fn dry_mix_saturates_before_master_gain_and_headroom() {
     // Negating MIN clips to MAX before the second negation.
     s.advance_with_cd(TICK, || [i16::MIN, i16::MAX]);
     assert_eq!(s.drain_samples().next(), Some([-24575, 24575]));
+}
+
+// A machine in the middle of something: every register, key and voice random,
+// but mostly in ranges that games use.
+fn busy(seed: &mut u64) -> Spu {
+    let mut next = |n: u32| {
+        *seed = seed
+            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+            .wrapping_add(0x1405_7b7e_f767_814f);
+        (*seed >> 33) as u32 % n
+    };
+    let mut s = Spu::default();
+    for word in s.ram.words.iter_mut() {
+        // Few flags, so that some voices run into an end and others do not.
+        *word = next(0x1_0000) as u16;
+        if next(3) != 0 {
+            *word &= 0xf0ff;
+        }
+    }
+    let wild = next(4) == 0;
+    let mut value = |address: u32| {
+        let any = next(0x1_0000) as u16;
+        match address {
+            0..0x180 => match address & 15 {
+                0 | 2 if next(4) != 0 => any & 0x7fff,
+                4 => any & 0x1fff,
+                14 if next(4) == 0 => 1,
+                6 | 14 if !wild => 0x200 + next(0x4000) as u16,
+                8 if next(2) == 0 => any & 0x00ff,
+                10 if next(2) == 0 => any & 0x1fc0,
+                _ => any,
+            },
+            0x1a2 if !wild => 0xe000,
+            0x1a8 | 0x1a6 | 0x1a4 => 0,
+            0x190 | 0x192 | 0x194 | 0x196 if next(2) == 0 => 0,
+            0x1aa => any & 0x3fbf | 0xc000,
+            0x1c0..0x200 if !wild => any & 0x1fff,
+            _ => any,
+        }
+    };
+    for address in (0..0x200).step_by(2) {
+        s.write(BASE + address, value(address));
+    }
+    s
+}
+
+#[test]
+fn a_block_sounds_like_its_samples() {
+    let mut seed = 7;
+    let mut blocks = 0;
+    for round in 0..150 {
+        let mut together = busy(&mut seed);
+        let mut apart = together.clone();
+        for step in 0..60 {
+            let count = 1 + (round * 7 + step * 13) % 47;
+            let input = |i: u32| [(i * 977 + step) as i16, (i * 3331) as i16];
+            let mut i = 0;
+            together.advance_with_cd(count * TICK, || {
+                i += 1;
+                input(i)
+            });
+            for i in 1..=count {
+                apart.mix(input(i));
+            }
+            blocks += u32::from(!together.is_settled());
+            // Release, restart or change a voice now and then.
+            let voice = (step * 5 + round) % 24;
+            let (address, value) = match step % 7 {
+                1 => (0x18c, 1 << (voice & 15)),
+                3 => (0x188, 1 << (voice & 15)),
+                5 => (voice * 16 + 2 * (step % 3), 0x1abc),
+                _ => continue,
+            };
+            together.write(BASE + address, value as u16);
+            apart.write(BASE + address, value as u16);
+        }
+        together.settle();
+        for (i, (a, b)) in together.voices.iter().zip(&apart.voices).enumerate() {
+            assert_eq!(
+                format!("{a:?}"),
+                format!("{b:?}"),
+                "voice {i} in round {round}"
+            );
+        }
+        assert!(snapshot(&together) == snapshot(&apart), "round {round}");
+    }
+    assert!(blocks > 1000);
 }

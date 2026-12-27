@@ -1,7 +1,7 @@
 //! The ADSR and volume sweep units share the same rate generator.
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Divider(u32);
 
 impl Divider {
@@ -43,7 +43,7 @@ impl Divider {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Sweep {
     pub current: u16,
     divider: Divider,
@@ -59,6 +59,25 @@ impl Sweep {
             self.clock(control);
         }
         out
+    }
+
+    /// [`Self::apply`] to each of `input`.
+    pub fn apply_all(&mut self, input: &[i32], control: u16, out: &mut [i32]) {
+        let Some((&first, rest)) = input.split_first() else {
+            return;
+        };
+        out[0] = self.apply(first, control);
+        let out = &mut out[1..];
+        if control & 0x8000 == 0 {
+            let volume = i32::from(self.current as i16);
+            for (out, input) in out.iter_mut().zip(rest) {
+                *out = (input * volume) >> 15;
+            }
+        } else {
+            for (out, &input) in out.iter_mut().zip(rest) {
+                *out = self.apply(input, control);
+            }
+        }
     }
 
     fn clock(&mut self, control: u16) {
@@ -91,7 +110,7 @@ impl Sweep {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Phase {
     #[default]
     Attack = 0,
@@ -100,7 +119,7 @@ enum Phase {
     Release = 3,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Envelope {
     phase: Phase,
     pub level: u16,
@@ -121,6 +140,21 @@ impl Envelope {
         self.divider
             .clock((high & 31) * 4, 124, high & 32 != 0, true, true, 0);
         true
+    }
+
+    /// [`Self::clock_released`] `count` times, while [`Self::released`].
+    pub fn rest(&mut self, high: u16, count: usize) {
+        let rate = u32::from(high & 31) * 4;
+        let step = (0x8000 >> (rate.saturating_sub(0x2c) / 4)).max(u32::from(rate < 124));
+        let divider = &mut self.divider.0;
+        let count = count as u32;
+        // It starts again from zero, whatever it is beyond the limit.
+        let first = (0x8000 - *divider).div_ceil(step.max(1));
+        if step == 0 || count < first {
+            *divider += count * step;
+        } else {
+            *divider = (count - first) % 0x8000_u32.div_ceil(step) * step;
+        }
     }
 
     pub fn stop(&mut self) {
