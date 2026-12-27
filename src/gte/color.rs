@@ -41,16 +41,10 @@ impl Gte {
         self.push_color();
     }
 
-    pub(super) fn lighting(&mut self, mode: Mode, op: u32) -> u64 {
-        let (count, cycles) = match op {
-            0x13 => (1, 19), // NCDS
-            0x14 => (1, 13), // CDP
-            0x16 => (3, 44), // NCDT
-            0x1b => (1, 17), // NCCS
-            0x1c => (1, 11), // CC
-            0x1e => (1, 14), // NCS
-            0x20 => (3, 30), // NCT
-            _ => (3, 39),    // NCCT
+    pub(super) fn lighting(&mut self, mode: Mode, op: u32) {
+        let count = match op {
+            0x13 | 0x14 | 0x1b | 0x1c | 0x1e => 1, // NCDS, CDP, NCCS, CC, NCS
+            _ => 3,                                // NCDT, NCT, NCCT
         };
         for vector in 0..count {
             if !matches!(op, 0x14 | 0x1c) {
@@ -66,7 +60,6 @@ impl Gte {
                 self.push_color();
             }
         }
-        cycles
     }
 
     pub(super) fn general_product(&mut self, mode: Mode, accumulate: bool) {

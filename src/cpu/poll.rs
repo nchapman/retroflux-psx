@@ -98,7 +98,7 @@ impl Cpu {
         // The link register is only a search hint; prove every instruction.
         let budget = deadline.saturating_sub(self.cycles);
         if budget >= 512
-            && [self.pc, self.next, self.gpr[31]]
+            && [self.pc, self.next, self.registers.gpr[31]]
                 .into_iter()
                 .any(uncached_bios)
         {
@@ -182,7 +182,7 @@ impl Cpu {
         Some(Head {
             pc,
             cycles: self.cycles,
-            gpr: self.gpr,
+            gpr: self.registers.gpr,
             overlap: self.overlap,
             active: self.active,
             pending: self.load?,
@@ -205,7 +205,8 @@ impl Cpu {
 
     fn previous_device_read(&self, window: PollWindow) -> bool {
         self.cached_word(self.pc.wrapping_sub(4)).is_some_and(|w| {
-            let addr = physical(self.gpr[(w >> 21 & 31) as usize].wrapping_add(w as i16 as u32));
+            let addr =
+                physical(self.registers.gpr[(w >> 21 & 31) as usize].wrapping_add(w as i16 as u32));
             Self::stable_read(w >> 26, addr, window)
         })
     }
@@ -235,19 +236,20 @@ impl Cpu {
                 return None;
             };
             let rs = (word >> 21 & 31) as usize;
-            let addr = physical(self.gpr[rs].wrapping_add(word as i16 as u32));
+            let addr = physical(self.registers.gpr[rs].wrapping_add(word as i16 as u32));
             match word >> 26 {
                 0 if matches!(word & 63, 0 | 2..=4 | 6..=9 | 33 | 35..=39 | 42 | 43) => (),
                 2..=7 | 9..=15 => (),
                 // ADD is pure only when it cannot enter the trap handler.
                 0 if word & 63 == 32
-                    && (self.gpr[rs] as i32)
-                        .checked_add(self.gpr[(word >> 16 & 31) as usize] as i32)
+                    && (self.registers.gpr[rs] as i32)
+                        .checked_add(self.registers.gpr[(word >> 16 & 31) as usize] as i32)
                         .is_some() => {}
                 // PS_CDC_Write at offset zero only selects a bank. Re-selecting
                 // the current bank still synchronizes, but changes no deadline.
                 40 if addr == 0x1f80_1800
-                    && self.gpr[(word >> 16 & 31) as usize] as u8 & 3 == window.cd_bank => {}
+                    && self.registers.gpr[(word >> 16 & 31) as usize] as u8 & 3
+                        == window.cd_bank => {}
                 op if Self::stable_read(op, addr, window) => {
                     // The only allowed device read ends the probe. Issue it normally
                     // (including synchronization) even if the read overshoots.
@@ -269,7 +271,7 @@ impl Cpu {
                 43 if !cfg!(feature = "diagnostics")
                     && addr < 0x80_0000
                     && addr & 3 == 0
-                    && bus.read(addr, 4) == self.gpr[(word >> 16 & 31) as usize] => {}
+                    && bus.read(addr, 4) == self.registers.gpr[(word >> 16 & 31) as usize] => {}
                 _ => return None,
             }
             start.step(self, bus);
@@ -277,7 +279,7 @@ impl Cpu {
                 && self.delay_taken.is_none()
                 && self.next == self.pc.wrapping_add(4)
                 // The same subroutine can be visited several times in a turn.
-                && self.gpr == start.gpr
+                && self.registers.gpr == start.gpr
             {
                 return self.finish_turn(bus, deadline, start, None);
             }
@@ -289,7 +291,7 @@ impl Cpu {
     // words participate in the induction proof; narrow reads can truncate
     // or sign-extend a counter and change the first equality turn.
     fn ram_word(&self, word: u32, read_only: bool) -> Option<u32> {
-        let base = self.gpr[(word >> 21 & 31) as usize];
+        let base = self.registers.gpr[(word >> 21 & 31) as usize];
         let addr = physical(base.wrapping_add(word as i16 as u32));
         let align = match word >> 26 {
             32 | 36 if read_only => 0,
@@ -348,7 +350,7 @@ impl Cpu {
             || a == b
             || a == c
             || b == c
-            || self.gpr[a] != old
+            || self.registers.gpr[a] != old
             || change >> 26 != 9
             || source(change) != b
             || !matches!(delta, 1 | u32::MAX)
@@ -383,13 +385,16 @@ impl Cpu {
                     return None;
                 }
                 start.step(self, bus);
-                if self.gpr[a] != value || self.gpr[b] != old || self.gpr[c] != value {
+                if self.registers.gpr[a] != value
+                    || self.registers.gpr[b] != old
+                    || self.registers.gpr[c] != value
+                {
                     return None;
                 }
                 // The three proven outputs advance together. All other
                 // pipeline state must still pass the normal equality check.
                 for r in carried {
-                    start.gpr[r] = self.gpr[r];
+                    start.gpr[r] = self.registers.gpr[r];
                 }
                 let counter = Counter {
                     address,
@@ -403,7 +408,7 @@ impl Cpu {
                 let result = self.finish_turn(bus, deadline, start, Some(counter))?;
                 let advance = self.load?.value.wrapping_sub(value);
                 for r in carried {
-                    self.gpr[r] = self.gpr[r].wrapping_add(advance);
+                    self.registers.gpr[r] = self.registers.gpr[r].wrapping_add(advance);
                 }
                 return Some(result);
             }
@@ -433,7 +438,7 @@ impl Cpu {
         crate::profile::add(crate::profile::Counter::CpuPollTurns, 1);
         let next = self.load?;
         if self.pc != start.pc
-            || self.gpr != start.gpr
+            || self.registers.gpr != start.gpr
             || self.active != start.active
             || self.overlap != start.overlap
             || next.reg != start.pending.reg
@@ -514,7 +519,7 @@ impl Cpu {
                 address,
                 reg: pending.reg,
                 delta,
-                value: self.gpr[pending.reg],
+                value: self.registers.gpr[pending.reg],
                 live: true,
                 limit: u32::MAX,
             })
@@ -570,7 +575,7 @@ impl Cpu {
                 4 | 5 => {
                     if uses && rs != rt {
                         let c = counter.as_mut()?;
-                        c.observe_branch(self.gpr[if rs == c.reg { rt } else { rs }]);
+                        c.observe_branch(self.registers.gpr[if rs == c.reg { rt } else { rs }]);
                     }
                     if self.cached_word(self.next)? != 0 {
                         return None;

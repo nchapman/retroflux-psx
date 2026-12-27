@@ -8,7 +8,7 @@ use crate::{
 use retroflux_cpu::Word;
 
 const RAM: u32 = 1 << 16;
-const SLOTS: usize = 40;
+const SLOTS: usize = 100;
 // Region 1 starts here, and nothing at all is at `DEVICE`.
 const SCRATCH: u32 = 0x1f80_0000;
 const DEVICE: u32 = 0x4000_0000;

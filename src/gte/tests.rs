@@ -142,7 +142,7 @@ fn triple_lighting_then_fifo_interpolation() {
         [20, 21, 22].map(|r| g.read_data(r)),
         [0xab00_0080, 0xab00_8000, 0xab80_0000]
     );
-    let original = g.clone();
+    let original = g;
     g.write_data(8, 2048);
     g.write_data(6, 0x1200_0000);
     assert_eq!(g.execute(SF | LM | 0x2a), 16);

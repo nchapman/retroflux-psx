@@ -12,7 +12,7 @@ pub(super) struct Mem {
 
 impl Mem {
     pub(super) fn address(self, cpu: &Cpu) -> u32 {
-        cpu.gpr[self.rs].wrapping_add(self.offset)
+        cpu.registers.gpr[self.rs].wrapping_add(self.offset)
     }
 }
 
@@ -347,7 +347,7 @@ impl Cpu {
             return self.trap(Exception::Load(address));
         };
         let consecutive = self.load.is_some();
-        let old = self.gpr[mem.rt];
+        let old = self.registers.gpr[mem.rt];
         let previous = self.replace_load(bus, mem.rt).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
         let value = access.load_value(width, data, previous);
@@ -382,7 +382,7 @@ impl Cpu {
         // Stores source the live GPR, never the pending load. As for SWC2,
         // retire that load after the transaction or alignment check.
         let result = if let Some((start, width)) = access.span(address) {
-            let mut value = self.gpr[mem.rt];
+            let mut value = self.registers.gpr[mem.rt];
             if matches!(access, Access::Left) {
                 value >>= 8 * (4 - width);
             }

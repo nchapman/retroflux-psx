@@ -35,7 +35,8 @@ impl Region {
 /// What generated code can reach directly.
 #[derive(Clone, Debug)]
 pub struct Layout {
-    /// Guest registers, of 32 bits each. At most 64.
+    /// Guest registers, of 32 bits each. At most 128. Put the busiest
+    /// first: ARM64 stores the first 64 in pairs.
     pub slots: usize,
     /// At most two. Put the busiest first. Only the first can hold code.
     pub regions: Vec<Region>,
@@ -368,7 +369,7 @@ impl Compiler {
     /// If the layout breaks a limit documented on [`Layout`].
     #[must_use]
     pub fn new(layout: Layout) -> Option<Self> {
-        assert!(layout.slots <= 64, "too many registers");
+        assert!(layout.slots <= 128, "too many registers");
         assert!(layout.regions.len() <= 2, "too many regions");
         for (i, region) in layout.regions.iter().enumerate() {
             let least = if region.holds_code { 256 } else { 16 };

@@ -57,6 +57,9 @@ fn condition(cond: Cond) -> Cc {
     }
 }
 
+// The last offset that a store of two registers can name.
+const FURTHEST_PAIR: u32 = 63 * 4;
+
 impl Asm {
     fn reg(&mut self, operand: Operand, scratch: W) -> W {
         match operand {
@@ -241,6 +244,7 @@ impl Assembler for Asm {
             let offset = u32::from(*slot) * 4;
             if let [(next, second), after @ ..] = tail
                 && *next == slot + 1
+                && offset <= FURTHEST_PAIR
                 && !matches!(second, Place::Held(r) if r.is_float())
             {
                 let second = self.settled(*second, T2);

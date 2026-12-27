@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Records blocks of instructions, with the pipeline that they meet.
 
-use super::{RAM, SCRATCH, Task, note};
+use super::{ALL_SLOTS, GEOMETRY, GEOMETRY_CONTROL, RAM, SCRATCH, Task, note};
 use crate::cpu::memory::{Access as Lane, Mem, physical};
 use crate::cpu::toolkit::{Pipeline, alu::Duration, execute};
-use crate::cpu::{Exception, HI, LO, SLOTS};
+use crate::cpu::{Exception, HI, LO};
+use crate::gte::Gte;
 use retroflux_cpu::Word;
 use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Sym, Width};
 
@@ -12,7 +13,6 @@ use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Sym, Width};
 const MAX_INSTRUCTIONS: u32 = 64;
 // How much further to look for a place to end.
 const MAX_OVERRUN: u32 = 16;
-// A GTE wait is only known when it happens.
 const LOAD: u32 = 5;
 const LOAD_COP: u32 = 4;
 
@@ -32,6 +32,7 @@ struct State<'b> {
     // Cycles since the block began.
     cost: u32,
     product_done: u32,
+    geometry_done: u32,
 }
 
 /// A point in the block to go back to.
@@ -53,7 +54,7 @@ pub(super) struct Recorder<'b, F> {
     builder: &'b Builder,
     // Registers as the block is entered for the first time. Only a hint of
     // which memory it uses.
-    live: [u32; SLOTS],
+    live: [u32; ALL_SLOTS],
     fetch: F,
     geometry: bool,
     pc: u32,
@@ -66,7 +67,12 @@ pub(super) struct Recorder<'b, F> {
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
-    pub(super) fn new(builder: &'b Builder, live: [u32; SLOTS], fetch: F, geometry: bool) -> Self {
+    pub(super) fn new(
+        builder: &'b Builder,
+        live: [u32; ALL_SLOTS],
+        fetch: F,
+        geometry: bool,
+    ) -> Self {
         Self {
             builder,
             live,
@@ -81,6 +87,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
                 active: 0,
                 cost: 0,
                 product_done: 0,
+                geometry_done: 0,
             },
         }
     }
@@ -328,6 +335,79 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     fn call(&mut self, task: Task, arg: Sym<'b>) -> Sym<'b> {
         self.builder.call(task.encode(), arg, self.state.cost)
     }
+
+    // --- Geometry unit. See `Gte` for what its registers do. ---
+
+    fn wait_geometry(&mut self) -> u8 {
+        let stall = self.state.geometry_done.saturating_sub(self.state.cost);
+        self.state.cost += stall;
+        stall as u8
+    }
+
+    fn command(&mut self, word: u32) {
+        // It leaves the vectors and the color to light, and all control
+        // registers but the flags.
+        let changes: [usize; 26] = std::array::from_fn(|i| match i {
+            25 => GEOMETRY_CONTROL + 31,
+            _ => GEOMETRY + 7 + i,
+        });
+        self.builder.call_with(
+            Task::Command(word).encode(),
+            Sym::Imm(0),
+            self.state.cost,
+            &ALL_GEOMETRY,
+            &changes,
+        );
+    }
+
+    fn read_geometry(&mut self, register: usize) -> Sym<'b> {
+        match register {
+            15 => self.builder.get(GEOMETRY + 14),
+            28 | 29 => self.builder.call_with(
+                Task::ReadGeometry(register as u32).encode(),
+                Sym::Imm(0),
+                self.state.cost,
+                &[GEOMETRY + 9, GEOMETRY + 10, GEOMETRY + 11],
+                &[],
+            ),
+            _ => self.builder.get(GEOMETRY + register),
+        }
+    }
+
+    fn write_geometry(&mut self, register: usize, value: Sym<'b>) {
+        let set = |register: usize, value| self.builder.set(GEOMETRY + register, value);
+        let call = |changes: &[usize]| {
+            let task = Task::WriteGeometry(register as u32).encode();
+            self.builder
+                .call_with(task, value, self.state.cost, &[], changes);
+        };
+        match register {
+            1 | 3 | 5 | 8..=11 => set(register, signed_half(value)),
+            7 | 16..=19 => set(register, value & Sym::Imm(0xffff)),
+            15 => {
+                set(12, self.builder.get(GEOMETRY + 13));
+                set(13, self.builder.get(GEOMETRY + 14));
+                set(14, value);
+            }
+            28 => call(&[GEOMETRY + 9, GEOMETRY + 10, GEOMETRY + 11]),
+            29 | 31 => {}
+            30 => call(&[GEOMETRY + 30, GEOMETRY + 31]),
+            _ => set(register, value),
+        }
+    }
+
+    fn write_geometry_control(&mut self, register: usize, value: Sym<'b>) {
+        let value = match register {
+            4 | 12 | 20 | 26 | 27 | 29 | 30 => signed_half(value),
+            31 => {
+                let error = !(value & Sym::Imm(0x7f87_e000)).is_zero();
+                let error = Sym::select(error, Sym::Imm(1 << 31), Sym::Imm(0));
+                value & Sym::Imm(0x7fff_f000) | error
+            }
+            _ => value,
+        };
+        self.builder.set(GEOMETRY_CONTROL + register, value);
+    }
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
@@ -523,27 +603,38 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         if !self.geometry {
             return Step::Refuse;
         }
-        let (rt, register) = ((word >> 16 & 31) as usize, word >> 11 & 31);
+        let (rt, register) = ((word >> 16 & 31) as usize, (word >> 11 & 31) as usize);
         if word >> 25 & 1 != 0 {
             self.commit();
-            self.call(Task::Command(word), Sym::Imm(0));
+            self.wait_geometry();
+            self.command(word);
+            self.state.geometry_done = self.state.cost + Gte::duration(word) as u32;
             return Step::Next;
         }
-        let control = word >> 22 & 1 != 0;
         match word >> 21 & 31 {
-            0 | 2 => {
+            from @ (0 | 2) => {
                 self.replace(rt);
-                let value = self.call(Task::ReadGte { control, register }, Sym::Imm(0));
+                let latency = self.wait_geometry();
+                let value = if from == 0 {
+                    self.read_geometry(register)
+                } else {
+                    self.builder.get(GEOMETRY_CONTROL + register)
+                };
                 self.state.pending = Some(Pending {
                     reg: rt,
                     value,
-                    latency: 0,
+                    latency,
                 });
             }
-            4 | 6 => {
+            to @ (4 | 6) => {
                 let value = self.read(rt);
                 self.commit();
-                self.call(Task::WriteGte { control, register }, value);
+                self.wait_geometry();
+                if to == 4 {
+                    self.write_geometry(register, value);
+                } else {
+                    self.write_geometry_control(register, value);
+                }
             }
             _ => return Step::Refuse,
         }
@@ -564,7 +655,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let region = self.region(mem, address);
         let about = self.read_access(Width::Word, region, consecutive, true);
         let value = self.builder.load(address, false, about);
-        self.call(write_data(mem), value);
+        self.wait_geometry();
+        self.write_geometry(mem.rt, value);
         Step::Next
     }
 
@@ -574,11 +666,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         }
         let address = self.address(mem);
         let region = self.region(mem, address);
-        let read = Task::ReadGte {
-            control: false,
-            register: mem.rt as u32,
-        };
-        let value = self.call(read, Sym::Imm(0));
+        self.wait_geometry();
+        let value = self.read_geometry(mem.rt);
         self.remember_store(mem, address);
         let about = Access {
             width: Width::Word,
@@ -590,6 +679,20 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         self.commit();
         Step::Next
     }
+}
+
+const ALL_GEOMETRY: [usize; ALL_SLOTS - GEOMETRY] = {
+    let mut slots = [0; ALL_SLOTS - GEOMETRY];
+    let mut i = 0;
+    while i < slots.len() {
+        slots[i] = GEOMETRY + i;
+        i += 1;
+    }
+    slots
+};
+
+fn signed_half(value: Sym<'_>) -> Sym<'_> {
+    value.shl(Sym::Imm(16)).sar(Sym::Imm(16))
 }
 
 // Where in RAM a word is, whichever of its addresses this is.
@@ -617,13 +720,6 @@ fn may_read(word: u32, reg: usize) -> bool {
         // cancels the load in flight, which shows its old value once more.
         8..=15 => rs == reg,
         _ => rs == reg || rt == reg,
-    }
-}
-
-fn write_data(mem: Mem) -> Task {
-    Task::WriteGte {
-        control: false,
-        register: mem.rt as u32,
     }
 }
 

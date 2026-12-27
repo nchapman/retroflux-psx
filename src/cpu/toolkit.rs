@@ -314,11 +314,11 @@ impl<B: Bus> Pipeline for Direct<'_, B> {
 
     #[inline(always)]
     fn read(&self, reg: usize) -> u32 {
-        self.cpu.gpr[reg]
+        self.cpu.registers.gpr[reg]
     }
     #[inline(always)]
     fn write(&mut self, reg: usize, value: u32) {
-        self.cpu.gpr[reg] = value;
+        self.cpu.registers.gpr[reg] = value;
     }
     #[inline(always)]
     fn end_overlaps<const N: usize>(&mut self, registers: [usize; N]) {
@@ -337,7 +337,7 @@ impl<B: Bus> Pipeline for Direct<'_, B> {
         if overflow {
             return Err(Exception::Overflow);
         }
-        self.cpu.gpr[dst] = value;
+        self.cpu.registers.gpr[dst] = value;
         Ok(Flow::Next)
     }
     #[inline(always)]

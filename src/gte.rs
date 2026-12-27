@@ -15,8 +15,11 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+use bytemuck::{Pod, Zeroable};
+
 /// Power-on state is all zero, including FLAG and the latched LZCR.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+#[repr(C)]
 pub struct Gte {
     data: [i32; 32],
     control: [u32; 32],
@@ -83,6 +86,28 @@ impl Gte {
         };
     }
 
+    /// What [`Self::execute`] returns for a command, known in advance.
+    #[must_use]
+    pub fn duration(word: u32) -> u64 {
+        let cycles = match word & 63 {
+            0x00 | 0x01 => 15,
+            0x06 | 0x10 | 0x11 | 0x12 | 0x1a | 0x29 => 8,
+            0x0c => 6,
+            0x13 => 19,
+            0x14 => 13,
+            0x16 => 44,
+            0x1b | 0x2a => 17,
+            0x1c => 11,
+            0x1e => 14,
+            0x20 => 30,
+            0x28 | 0x2d | 0x2e | 0x3d | 0x3e => 5,
+            0x30 => 23,
+            0x3f => 39,
+            _ => 1,
+        };
+        cycles - 1
+    }
+
     /// Issue a full COP2 instruction word. Add the returned cycles to the CPU
     /// issue timestamp (the instruction's own cycle is already accounted for).
     /// Unassigned functions clear FLAG but introduce no additional latency.
@@ -96,55 +121,45 @@ impl Gte {
         };
         self.control[31] = 0;
         let op = word & 63;
-        let cycles = match op {
+        match op {
             0x00 | 0x01 => {
                 self.project(mode, 1);
-                15
             }
             0x06 => {
                 self.nclip();
-                8
             }
             0x0c => {
                 self.outer_product(mode);
-                6
             }
             0x10 | 0x11 | 0x1a | 0x29 => {
                 self.depth_cue(mode, op);
-                8
             }
             0x12 => {
                 let field = |bit: u32| ((word >> bit) & 3) as usize;
                 self.multiply(mode, field(17), field(15), field(13), false);
-                8
             }
             0x13 | 0x14 | 0x16 | 0x1b | 0x1c | 0x1e | 0x20 | 0x3f => self.lighting(mode, op),
             0x28 => {
                 self.store_vector(mode, self.ir().map(|v| v * v));
-                5
             }
             0x2a => {
                 for _ in 0..3 {
                     self.depth_cue(mode, op);
                 }
-                17
             }
             0x2d | 0x2e => {
                 self.average_z(if op == 0x2d { 3 } else { 4 });
-                5
             }
             0x30 => {
                 self.project(mode, 3);
-                23
             }
             0x3d | 0x3e => {
                 self.general_product(mode, op == 0x3e);
-                5
             }
-            _ => 1,
-        };
+            _ => {}
+        }
         self.write_control(31, self.control[31]);
-        cycles - 1
+        Self::duration(word)
     }
 
     fn ir(&self) -> [i64; 3] {

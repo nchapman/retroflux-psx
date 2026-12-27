@@ -105,13 +105,12 @@ fn cpu(registers: &[(usize, u32)]) -> Cpu {
     };
     cpu.cop0[SR] = COP2_ENABLE;
     for &(reg, value) in registers {
-        cpu.gpr[reg] = value;
+        cpu.registers.gpr[reg] = value;
     }
     cpu
 }
 
 struct Outcome {
-    gpr: [u32; SLOTS],
     cycles: u64,
     board: Board,
     cpu: Cpu,
@@ -137,7 +136,6 @@ fn interpret(program: &[u32], start: &Cpu) -> Outcome {
     }
     assert_eq!(cpu.pc, end, "the interpreter never finished");
     Outcome {
-        gpr: cpu.gpr,
         cycles: cpu.cycles,
         board,
         cpu,
@@ -161,7 +159,6 @@ fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
     }
     assert_eq!(cpu.pc, end, "generated code never finished");
     Some(Outcome {
-        gpr: cpu.gpr,
         cycles: cpu.cycles,
         board,
         cpu,
@@ -182,8 +179,8 @@ fn compare(program: &[u32], start: &Cpu, name: &str) {
     };
     for reg in 0..SLOTS {
         assert_eq!(
-            actual.gpr[reg],
-            expected.gpr[reg],
+            actual.cpu.registers.gpr[reg],
+            expected.cpu.registers.gpr[reg],
             "register {reg} in {}",
             listing()
         );
@@ -201,9 +198,15 @@ fn compare(program: &[u32], start: &Cpu, name: &str) {
     assert_eq!(actual.board.device, expected.board.device, "{}", listing());
     for reg in 0..32 {
         assert_eq!(
-            actual.cpu.gte.read_data(reg),
-            expected.cpu.gte.read_data(reg),
+            actual.cpu.registers.gte.read_data(reg),
+            expected.cpu.registers.gte.read_data(reg),
             "geometry register {reg} in {}",
+            listing()
+        );
+        assert_eq!(
+            actual.cpu.registers.gte.read_control(reg),
+            expected.cpu.registers.gte.read_control(reg),
+            "geometry control register {reg} in {}",
             listing()
         );
     }
@@ -281,12 +284,16 @@ fn instruction(r: &mut Random) -> u32 {
             i(op, base, rt, r.below(16 / step) * step)
         }
         _ => {
-            let register = r.below(8);
-            match r.below(4) {
+            let register = r.below(32);
+            match r.below(8) {
                 0 => 0x4800_0000 | rt << 16 | register << 11, // mfc2
                 1 => 0x4880_0000 | rt << 16 | register << 11, // mtc2
-                2 => i(50, 26, register, r.below(4) * 4),     // lwc2
-                _ => i(58, 26, register, r.below(4) * 4),     // swc2
+                4 => 0x4840_0000 | rt << 16 | register << 11, // cfc2
+                5 => 0x48c0_0000 | rt << 16 | register << 11, // ctc2
+                // A command, with any of its options.
+                6 | 7 => 0x4a00_0000 | r.next() & 0x01ff_ffff,
+                2 => i(50, 26, register, r.below(4) * 4), // lwc2
+                _ => i(58, 26, register, r.below(4) * 4), // swc2
             }
         }
     }
@@ -380,7 +387,7 @@ fn overflow_traps_even_at_the_start_of_a_block() {
     recompiler.run(&mut start, &mut board, 1);
     assert_eq!(start.cop0[13] >> 2 & 31, 12);
     assert_eq!(start.cop0[14], 0xa000_0000 | PROGRAM);
-    assert_eq!(start.gpr[8], 1);
+    assert_eq!(start.registers.gpr[8], 1);
 }
 
 #[test]
@@ -394,13 +401,17 @@ fn overwritten_code_runs_as_written() {
     board.place(PROGRAM, &program);
     let mut cpu = cpu(&[]);
     recompiler.run(&mut cpu, &mut board, 1000);
-    let before = cpu.gpr[9];
+    let before = cpu.registers.gpr[9];
     assert!(before > 10);
     assert_eq!(recompiler.stats().discarded, 0);
     board.write(PROGRAM, 4, 0x2529_0100); // addiu r9,r9,256
     let now = cpu.cycles;
     recompiler.run(&mut cpu, &mut board, now + 100);
-    assert!(cpu.gpr[9] >= before + 256, "{} after {before}", cpu.gpr[9]);
+    assert!(
+        cpu.registers.gpr[9] >= before + 256,
+        "{} after {before}",
+        cpu.registers.gpr[9]
+    );
     assert!(recompiler.stats().discarded > 0);
 }
 

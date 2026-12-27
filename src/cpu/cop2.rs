@@ -24,12 +24,12 @@ impl Cpu {
                     if B::TRACKS_VERTICES {
                         bus.follow_vertex(Move::LoadOther(rt));
                     }
-                    self.gte.read_control(rd)
+                    self.registers.gte.read_control(rd)
                 } else {
                     if B::TRACKS_VERTICES {
                         bus.follow_vertex(Move::FromGte(rd, rt));
                     }
-                    self.gte.read_data(rd)
+                    self.registers.gte.read_data(rd)
                 };
                 self.load = Some(Load {
                     reg: rt,
@@ -43,9 +43,9 @@ impl Cpu {
                 self.commit_load(None);
                 self.wait_gte();
                 if control {
-                    self.gte.write_control(rd, source.value);
+                    self.registers.gte.write_control(rd, source.value);
                 } else {
-                    self.gte.write_data(rd, source.value);
+                    self.registers.gte.write_data(rd, source.value);
                     if B::TRACKS_VERTICES {
                         bus.follow_vertex(Move::ToGte(source, rd));
                     }
@@ -63,7 +63,7 @@ impl Cpu {
                     + if B::TRACKS_VERTICES {
                         self.project_tracked(bus, word)
                     } else {
-                        self.gte.execute(word)
+                        self.registers.gte.execute(word)
                     };
                 Ok(Flow::Next)
             }
@@ -77,10 +77,10 @@ impl Cpu {
     #[inline(never)]
     fn project_tracked(&mut self, bus: &mut impl Bus, word: u32) -> u64 {
         // Compute from the inputs that the command is about to overwrite.
-        let (vertices, count) = self.gte.precise(word);
-        let cycles = self.gte.execute(word);
+        let (vertices, count) = self.registers.gte.precise(word);
+        let cycles = self.registers.gte.execute(word);
         for (i, vertex) in vertices.into_iter().take(count).enumerate() {
-            let packed = self.gte.read_data(15 - count + i);
+            let packed = self.registers.gte.read_data(15 - count + i);
             bus.project_vertex(Tag::new(packed, vertex));
         }
         cycles

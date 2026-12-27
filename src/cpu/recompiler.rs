@@ -11,6 +11,8 @@
 //! - A block that overwrites its own later instructions can still run the old
 //!   ones, if it computed the address. Hardware does so too for instructions
 //!   that it already fetched.
+//! - A geometry command that is still running when a block ends is done by
+//!   the next one.
 //!
 //! Anything that can change the CPU's mode is left to the interpreter.
 
@@ -19,13 +21,18 @@ mod record;
 mod tests;
 
 use super::memory::{LoadTarget, physical};
-use super::{BatchBus, Cpu, SLOTS, SR};
+use super::{BatchBus, Cpu, Registers, SLOTS, SR};
 use record::Recorder;
 use retroflux_recompiler::{Clock, CodeMap, Compiler, Layout, Machine, Region, Stats};
 
 const RAM: u8 = 0;
 const SCRATCH: u8 = 1;
 const COP2_ENABLE: u32 = 1 << 30;
+
+// The slots of generated code are `Registers`, one word each.
+const GEOMETRY: usize = SLOTS;
+const GEOMETRY_CONTROL: usize = GEOMETRY + 32;
+const ALL_SLOTS: usize = size_of::<Registers>() / 4;
 
 /// Memory that generated code may reach without the bus.
 pub(crate) trait Compiled: BatchBus {
@@ -39,8 +46,9 @@ pub(crate) trait Compiled: BatchBus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Task {
     Command(u32),
-    ReadGte { control: bool, register: u32 },
-    WriteGte { control: bool, register: u32 },
+    // Data registers of the geometry unit. For those that are not plain storage.
+    ReadGeometry(u32),
+    WriteGeometry(u32),
     ReadCop0(u32),
 }
 
@@ -48,18 +56,18 @@ impl Task {
     fn encode(self) -> u32 {
         match self {
             Self::Command(word) => word & 0x01ff_ffff,
-            Self::ReadGte { control, register } => 1 << 28 | u32::from(control) << 5 | register,
-            Self::WriteGte { control, register } => 2 << 28 | u32::from(control) << 5 | register,
+            Self::ReadGeometry(register) => 1 << 28 | register,
+            Self::WriteGeometry(register) => 2 << 28 | register,
             Self::ReadCop0(register) => 3 << 28 | register,
         }
     }
 
     fn decode(id: u32) -> Self {
-        let (control, register) = (id & 32 != 0, id & 31);
+        let register = id & 31;
         match id >> 28 {
             0 => Self::Command(id),
-            1 => Self::ReadGte { control, register },
-            2 => Self::WriteGte { control, register },
+            1 => Self::ReadGeometry(register),
+            2 => Self::WriteGeometry(register),
             _ => Self::ReadCop0(register),
         }
     }
@@ -78,7 +86,7 @@ struct Session<'a, B> {
 impl<B: Compiled> Machine for Session<'_, B> {
     #[inline]
     fn registers(&mut self) -> &mut [u32] {
-        &mut self.cpu.gpr
+        bytemuck::cast_slice_mut(std::slice::from_mut(&mut self.cpu.registers))
     }
 
     #[inline]
@@ -124,37 +132,22 @@ impl<B: Compiled> Machine for Session<'_, B> {
         }
     }
 
-    fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
-        let now = clock.now();
-        let cpu = &mut *self.cpu;
-        cpu.cycles = now;
-        let result = match Task::decode(id) {
+    #[inline]
+    fn call(&mut self, _: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        // The recorder accounts for the time that these take.
+        let geometry = &mut self.cpu.registers.gte;
+        match Task::decode(id) {
             Task::Command(word) => {
-                cpu.wait_gte();
-                cpu.gte_done = cpu.cycles + cpu.gte.execute(word);
+                let _ = geometry.execute(word);
                 0
             }
-            Task::ReadGte { control, register } => {
-                cpu.wait_gte();
-                if control {
-                    cpu.gte.read_control(register as usize)
-                } else {
-                    cpu.gte.read_data(register as usize)
-                }
-            }
-            Task::WriteGte { control, register } => {
-                cpu.wait_gte();
-                if control {
-                    cpu.gte.write_control(register as usize, arg);
-                } else {
-                    cpu.gte.write_data(register as usize, arg);
-                }
+            Task::ReadGeometry(register) => geometry.read_data(register as usize),
+            Task::WriteGeometry(register) => {
+                geometry.write_data(register as usize, arg);
                 0
             }
-            Task::ReadCop0(register) => cpu.cop0[register as usize],
-        };
-        clock.charge((cpu.cycles - now) as i32);
-        result
+            Task::ReadCop0(register) => self.cpu.cop0[register as usize],
+        }
     }
 }
 
@@ -169,7 +162,7 @@ impl Recompiler {
     /// `None` if this host cannot run generated code.
     pub(crate) fn new() -> Option<Self> {
         let compiler = Compiler::new(Layout {
-            slots: SLOTS,
+            slots: ALL_SLOTS,
             regions: vec![
                 // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
                 // but no one mask selects just these three. It is the rarest,
@@ -226,7 +219,7 @@ impl Recompiler {
         let left = self
             .compiler
             .run(&mut session, pc, now, deadline, |session, builder| {
-                let registers = session.cpu.gpr;
+                let registers = bytemuck::cast(session.cpu.registers);
                 let fetch = |pc| fetch(session.bus, pc);
                 Recorder::new(builder, registers, fetch, geometry).record(pc);
             });
