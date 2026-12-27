@@ -443,7 +443,7 @@ impl SystemBus {
         let window = window
             .min(self.timers.irq_deadline())
             // A counter must not wrap and reach its target in one step.
-            .min(self.timers.quiet_limit() - 1)
+            .min(self.timers.loose_limit() - 1)
             .min(self.serial_deadline())
             .min(if self.timers.follows_lines() {
                 d.gpu.scan_deadline()
@@ -565,6 +565,16 @@ struct CpuPort<'a, const TRACKED: bool> {
     result: io::Result<()>,
 }
 
+impl<const TRACKED: bool> CpuPort<'_, TRACKED> {
+    /// Whether loose timing allows to leave the devices where they are.
+    fn is_passive(&self, cycle: u64) -> bool {
+        self.bus.devices.gpu.loose()
+            && !self.accessed
+            && self.result.is_ok()
+            && cycle - self.now < u64::from(self.scheduled)
+    }
+}
+
 impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
     fn accessed(&self) -> bool {
         self.accessed
@@ -636,6 +646,11 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
                 {
                     return self.bus.devices.gpu.read(address) & mask(width);
                 }
+                // Whether the drive has answered. Only its own events, which
+                // end the window, change that.
+                0x1f80_1800 | 0x1f80_1803 if self.is_passive(cycle) => {
+                    return self.bus.read(address, width);
+                }
                 // Timer reads include an additional cycle before the sample.
                 0x1f80_1110..=0x1f80_1113
                     if elapsed + 1 < self.scheduled
@@ -650,6 +665,17 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         }
         self.synchronize(cycle);
         self.read(address, width)
+    }
+
+    // Which bank of the drive's registers to look at changes nothing else.
+    // Programs select one before each look while they wait for an answer.
+    #[inline]
+    fn write_quietly(&mut self, cycle: u64, address: u32, value: u32) -> bool {
+        let quiet = address == 0x1f80_1800 && self.is_passive(cycle);
+        if quiet {
+            self.bus.devices.cd.write(address, value as u8);
+        }
+        quiet
     }
 
     #[inline(never)]
@@ -822,6 +848,68 @@ mod tests {
         bus.write(0x1f80_1118, 4, 5);
         bus.write(0x1f80_1114, 4, 0x110);
         assert!(bus.cpu_window() <= bus.devices.gpu.scan_deadline());
+    }
+
+    #[test]
+    fn a_loose_window_does_not_shrink_before_a_slow_counter_wraps() {
+        const MODE: u32 = 4;
+        // By scan line, and every eighth clock.
+        for (counter, mode, ticks) in [(0x1f80_1110, 0x100, 3), (0x1f80_1120, 0x200, 200)] {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(true);
+            bus.write(counter + MODE, 4, mode);
+            bus.write(counter, 4, 0x1_0000 - ticks);
+            let (mut windows, mut clocks) = (0, 0);
+            while clocks < 10_000 {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                windows += 1;
+            }
+            assert!(windows < 20, "{windows} windows for {counter:x}");
+            assert!(bus.timers.read(counter) < 0x8000);
+            assert_ne!(bus.timers.read(counter + MODE) & 0x1000, 0);
+        }
+    }
+
+    #[test]
+    fn a_loose_program_can_wait_for_the_drive_without_stopping() {
+        let program = [
+            0x3c08_1f80, // lui  t0,0x1f80
+            0x3409_0001, // ori  t1,zero,1
+            0xa100_1800, // sb   zero,0x1800(t0)
+            0xa109_1801, // sb   t1,0x1801(t0)     get status
+            0xa109_1800, // wait: sb t1,0x1800(t0)
+            0x910a_1803, // lbu  t2,0x1803(t0)
+            0x0000_0000, // nop
+            0x314a_0007, // andi t2,t2,7
+            0x1140_fffb, // beq  t2,zero,wait
+            0x0000_0000, // nop
+            0xac0a_0100, // sw   t2,0x100(zero)
+            0xad00_1074, // sw   zero,0x1074(t0)   stop here
+            0x1000_ffff, // b    .
+            0x0000_0000,
+        ];
+        let answer = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&program));
+            machine.bus.discs = std::mem::take(&mut discs::make([1]).bus.discs);
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            let mut runs = 0;
+            while machine.ram()[0x100] == 0 {
+                machine.execute(true).unwrap();
+                runs += 1;
+                assert!(machine.cpu.cycles() < 40_000_000, "no answer");
+            }
+            Some((machine.ram()[0x100], machine.cpu.cycles(), runs))
+        };
+        let exact = answer(false).unwrap();
+        let Some(loose) = answer(true) else { return };
+        assert_eq!(loose.0, exact.0);
+        assert!(loose.1.abs_diff(exact.1) < 1000, "{loose:?}, not {exact:?}");
+        assert!(loose.2 < 40, "stopped {} times", loose.2);
     }
 
     #[test]

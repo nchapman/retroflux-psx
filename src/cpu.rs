@@ -41,6 +41,11 @@ pub trait Bus {
 
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
+    /// Write a device register if nothing else has to know. Otherwise the
+    /// caller synchronizes and writes as usual.
+    fn write_quietly(&mut self, _cycle: u64, _address: u32, _value: u32) -> bool {
+        false
+    }
     /// Observe a device register at the specified dispatch cycle.
     fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
         self.synchronize(cycle);

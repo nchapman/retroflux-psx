@@ -432,6 +432,9 @@ impl Cpu {
             if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::CpuMmioWrites, 1);
+                if bus.write_quietly(self.cycles, address, value) {
+                    return;
+                }
                 bus.synchronize(self.cycles);
             }
             bus.write(address, width, value);

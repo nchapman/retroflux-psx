@@ -208,6 +208,28 @@ impl Timers {
             .unwrap_or(WRAP)
     }
 
+    /// The same for loose timing, in clocks that cannot pass a wrap by more
+    /// than one tick. Exact timing would stop more often than it has to.
+    pub(crate) fn loose_limit(&self) -> u32 {
+        // Every scan line is longer than this.
+        const LINE: u32 = 2000;
+        let clocks = |(index, timer): (usize, &Timer)| {
+            let ticks = WRAP - timer.count;
+            match index {
+                _ if timer.gate != Gate::Running => u32::MAX,
+                1 if timer.mode & GPU_CLOCK != 0 => ticks * LINE,
+                2 if timer.mode & 1 != 0 => u32::MAX,
+                2 if timer.mode & DIVIDE_BY_8 != 0 => ticks * 8 - timer.phase,
+                _ => ticks,
+            }
+        };
+        self.channels
+            .iter()
+            .enumerate()
+            .map(clocks)
+            .fold(u32::MAX, u32::min)
+    }
+
     /// Drain pulses as I_STAT bits 4..=6. OR into the interrupt latch before acknowledgement.
     pub fn take_irqs(&mut self) -> u16 {
         let mut mask = 0;
