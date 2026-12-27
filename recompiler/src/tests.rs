@@ -114,7 +114,8 @@ impl Machine for Board {
         self.read(clock.now(), address, width)
     }
     fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) {
-        self.write(clock.now(), address, width, value);
+        // Only stores that ignore the low bits get here with any.
+        self.write(clock.now(), address & !(width - 1), width, value);
     }
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
         self.answer(clock.now(), id, arg)
@@ -214,6 +215,24 @@ trait Stage<I: Int> {
     fn store(&mut self, address: I, value: I, width: Width, region: Option<u8>, at: u32);
     fn call(&mut self, id: u32, arg: I, at: u32) -> I;
     fn call_with(&mut self, id: u32, arg: I, at: u32, reads: usize, changes: usize) -> I;
+    /// As the two above, but `None` if it has to be repeated.
+    fn try_load(
+        &mut self,
+        address: I,
+        width: Width,
+        region: u8,
+        at: u32,
+        or: Again<I>,
+    ) -> Option<I>;
+    fn try_store(
+        &mut self,
+        address: I,
+        value: I,
+        width: Width,
+        region: u8,
+        at: u32,
+        or: Again<I>,
+    ) -> Option<()>;
     /// Returns true if nothing after this counts.
     fn leave_if(&mut self, flag: I::Flag, target: u32, cost: u32, last: (usize, I)) -> bool;
     fn leave(&mut self, target: I, cost: u32);
@@ -226,9 +245,44 @@ fn access(width: Width, region: Option<u8>, clock: u32) -> Access {
         width,
         region,
         // Try both ways to miss.
-        other: (clock & 1 == 0).then_some(0),
+        extra: (clock & 1 == 0).then_some([0; 2]),
         clock,
         note: 0xa5,
+        retry: None,
+    }
+}
+
+// Where to go if an access has to be repeated.
+#[derive(Clone, Copy)]
+struct Again<I> {
+    rounds: bool,
+    target: u32,
+    last: (usize, I),
+}
+
+impl<'b> Recording<'b> {
+    // As a core has to, decide here what is known already.
+    fn repeating(
+        &self,
+        address: Sym<'b>,
+        width: Width,
+        region: u8,
+        at: u32,
+        (or, loads): (Again<Sym<'b>>, bool),
+    ) -> Option<Access> {
+        let known = address.known();
+        let home = |n| (0..2).find(|&i| layout().regions[i as usize].contains(n));
+        if known.is_some_and(|n| {
+            !or.rounds && n & (width.bytes() - 1) != 0 || or.rounds && loads && home(n).is_none()
+        }) {
+            self.0.interpret(or.target, at, Some(or.last));
+            return None;
+        }
+        Some(Access {
+            extra: Some([0; 2]),
+            retry: Some(self.0.retry(or.rounds, or.target, at, Some(or.last))),
+            ..access(width, known.map_or(Some(region), home), at)
+        })
     }
 }
 
@@ -265,6 +319,30 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
     ) {
         self.0.store(address, value, access(width, region, at));
     }
+    fn try_load(
+        &mut self,
+        address: Sym<'b>,
+        width: Width,
+        region: u8,
+        at: u32,
+        or: Again<Sym<'b>>,
+    ) -> Option<Sym<'b>> {
+        let access = self.repeating(address, width, region, at, (or, true))?;
+        Some(self.0.load(address, false, access))
+    }
+    fn try_store(
+        &mut self,
+        address: Sym<'b>,
+        value: Sym<'b>,
+        width: Width,
+        region: u8,
+        at: u32,
+        or: Again<Sym<'b>>,
+    ) -> Option<()> {
+        let access = self.repeating(address, width, region, at, (or, false))?;
+        self.0.store(address, value, access);
+        Some(())
+    }
     fn call(&mut self, id: u32, arg: Sym<'b>, at: u32) -> Sym<'b> {
         self.0.call(id, arg, at)
     }
@@ -300,6 +378,15 @@ struct Direct<'a> {
     left: Option<(u32, u32)>,
 }
 
+// Where the blocks that repeat accesses pretend to come from.
+const SOURCE: std::ops::Range<u32> = 0x100..0x180;
+
+impl Direct<'_> {
+    fn repeat(&mut self, at: u32, or: Again<u32>) {
+        self.leave_if(true, or.target, at, or.last);
+    }
+}
+
 impl Stage<u32> for Direct<'_> {
     fn get(&mut self, slot: usize) -> u32 {
         self.board.registers[slot]
@@ -328,6 +415,48 @@ impl Stage<u32> for Direct<'_> {
     fn store(&mut self, address: u32, value: u32, width: Width, _: Option<u8>, at: u32) {
         self.board
             .write(self.start + u64::from(at), address, width.bytes(), value);
+    }
+    fn try_load(
+        &mut self,
+        address: u32,
+        width: Width,
+        _: u8,
+        at: u32,
+        or: Again<u32>,
+    ) -> Option<u32> {
+        let rounded = address & !(width.bytes() - 1);
+        let refused = if or.rounds {
+            self.board.at(rounded, width.bytes()).is_none()
+        } else {
+            rounded != address
+        };
+        if refused {
+            self.repeat(at, or);
+            return None;
+        }
+        Some(self.load(rounded, width, false, None, at))
+    }
+    fn try_store(
+        &mut self,
+        address: u32,
+        value: u32,
+        width: Width,
+        _: u8,
+        at: u32,
+        or: Again<u32>,
+    ) -> Option<()> {
+        let rounded = address & !(width.bytes() - 1);
+        if !or.rounds && rounded != address {
+            self.repeat(at, or);
+            return None;
+        }
+        let before = self.board.map.hits();
+        self.store(rounded, value, width, None, at);
+        if self.board.map.changed(before) != 0 {
+            self.repeat(at, or);
+            return None;
+        }
+        Some(())
     }
     fn call(&mut self, id: u32, arg: u32, at: u32) -> u32 {
         self.board.answer(self.start + u64::from(at), id, arg)
@@ -429,7 +558,8 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>, next: Option<u32>)
         let place = [0, 0, 0x8000_0000, SCRATCH, DEVICE][r.below(5) as usize];
         let region = [Some(0), Some(0), Some(1), None][r.below(4) as usize];
         let offset = a & I::constant(0x3ff & !(width.bytes() - 1));
-        let address = if r.below(6) == 0 {
+        let known = r.below(6) == 0;
+        let address = if known {
             I::constant(place + r.below(256) * 4)
         } else {
             offset.wrapping_add(I::constant(place))
@@ -448,6 +578,28 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>, next: Option<u32>)
                 continue;
             }
             values.push(stage.float(FLOAT_OPS[r.below(12) as usize], mode, args));
+            continue;
+        }
+        // Leaving early would lead out of a circle.
+        if let (None, Some(region), 0, false) = (next, region, r.below(6), known) {
+            let or = Again {
+                rounds: r.below(2) == 0,
+                target: 0x2000 + at * 4,
+                last: (slot, b),
+            };
+            // Not often misaligned, or few programs would get far.
+            let low = if r.below(4) == 0 { 3 } else { 0 };
+            let address = address.wrapping_add(a & I::constant(low));
+            let done = if r.below(2) == 0 {
+                stage
+                    .try_load(address, width, region, at, or)
+                    .map(|value| values.push(value))
+            } else {
+                stage.try_store(address, b, width, region, at, or)
+            };
+            if done.is_none() {
+                return;
+            }
             continue;
         }
         match r.below(16) {
@@ -497,16 +649,21 @@ fn an_access_can_try_the_other_region_first() {
         board.registers[1] = address;
         board.registers[2] = 0x1234_5678;
         let left = compiler.run(&mut board, 0x100, 0, 1, |_, builder| {
-            let access = |other| Access {
+            let access = |cycles| Access {
                 width: Width::Word,
                 region: Some(region),
-                other: Some(other),
+                extra: Some(cycles),
                 clock: 0,
                 // The board would object to this.
                 note: 0,
+                retry: None,
             };
-            builder.store(builder.get(1), builder.get(2), access(-3));
-            let loaded = builder.load(builder.get(1), false, access(5));
+            let mut cycles = [40; 2];
+            cycles[moved] = -3;
+            builder.store(builder.get(1), builder.get(2), access(cycles));
+            cycles[moved] = 4;
+            let loaded = builder.load(builder.get(1), false, access(cycles));
+            builder.charge(loaded, moved, 1);
             builder.set(3, loaded);
             builder.exit(Sym::Imm(0x300), 10, None);
         });
@@ -551,6 +708,7 @@ fn generated_code_computes_what_the_operations_say() {
         let mut r = Random(round.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut expected = Board::new(&mut r.clone());
         let mut actual = Board::new(&mut r);
+        expected.map.mark(SOURCE.start, SOURCE.end);
         let mut direct = Direct {
             start: 0,
             board: &mut expected,
@@ -562,6 +720,7 @@ fn generated_code_computes_what_the_operations_say() {
         let mut listing = String::new();
         let left = compiler
             .run(&mut actual, 0x100, 0, 1, |_, builder| {
+                builder.source(SOURCE.start, SOURCE.end);
                 program(&mut r, &mut Recording(builder), None);
                 listing = format!("round {round}\n{builder:?}");
             })
@@ -887,6 +1046,28 @@ fn an_estimate_follows_registers_from_the_start_of_the_block() {
     assert_eq!(builder.estimate(builder.get(1), &entry), None);
     builder.rewind(mark);
     assert_eq!(builder.estimate(index, &entry), Some(28));
+}
+
+#[test]
+fn marks_can_be_gone_back_to_one_after_another() {
+    let builder = Builder::new(SLOTS);
+    let entry = [0x1000, 7];
+    let estimate = |slot| builder.estimate(builder.get(slot), &entry);
+    let start = builder.mark();
+    builder.set(0, Sym::Imm(1));
+    builder.set(1, builder.get(1).wrapping_add(Sym::Imm(1)));
+    let changed = builder.mark();
+    builder.set(0, Sym::Imm(2));
+    builder.set(0, Sym::Imm(3));
+    builder.call_with(0, Sym::Imm(0), 0, &[0], &[1]);
+    assert_eq!((estimate(0), estimate(1)), (Some(3), None));
+
+    builder.rewind(changed);
+    assert_eq!((estimate(0), estimate(1)), (Some(1), Some(8)));
+    builder.set(0, Sym::Imm(4));
+    builder.rewind(start);
+    assert!(builder.is_untouched(0) && builder.is_untouched(1));
+    assert_eq!((estimate(0), estimate(1)), (Some(0x1000), Some(7)));
 }
 
 #[test]

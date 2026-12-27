@@ -91,10 +91,13 @@ pub(super) enum Unary {
 const WIDE: bool = true;
 const NARROW: bool = false;
 
-#[derive(Default)]
 pub(super) struct Encoder(Vec<u8>);
 
 impl Encoder {
+    pub(super) fn new(buffer: Vec<u8>) -> Self {
+        Self(buffer)
+    }
+
     pub(super) fn finish(self) -> Vec<u8> {
         self.0
     }

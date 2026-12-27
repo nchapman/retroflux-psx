@@ -145,9 +145,9 @@ impl Assembler for Asm {
     const DIVIDES: bool = true;
     const SITE: u32 = 4;
 
-    fn new(origin: u32) -> Self {
+    fn new(origin: u32, buffer: Vec<u8>) -> Self {
         Self {
-            e: Encoder::default(),
+            e: Encoder::new(buffer),
             origin: origin / 4,
         }
     }
@@ -157,8 +157,7 @@ impl Assembler for Asm {
     }
 
     fn finish(self) -> Vec<u8> {
-        let words = self.e.finish();
-        words.into_iter().flat_map(u32::to_le_bytes).collect()
+        self.e.finish()
     }
 
     fn trampoline(&mut self) -> u32 {
@@ -381,17 +380,25 @@ impl Assembler for Asm {
         self.e.set_control(T0);
     }
 
-    fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label {
+    fn enter_region(&mut self, region: &Region, address: R, width: Width, low: u32) -> Label {
         let (address, e) = (w(address), &mut self.e);
         let mask = (region.size - 1) & !(width.bytes() - 1);
+        let bits = region.mask | low;
         if region.value == 0 {
-            if !e.tst_imm(address, region.mask) {
-                e.imm(T1, region.mask);
+            // Without its top bit, both ends of an address can be next to each
+            // other, which one constant can test.
+            let shifted = bits << 1 | 1;
+            if e.tst_imm(address, bits) {
+            } else if bits >> 31 == 0 && encode::bitmask(shifted).is_some() {
+                e.lsl_imm(T1, address, 1);
+                e.tst_imm(T1, shifted);
+            } else {
+                e.imm(T1, bits);
                 e.tst(address, T1);
             }
         } else {
-            if !e.and_imm(T1, address, region.mask) {
-                e.imm(T1, region.mask);
+            if !e.and_imm(T1, address, bits) {
+                e.imm(T1, bits);
                 e.and(T1, address, T1);
             }
             if !e.cmp_imm(T1, region.value) {
@@ -405,6 +412,12 @@ impl Assembler for Asm {
             e.and(T1, address, T1);
         }
         miss
+    }
+
+    fn branch_if_any(&mut self, r: R, bits: u32) -> Label {
+        let done = self.e.tst_imm(w(r), bits);
+        debug_assert!(done, "a run of ones");
+        self.e.b_cond(Cc::Ne)
     }
 
     fn avoid_code(&mut self) -> Label {

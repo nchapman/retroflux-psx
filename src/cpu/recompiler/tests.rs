@@ -24,6 +24,16 @@ impl Board {
         }
     }
 
+    // With nothing compiled.
+    fn copy(&self) -> Self {
+        Self {
+            ram: self.ram.clone(),
+            scratch: self.scratch.clone(),
+            device: self.device.clone(),
+            ..Self::new()
+        }
+    }
+
     // Step over an instruction that traps, with its branch if it has one.
     fn place_handler(&mut self) {
         self.place(
@@ -207,6 +217,14 @@ fn compare(program: &[u32], start: &Cpu, name: &str) {
             actual.cpu.registers.gte.read_control(reg),
             expected.cpu.registers.gte.read_control(reg),
             "geometry control register {reg} in {}",
+            listing()
+        );
+    }
+    for reg in [8, 12, 13, 14] {
+        assert_eq!(
+            actual.cpu.cop0[reg],
+            expected.cpu.cop0[reg],
+            "control register {reg} in {}",
             listing()
         );
     }
@@ -478,6 +496,19 @@ fn a_second_load_cancels_the_first_after_a_branch() {
 }
 
 #[test]
+fn a_load_that_adds_to_another_shows_neither_to_the_next_instruction() {
+    let program = [
+        0x9b49_000c, // lwr r9,12(r26)
+        0x9b89_0008, // lwr r9,8(r28)
+        0x0120_4021, // move r8,r9
+        0x0120_5021, // move r10,r9
+    ];
+    let mut start = bases().to_vec();
+    start.push((9, 2));
+    compare(&program, &cpu(&start), "load that adds");
+}
+
+#[test]
 fn a_long_run_of_loads_takes_its_time() {
     // The same register, then two in turn.
     let one = [0x8f48_0000; 1000];
@@ -522,5 +553,170 @@ fn an_instruction_that_changed_sees_a_load_in_the_slot_land_late() {
             0x0000_0000, // becomes addu r4,r3,zero
         ];
         compare(&program, &start, "late load");
+    }
+}
+
+// Whatever a loaded state brings has to go on as it did when it was saved.
+#[test]
+fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
+    let mut r = Random(0x0dd_ba11_cafe_f00d);
+    for round in 0..400 {
+        let mut start: Vec<(usize, u32)> = bases().into();
+        start.push((24, 6));
+        for reg in 1..12 {
+            start.push((reg, r.next()));
+        }
+        // Each time around, other memory is behind every base.
+        let length = 4 + r.below(40);
+        let mut program: Vec<u32> = (0..length).map(|_| instruction(&mut r)).collect();
+        for at in (0..program.len().saturating_sub(8)).step_by(7) {
+            program[at] = r.pick(&[4, 5]) << 26 | r.below(12) << 21 | r.below(12) << 16 | 3;
+        }
+        program.extend([
+            0,
+            0x0340_c825, // move r25,r26
+            0x0360_d025, // move r26,r27
+            0x0380_d825, // move r27,r28
+            0x0320_e025, // move r28,r25
+            0x2718_ffff, // addiu r24,r24,-1
+        ]);
+        let back = 0xffff - program.len() as u32;
+        program.extend([0x1700_0000 | back, 0]); // bne r24,r0,start
+        program.extend(LOOP);
+
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        let Some(mut recompiler) = Recompiler::new() else {
+            return;
+        };
+        let mut board = Board::new();
+        board.place_handler();
+        board.place(PROGRAM, &program);
+        let mut cpu = cpu(&start);
+        let stops: Vec<u64> = (0..60).map(|_| u64::from(1 + r.below(120))).collect();
+        let saved_at = r.below(30) as usize;
+        let mut saved = None;
+        let go = |cpu: &mut Cpu, board: &mut Board, by: &mut Recompiler, stop, log: &mut Vec<_>| {
+            let deadline = cpu.cycles + stop;
+            by.run(cpu, board, deadline);
+            log.push((cpu.cycles, cpu.pc, cpu.registers.gpr, board.device.len()));
+        };
+        for (i, &stop) in stops.iter().enumerate() {
+            if i == saved_at {
+                saved = Some((cpu.clone(), board.copy()));
+                old.clear();
+            }
+            go(&mut cpu, &mut board, &mut recompiler, stop, &mut old);
+        }
+        let (mut cpu, mut board) = saved.expect("saved during the run");
+        let mut recompiler = Recompiler::new().expect("worked before");
+        for &stop in &stops[saved_at..] {
+            go(&mut cpu, &mut board, &mut recompiler, stop, &mut new);
+        }
+        let differs = old.iter().zip(&new).position(|(a, b)| a != b);
+        assert!(
+            differs.is_none(),
+            "round {round}: step {differs:?} after loading, at cycle {} and {}",
+            old[differs.unwrap_or(0)].0,
+            new[differs.unwrap_or(0)].0,
+        );
+    }
+}
+
+#[test]
+fn misaligned_accesses_trap() {
+    let i = |op: u32, rs: u32, rt: u32, imm: u32| op << 26 | rs << 21 | rt << 16 | imm;
+    for (op, offsets) in [
+        (33, &[1][..]),   // lh
+        (37, &[1, 3]),    // lhu
+        (35, &[1, 2, 3]), // lw
+        (41, &[1, 3]),    // sh
+        (43, &[1, 2, 3]), // sw
+        (50, &[2]),       // lwc2
+        (58, &[1]),       // swc2
+    ] {
+        for &offset in offsets {
+            for base in 26..29 {
+                let access = i(op, base, 4, offset);
+                let programs: [&[u32]; 5] = [
+                    &[0x2484_0001, access, 0x2484_0001], // addiu r4,r4,1 around it
+                    // In the slot of a branch that is taken, and one that is not.
+                    &[0x2484_0001, 0x1000_0002, access, 0x2484_0010, 0x2484_0100],
+                    &[0x2484_0001, 0x1400_0002, access, 0x2484_0010, 0x2484_0100],
+                    // While something else loads.
+                    &[0x8f45_0004, access, 0x00a4_3021],
+                    // From an address that the block knows.
+                    &[0x3c08_8004, i(op, 8, 4, offset), 0x2484_0001],
+                ];
+                for program in programs {
+                    let mut start = bases().to_vec();
+                    start.extend([(4, 0x1234_5678), (5, 99)]);
+                    compare(
+                        program,
+                        &cpu(&start),
+                        &format!("op {op} at {base}+{offset}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn half_a_word_reaches_a_device_as_half_a_word() {
+    // The base is computed, so the block has to find out where it is.
+    for op in [34, 38, 42, 46] {
+        for offset in 0..4 {
+            let access = op << 26 | 8 << 21 | 4 << 16 | offset;
+            let program = [0x0380_4021, access, 0, 0x2484_0001]; // move r8,r28
+            let mut start = bases().to_vec();
+            start.push((4, 0x1234_5678));
+            compare(&program, &cpu(&start), &format!("op {op} at {offset}"));
+        }
+    }
+}
+
+fn assert_takes_as_long(program: &[u32], name: &str) {
+    // Go to the loop, or the block before it would run it once.
+    let to_loop = [0, 0x1000_0001, 0];
+    let program: Vec<u32> = program.iter().copied().chain(to_loop).chain(LOOP).collect();
+    let start = cpu(&bases());
+    let expected = interpret(&program, &start).cycles;
+    let Some(actual) = recompile(&program, &start) else {
+        return;
+    };
+    let actual = actual.cycles;
+    assert!(
+        actual.abs_diff(expected) <= 2,
+        "{name}: {actual} cycles, not {expected}"
+    );
+}
+
+#[test]
+fn a_geometry_command_is_waited_for_in_the_next_block() {
+    const NCCT: u32 = 0x4a00_003f;
+    for (name, access) in [
+        ("mfc2", 0x4808_7000),
+        ("cfc2", 0x4848_f800),
+        ("mtc2", 0x4888_0000),
+        ("swc2", 0xeb4e_0000),
+        ("command", 0x4a00_0006),
+    ] {
+        assert_takes_as_long(&[NCCT, 0x1000_0001, 0, access, 0, 0x4808_7000], name);
+    }
+    // Also when the interpreter ran one of the two.
+    let refused = 0x4080_1800; // mtc0 r0,bpc
+    assert_takes_as_long(&[NCCT, refused, 0x4808_7000], "interpreter next");
+}
+
+#[test]
+fn a_load_for_the_geometry_unit_waits_for_it_first() {
+    assert_takes_as_long(&[0x4a00_003f, 0xcb40_0000, 0, 0], "lwc2");
+}
+
+#[test]
+fn the_scratchpad_takes_as_long_wherever_its_address_came_from() {
+    for base in [0x0360_4021, 0x3c08_1f80] {
+        let program = [base, 0x8d09_0000, 0, 0x2529_0001, 0x2529_0001, 0x2529_0001];
+        assert_takes_as_long(&program, "scratchpad");
     }
 }

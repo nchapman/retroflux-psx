@@ -3,7 +3,7 @@
 #![allow(unsafe_code, reason = "maps, fills and enters executable memory")]
 
 use crate::compiler::Runtime;
-use crate::emit::{self, Assembler, Site};
+use crate::emit::{self, Assembler, Buffers, Site};
 use crate::host::{self, Asm};
 use crate::ir::Block;
 use crate::{FloatMode, Layout};
@@ -16,17 +16,11 @@ pub(crate) struct Code {
     used: usize,
     prologue: usize,
     leave: u32,
+    buffers: Buffers,
 }
 
 // SAFETY: this owns its mapping, like a `Vec`.
 unsafe impl Send for Code {}
-
-pub(crate) struct Emitted {
-    /// Where the block starts.
-    pub entry: u32,
-    /// Branches that can go straight to another block, and its guest address.
-    pub sites: Vec<Site>,
-}
 
 /// Why there is no code for a block.
 pub(crate) enum Refused {
@@ -44,8 +38,9 @@ impl Code {
             used: 0,
             prologue: 0,
             leave: 0,
+            buffers: Buffers::default(),
         };
-        let mut asm = Asm::new(0);
+        let mut asm = Asm::new(0, Vec::new());
         code.leave = asm.trampoline();
         code.append(&asm.finish())?;
         code.prologue = code.used;
@@ -56,17 +51,26 @@ impl Code {
         self.used = self.prologue;
     }
 
+    /// Returns where the block starts.
     pub(crate) fn emit(
         &mut self,
         block: &Block,
         layout: &Layout,
         first: u32,
-    ) -> Result<Emitted, Refused> {
+    ) -> Result<u32, Refused> {
         let entry = self.used as u32;
-        let (bytes, sites) =
-            emit::block(block, layout, first, entry, self.leave).ok_or(Refused::TooLarge)?;
-        self.append(&bytes).ok_or(Refused::Full)?;
-        Ok(Emitted { entry, sites })
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let done = emit::block(block, layout, first, entry, self.leave, &mut buffers)
+            .ok_or(Refused::TooLarge)
+            .and_then(|()| self.append(&buffers.code).ok_or(Refused::Full));
+        self.buffers = buffers;
+        done.map(|()| entry)
+    }
+
+    /// The branches of the last block that can go straight to another, and its
+    /// guest address.
+    pub(crate) fn sites(&self) -> &[Site] {
+        &self.buffers.sites
     }
 
     fn append(&mut self, bytes: &[u8]) -> Option<()> {

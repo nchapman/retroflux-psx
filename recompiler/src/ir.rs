@@ -113,13 +113,27 @@ pub struct Access {
     /// The [`crate::Region`] this is expected to hit. Anything else, and
     /// every access without an expectation, calls the [`crate::Machine`].
     pub region: Option<u8>,
-    /// Try the other region too before that, for so many more cycles, or
-    /// fewer.
-    pub other: Option<i8>,
+    /// Try the other region too before that. Hitting either then takes so
+    /// many more cycles, or fewer.
+    pub extra: Option<[i8; 2]>,
     /// Cycles since the start of the block.
     pub clock: u32,
     /// Passed to the machine unchanged, up to 255.
     pub note: u8,
+    /// Otherwise the low bits of an address are ignored, though a machine that
+    /// is called gets them, and a store over the block that it is in shows only
+    /// when the block runs again.
+    pub retry: Option<Retry>,
+}
+
+/// Have the core interpret an access that generated code cannot do right. See
+/// [`Builder::retry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub(crate) leave: u32,
+    /// Whether any address will do. If not, one that is not a multiple of the
+    /// width has to be tried again.
+    pub(crate) rounds: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +149,7 @@ pub(crate) enum Op {
     // Which of the lists of products to add.
     Dot(FloatMode, u32),
     Load(Access, Arg, bool),
+    // The machine may be called for either.
     Store(Access, Arg, Arg),
     Call { id: u32, arg: Arg, clock: u32 },
     ExitIf(Cond, Arg, Arg, u32),
@@ -161,6 +176,17 @@ impl Op {
         }
     }
 
+    /// Where it leaves the block, if it can.
+    pub(crate) fn leave(&self) -> Option<u32> {
+        match *self {
+            Self::Exit(leave) | Self::ExitIf(.., leave) => Some(leave),
+            Self::Load(access, ..) | Self::Store(access, ..) => {
+                access.retry.map(|retry| retry.leave)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether it can go when nothing uses its value.
     pub(crate) fn is_pure(&self) -> bool {
         matches!(
@@ -176,13 +202,14 @@ impl Op {
 }
 
 /// Leaving the block: registers to write back, then where to go.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Leave {
     pub target: Arg,
     pub cost: u32,
     /// The core has to interpret the instruction there.
     pub interpret: bool,
-    pub writes: Vec<(u8, Arg)>,
+    // Where these are in the list for the whole block.
+    writes: (u32, u32),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -194,27 +221,44 @@ struct Slot {
     changed: bool,
 }
 
+#[derive(Default)]
 struct Inner {
-    ops: Vec<Op>,
-    leaves: Vec<Leave>,
-    dots: Vec<Vec<[Arg; 2]>>,
+    block: Block,
     slots: Vec<Slot>,
-    sources: Vec<(u32, u32)>,
+    // One bit for each slot that is dirty.
+    dirty: u128,
+    // What slots held before each change, to go back to a mark.
+    undo: Vec<(u8, Slot)>,
     // Reads of registers after a call changed them.
     later: Vec<u32>,
 }
 
+impl Inner {
+    fn change(&mut self, slot: usize, new: Slot) {
+        let old = std::mem::replace(&mut self.slots[slot], new);
+        self.undo.push((slot as u8, old));
+        self.track(slot);
+    }
+
+    fn track(&mut self, slot: usize) {
+        let dirty = u128::from(self.slots[slot].dirty);
+        self.dirty = self.dirty & !(1 << slot) | dirty << slot;
+    }
+}
+
 /// Records one block. Values borrow it, so use them only while it is open.
+#[derive(Default)]
 pub struct Builder(RefCell<Inner>);
 
 impl fmt::Debug for Builder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let inner = self.0.borrow();
-        for (i, op) in inner.ops.iter().enumerate() {
+        for (i, op) in inner.block.ops.iter().enumerate() {
             writeln!(f, "{i:4} {op:?}")?;
         }
-        for (i, leave) in inner.leaves.iter().enumerate() {
-            writeln!(f, "exit {i} {leave:x?}")?;
+        for (i, leave) in inner.block.leaves.iter().enumerate() {
+            let writes = inner.block.writes(leave);
+            writeln!(f, "exit {i} {leave:x?} {writes:x?}")?;
         }
         Ok(())
     }
@@ -224,43 +268,60 @@ impl fmt::Debug for Builder {
 pub struct Mark {
     ops: usize,
     leaves: usize,
-    slots: Vec<Slot>,
+    writes: usize,
+    undo: usize,
 }
 
 /// The finished block.
+#[derive(Default)]
 pub(crate) struct Block {
     pub ops: Vec<Op>,
     pub leaves: Vec<Leave>,
+    writes: Vec<(u8, Arg)>,
     pub dots: Vec<Vec<[Arg; 2]>>,
     pub sources: Vec<(u32, u32)>,
 }
 
+impl Block {
+    /// The registers to write back, and with what.
+    pub fn writes(&self, leave: &Leave) -> &[(u8, Arg)] {
+        let (start, end) = leave.writes;
+        &self.writes[start as usize..end as usize]
+    }
+}
+
 impl Builder {
+    #[cfg(test)]
     pub(crate) fn new(slots: usize) -> Self {
-        Self(RefCell::new(Inner {
-            ops: Vec::with_capacity(128),
-            leaves: Vec::new(),
-            dots: Vec::new(),
-            slots: vec![Slot::default(); slots],
-            sources: Vec::new(),
-            later: Vec::new(),
-        }))
+        let mut builder = Self::default();
+        builder.reset(slots);
+        builder
     }
 
-    pub(crate) fn finish(self) -> Block {
-        let inner = self.0.into_inner();
-        Block {
-            ops: inner.ops,
-            leaves: inner.leaves,
-            dots: inner.dots,
-            sources: inner.sources,
-        }
+    /// Start another block, in the memory of the last one.
+    pub(crate) fn reset(&mut self, slots: usize) {
+        let inner = self.0.get_mut();
+        let block = &mut inner.block;
+        block.ops.clear();
+        block.leaves.clear();
+        block.writes.clear();
+        block.dots.clear();
+        block.sources.clear();
+        inner.slots.clear();
+        inner.slots.resize(slots, Slot::default());
+        inner.dirty = 0;
+        inner.undo.clear();
+        inner.later.clear();
+    }
+
+    pub(crate) fn block(&mut self) -> &Block {
+        &self.0.get_mut().block
     }
 
     fn push(&self, op: Op) -> Sym<'_> {
         let mut inner = self.0.borrow_mut();
-        inner.ops.push(op);
-        Sym::Val(self, inner.ops.len() as u32 - 1)
+        inner.block.ops.push(op);
+        Sym::Val(self, inner.block.ops.len() as u32 - 1)
     }
 
     /// The guest register in `slot`, as of now.
@@ -272,9 +333,15 @@ impl Builder {
             None => {
                 let value = self.push(Op::Get(slot as u8));
                 let mut inner = self.0.borrow_mut();
-                let id = inner.ops.len() as u32 - 1;
-                let current = &mut inner.slots[slot];
-                current.value = Some(value.arg());
+                let id = inner.block.ops.len() as u32 - 1;
+                let current = inner.slots[slot];
+                inner.change(
+                    slot,
+                    Slot {
+                        value: Some(value.arg()),
+                        ..current
+                    },
+                );
                 if current.changed {
                     inner.later.push(id);
                 }
@@ -286,14 +353,15 @@ impl Builder {
     /// Change a guest register. Reaches memory only when the block is left.
     pub fn set(&self, slot: usize, value: Sym<'_>) {
         let value = value.arg();
-        let current = &mut self.0.borrow_mut().slots[slot];
+        let mut inner = self.0.borrow_mut();
         // Writing back the value it already had changes nothing.
-        if current.value != Some(value) {
-            *current = Slot {
+        if inner.slots[slot].value != Some(value) {
+            let new = Slot {
                 value: Some(value),
                 dirty: true,
                 changed: true,
             };
+            inner.change(slot, new);
         }
     }
 
@@ -314,7 +382,7 @@ impl Builder {
                 Arg::Val(id) => id,
             };
             let deeper = |arg| find(inner, arg, entry, depth.checked_sub(1)?);
-            match inner.ops[id as usize] {
+            match inner.block.ops[id as usize] {
                 Op::Get(slot) if !inner.later.contains(&id) => {
                     entry.get(usize::from(slot)).copied()
                 }
@@ -344,10 +412,37 @@ impl Builder {
         assert!((1..=4).contains(&terms.len()));
         let terms = terms.iter().map(|term| term.map(Sym::arg)).collect();
         let mut inner = self.0.borrow_mut();
-        inner.dots.push(terms);
-        let index = inner.dots.len() as u32 - 1;
+        inner.block.dots.push(terms);
+        let index = inner.block.dots.len() as u32 - 1;
         drop(inner);
         self.push(Op::Dot(mode, index))
+    }
+
+    /// Where to go if the next access cannot be done right: the core has to
+    /// interpret from `pc`, having spent `cost` cycles. Name the start of the
+    /// instruction, before it changed anything. This happens
+    ///
+    /// - if the address is not a multiple of the width, unless `rounds`;
+    /// - if `rounds` and a load misses every region, because then it is part of
+    ///   something that the machine cannot be asked for;
+    /// - after a store to the source of this very block. It will be repeated.
+    ///
+    /// None of that is checked for an address that is known already, unless it
+    /// is in the region that the access names. Its alignment never is.
+    pub fn retry(&self, rounds: bool, pc: u32, cost: u32, last: Option<(usize, Sym<'_>)>) -> Retry {
+        let leave = self.leave(Sym::Imm(pc), cost, last);
+        self.interpret_there();
+        Retry { leave, rounds }
+    }
+
+    /// Change what an earlier [`Self::load`] takes if it hits this region.
+    pub fn charge(&self, load: Sym<'_>, region: usize, cycles: i8) {
+        if let Sym::Val(_, id) = load
+            && let Op::Load(access, ..) = &mut self.0.borrow_mut().block.ops[id as usize]
+            && let Some(extra) = &mut access.extra
+        {
+            extra[region] += cycles;
+        }
     }
 
     /// Read memory, extending the result with its sign if `signed`.
@@ -385,16 +480,21 @@ impl Builder {
             let current = self.0.borrow().slots[slot];
             if let (true, Some(value)) = (current.dirty, current.value) {
                 self.push(Op::Put(slot as u8, value));
-                self.0.borrow_mut().slots[slot].dirty = false;
+                let clean = Slot {
+                    dirty: false,
+                    ..current
+                };
+                self.0.borrow_mut().change(slot, clean);
             }
         }
         let result = self.call(id, arg, clock);
         for &slot in changes {
-            self.0.borrow_mut().slots[slot] = Slot {
+            let unknown = Slot {
                 value: None,
                 dirty: false,
                 changed: true,
             };
+            self.0.borrow_mut().change(slot, unknown);
         }
         result
     }
@@ -404,23 +504,32 @@ impl Builder {
         if let Some((slot, _)) = last {
             assert!(slot < inner.slots.len(), "no slot {slot}");
         }
-        let mut writes: Vec<(u8, Arg)> = Vec::new();
-        for (i, slot) in inner.slots.iter().enumerate() {
-            let replaced = last.is_some_and(|(reg, _)| reg == i);
-            if let (true, false, Some(value)) = (slot.dirty, replaced, slot.value) {
-                writes.push((i as u8, value));
+        let Inner {
+            block,
+            slots,
+            dirty,
+            ..
+        } = &mut *inner;
+        let start = block.writes.len() as u32;
+        let mut rest = *dirty;
+        while rest != 0 {
+            let slot = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let replaced = last.is_some_and(|(reg, _)| reg == slot);
+            if let (false, Some(value)) = (replaced, slots[slot].value) {
+                block.writes.push((slot as u8, value));
             }
         }
         if let Some((slot, value)) = last {
-            writes.push((slot as u8, value.arg()));
+            block.writes.push((slot as u8, value.arg()));
         }
-        inner.leaves.push(Leave {
+        block.leaves.push(Leave {
             target: target.arg(),
             cost: cost.max(1),
             interpret: false,
-            writes,
+            writes: (start, block.writes.len() as u32),
         });
-        inner.leaves.len() as u32 - 1
+        block.leaves.len() as u32 - 1
     }
 
     /// Go to the guest address `target` if `flag` is set, having spent `cost`
@@ -451,7 +560,7 @@ impl Builder {
     }
 
     fn interpret_there(&self) {
-        if let Some(leave) = self.0.borrow_mut().leaves.last_mut() {
+        if let Some(leave) = self.0.borrow_mut().block.leaves.last_mut() {
             leave.interpret = true;
         }
     }
@@ -464,42 +573,51 @@ impl Builder {
 
     /// Whether the block has been left on every path.
     pub fn is_closed(&self) -> bool {
-        matches!(self.0.borrow().ops.last(), Some(Op::Exit(_)))
+        matches!(self.0.borrow().block.ops.last(), Some(Op::Exit(_)))
     }
 
     /// The block depends on this memory, by offset into its [`crate::CodeMap`].
     /// Name whole words.
     pub fn source(&self, start: u32, end: u32) {
         let mut inner = self.0.borrow_mut();
-        match inner.sources.last_mut() {
+        match inner.block.sources.last_mut() {
             // Guests with short instructions name each word more than once.
             Some(last) if last.0 <= start && end <= last.1 => {}
             Some(last) if last.1 == start => last.1 = end,
-            _ => inner.sources.push((start, end)),
+            _ => inner.block.sources.push((start, end)),
         }
     }
 
-    /// Remember this point, in case what follows cannot be recorded.
+    /// Remember this point, in case what follows cannot be recorded. This is
+    /// cheap enough to do before every instruction.
     pub fn mark(&self) -> Mark {
         let inner = self.0.borrow();
         Mark {
-            ops: inner.ops.len(),
-            leaves: inner.leaves.len(),
-            slots: inner.slots.clone(),
+            ops: inner.block.ops.len(),
+            leaves: inner.block.leaves.len(),
+            writes: inner.block.writes.len(),
+            undo: inner.undo.len(),
         }
     }
 
     /// Forget everything since `mark`, except for the memory it came from.
+    /// Marks from after it are no longer any use.
     pub fn rewind(&self, mark: Mark) {
         let mut inner = self.0.borrow_mut();
-        inner.ops.truncate(mark.ops);
-        inner.leaves.truncate(mark.leaves);
-        inner.slots = mark.slots;
+        inner.block.ops.truncate(mark.ops);
+        inner.block.leaves.truncate(mark.leaves);
+        inner.block.writes.truncate(mark.writes);
+        while inner.undo.len() > mark.undo {
+            if let Some((slot, old)) = inner.undo.pop() {
+                inner.slots[usize::from(slot)] = old;
+                inner.track(slot.into());
+            }
+        }
         inner.later.retain(|&id| (id as usize) < mark.ops);
     }
 
     fn defined(&self, id: u32) -> Op {
-        self.0.borrow().ops[id as usize]
+        self.0.borrow().block.ops[id as usize]
     }
 
     fn bin<'b>(&'b self, op: Bin, a: Sym<'b>, b: Sym<'b>) -> Sym<'b> {

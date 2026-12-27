@@ -51,6 +51,21 @@ impl CodeMap {
         !self.hits.is_empty()
     }
 
+    /// How many compiled words were overwritten and not yet discarded.
+    pub(crate) fn hits(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// The offset of the last word to be overwritten, plus one, if there are
+    /// more than `before`. Otherwise 0.
+    pub(crate) fn changed(&self, before: usize) -> u32 {
+        if self.hits.len() > before {
+            self.hits.last().map_or(0, |offset| offset + 1)
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn take_hits(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.hits)
     }

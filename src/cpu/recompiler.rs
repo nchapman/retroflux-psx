@@ -7,14 +7,14 @@
 //! - Fetches from the instruction cache always hit.
 //! - A load in the last branch slot of a block has landed by the next block.
 //!   Where the target is known and would notice, the interpreter runs instead.
-//! - Misaligned addresses are rounded down, not faults.
-//! - Storing part of a word to a device (SWL, SWR) through an address computed
-//!   in the same block reads and writes the whole word.
-//! - A block that overwrites its own later instructions can still run the old
-//!   ones, if it computed the address. Hardware does so too for instructions
-//!   that it already fetched.
-//! - A geometry command that is still running when a block ends is done by
-//!   the next one.
+//! - The length of a multiplication is a guess, and it is done by the next
+//!   block.
+//!
+//! Misaligned addresses, parts of words in devices and blocks that overwrite
+//! themselves are left to the interpreter as they come up.
+//!
+//! What a block does and how long it takes depends on nothing but its code. So
+//! a loaded state goes on exactly as when it was saved.
 //!
 //! Anything that can change the CPU's mode is left to the interpreter.
 //!
@@ -27,10 +27,6 @@
 //! - Texels come straight from VRAM. A program that changes a texture and draws
 //!   with what the console still has cached looks different. So does one that
 //!   draws with the area that it is drawing to.
-//! - What a block costs depends on the registers when it was first recorded.
-//!   Loading a state discards the blocks, so the game goes on correctly but
-//!   not identically to a machine that kept running. Netplay and run-ahead
-//!   need the interpreter.
 
 mod record;
 #[cfg(test)]
@@ -66,6 +62,8 @@ enum Task {
     ReadGeometry(u32),
     WriteGeometry(u32),
     ReadCop0(u32),
+    // Wait for the last command.
+    WaitGeometry,
 }
 
 impl Task {
@@ -75,6 +73,7 @@ impl Task {
             Self::ReadGeometry(register) => 1 << 28 | register,
             Self::WriteGeometry(register) => 2 << 28 | register,
             Self::ReadCop0(register) => 3 << 28 | register,
+            Self::WaitGeometry => 4 << 28,
         }
     }
 
@@ -84,7 +83,8 @@ impl Task {
             0 => Self::Command(id),
             1 => Self::ReadGeometry(register),
             2 => Self::WriteGeometry(register),
-            _ => Self::ReadCop0(register),
+            3 => Self::ReadCop0(register),
+            _ => Self::WaitGeometry,
         }
     }
 }
@@ -149,12 +149,19 @@ impl<B: Compiled> Machine for Session<'_, B> {
     }
 
     #[inline]
-    fn call(&mut self, _: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
-        // The recorder accounts for the time that these take.
+    fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
+        // The recorder accounts for the time that these take, other than to
+        // wait for a command from before the block.
+        let mut wait = |done: u64| clock.charge(done.saturating_sub(clock.now()) as i32);
         let geometry = &mut self.cpu.registers.gte;
         match Task::decode(id) {
             Task::Command(word) => {
-                let _ = geometry.execute(word);
+                wait(self.cpu.gte_done);
+                self.cpu.gte_done = clock.now() + geometry.execute(word);
+                0
+            }
+            Task::WaitGeometry => {
+                wait(self.cpu.gte_done);
                 0
             }
             Task::ReadGeometry(register) => geometry.read_data(register as usize),
@@ -228,7 +235,7 @@ impl Recompiler {
         }
     }
 
-    // Returns false if the next instruction is one for the interpreter.
+    // Returns false if the interpreter has to run the next instruction.
     fn enter<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) -> bool {
         let (pc, now, geometry) = (cpu.pc, cpu.cycles, self.geometry);
         let mut session = Session { cpu, bus };

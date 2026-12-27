@@ -7,11 +7,6 @@ use crate::ir::Block;
 
 pub(crate) enum Code {}
 
-pub(crate) struct Emitted {
-    pub entry: u32,
-    pub sites: Vec<(u32, u32)>,
-}
-
 pub(crate) enum Refused {
     Full,
 }
@@ -28,12 +23,10 @@ impl Code {
     pub(crate) fn new(_: usize) -> Option<Self> {
         None
     }
-    pub(crate) fn emit(
-        &mut self,
-        _: &Block,
-        _: &crate::Layout,
-        _: u32,
-    ) -> Result<Emitted, Refused> {
+    pub(crate) fn emit(&mut self, _: &Block, _: &crate::Layout, _: u32) -> Result<u32, Refused> {
+        match *self {}
+    }
+    pub(crate) fn sites(&self) -> &[(u32, u32)] {
         match *self {}
     }
     pub(crate) fn clear(&mut self) {

@@ -52,8 +52,7 @@ impl Cc {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Encoder(Vec<u32>);
+pub(super) struct Encoder(Vec<u8>);
 
 /// Encodes a run of ones, repeated and rotated, as `and` and friends take it.
 pub(super) fn bitmask(n: u32) -> Option<u32> {
@@ -72,11 +71,14 @@ pub(super) fn bitmask(n: u32) -> Option<u32> {
     let within = u32::MAX >> (32 - size);
     let element = n & within;
     let ones = element.count_ones();
-    let run = u32::MAX >> (32 - ones);
-    let rotation = (0..size).find(|&r| {
-        let rotated = run >> r | if r == 0 { 0 } else { run << (size - r) };
-        rotated & within == element
-    })?;
+    // Rotating a run right moves its low end to the top.
+    let at_bottom = element.trailing_ones();
+    let gap = (element >> at_bottom).trailing_zeros();
+    let rotation = if at_bottom == 0 {
+        (element >> gap == u32::MAX >> (32 - ones)).then_some(size - gap)
+    } else {
+        (at_bottom == ones || gap == size - ones).then_some(ones - at_bottom)
+    }?;
     let pattern = !(size * 2 - 1) & 0x3f | (ones - 1);
     Some(rotation << 16 | pattern << 10)
 }
@@ -92,16 +94,20 @@ fn add_immediate(n: u32) -> Option<u32> {
 }
 
 impl Encoder {
-    pub(super) fn finish(self) -> Vec<u32> {
+    pub(super) fn new(buffer: Vec<u8>) -> Self {
+        Self(buffer)
+    }
+
+    pub(super) fn finish(self) -> Vec<u8> {
         self.0
     }
 
     pub(super) fn len(&self) -> u32 {
-        self.0.len() as u32
+        self.0.len() as u32 / 4
     }
 
     fn put(&mut self, word: u32) {
-        self.0.push(word);
+        self.0.extend_from_slice(&word.to_le_bytes());
     }
 
     fn rrr(&mut self, op: u32, d: W, n: W, m: W) {
@@ -391,12 +397,14 @@ impl Encoder {
     /// Point an earlier branch here.
     pub(super) fn bind(&mut self, label: Label) {
         let distance = self.len() - label.0;
-        let word = &mut self.0[label.0 as usize];
-        if *word >> 26 == 5 {
-            *word |= distance & 0x03ff_ffff;
+        let word = &mut self.0.as_chunks_mut::<4>().0[label.0 as usize];
+        let branch = u32::from_le_bytes(*word);
+        let distance = if branch >> 26 == 5 {
+            distance & 0x03ff_ffff
         } else {
-            *word |= (distance & 0x7_ffff) << 5;
-        }
+            (distance & 0x7_ffff) << 5
+        };
+        *word = (branch | distance).to_le_bytes();
     }
 }
 

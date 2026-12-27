@@ -219,9 +219,9 @@ impl Assembler for Asm {
     const DIVIDES: bool = true;
     const SITE: u32 = 5;
 
-    fn new(origin: u32) -> Self {
+    fn new(origin: u32, buffer: Vec<u8>) -> Self {
         Self {
-            e: Encoder::default(),
+            e: Encoder::new(buffer),
             origin,
         }
     }
@@ -436,19 +436,25 @@ impl Assembler for Asm {
         self.e.set_control(RUNTIME, control);
     }
 
-    fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label {
+    fn enter_region(&mut self, region: &Region, address: R, width: Width, low: u32) -> Label {
         let mask = (region.size - 1) & !(width.bytes() - 1);
+        let bits = region.mask | low;
         if region.value == 0 {
-            self.e.test_imm(r(address), region.mask);
+            self.e.test_imm(r(address), bits);
         } else {
             self.e.mov(SI, r(address));
-            self.e.alu_imm(Alu::And, SI, region.mask);
+            self.e.alu_imm(Alu::And, SI, bits);
             self.e.alu_imm(Alu::Cmp, SI, region.value);
         }
         let miss = self.e.branch(Cc::Ne);
         self.e.mov(SI, r(address));
         self.e.alu_imm(Alu::And, SI, mask);
         miss
+    }
+
+    fn branch_if_any(&mut self, register: R, bits: u32) -> Label {
+        self.e.test_imm(r(register), bits);
+        self.e.branch(Cc::Ne)
     }
 
     fn avoid_code(&mut self) -> Label {

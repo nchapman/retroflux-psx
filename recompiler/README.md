@@ -72,7 +72,7 @@ impl Toy {
                 1 => b.set(d, add_scaled(b.get(d), n)),
                 2 => {
                     b.store(Sym::Imm(n), b.get(d), Access {
-                        width: Width::Word, region: Some(0), other: None, clock: cost, note: 0,
+                        width: Width::Word, region: Some(0), extra: None, clock: cost, note: 0, retry: None,
                     });
                     // It may have changed the next instruction. A real core
                     // would only stop here if the address is close.

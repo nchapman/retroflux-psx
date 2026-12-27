@@ -119,7 +119,7 @@ macro_rules! callable {
 }
 
 callable!(type LoadFn = fn(*mut Runtime, u32, u32) -> u32);
-callable!(type StoreFn = fn(*mut Runtime, u32, u32, u32));
+callable!(type StoreFn = fn(*mut Runtime, u32, u32, u32) -> u32);
 callable!(type CallFn = fn(*mut Runtime, u32, u32, u32) -> u32);
 callable!(type DivideFn = fn(*mut Runtime, u32, u32) -> u32);
 callable!(type MulAddFn = fn(*mut Runtime, u32, u32, u32) -> u32);
@@ -252,7 +252,7 @@ fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
     value
 }
 
-fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
+fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) -> u32 {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
     let [address, value] = runtime.compute_as_usual([address, value]);
@@ -260,8 +260,11 @@ fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
         runtime,
         offset: about >> 16,
     };
+    let before = machine.code_map().hits();
     machine.store(&mut clock, address, about & 0xff, value);
+    let changed = machine.code_map().changed(before);
     return_to_code(machine, clock);
+    changed
 }
 
 fn call<M>(runtime: *mut Runtime, id: u32, offset: u32, arg: u32) -> u32 {
@@ -350,6 +353,8 @@ pub struct Compiler {
     // Whether any block computes with floating point.
     has_floats: bool,
     stats: Stats,
+    // Kept for the memory it has.
+    builder: Builder,
 }
 
 /// Addresses are already distinct. Spread them without the cost of `SipHash`.
@@ -406,6 +411,7 @@ impl Compiler {
             targets: no_targets(),
             has_floats: false,
             stats: Stats::default(),
+            builder: Builder::default(),
         })
     }
 
@@ -429,7 +435,7 @@ impl Compiler {
 
     /// Run guest code from `pc` until about `deadline`.
     ///
-    /// `translate` is called for an address seen for the first time. If it
+    /// `translate` is called for an address that has not come up before. If it
     /// records nothing then the answer is `None`, now and later: interpret at
     /// least one instruction instead.
     ///
@@ -450,9 +456,12 @@ impl Compiler {
         let block = match self.by_pc.get(&pc) {
             Some(&block) => block,
             None => {
-                let builder = Builder::new(self.layout.slots);
+                let mut builder = std::mem::take(&mut self.builder);
+                builder.reset(self.layout.slots);
                 translate(machine, &builder);
-                self.add(pc, &builder.finish(), machine.code_map())
+                let block = self.add(pc, builder.block(), machine.code_map());
+                self.builder = builder;
+                block
             }
         };
         let entry = self.blocks[block as usize].code?;
@@ -531,15 +540,15 @@ impl Compiler {
                 self.clear(map);
                 emitted = self.code.emit(block, &self.layout, 0);
             }
-            if let Ok(emitted) = emitted {
+            if let Ok(entry) = emitted {
                 self.stats.blocks += 1;
                 self.has_floats |= block
                     .ops
                     .iter()
                     .any(|op| matches!(op, Op::Float(..) | Op::Dot(..)));
-                code = Some(emitted.entry);
+                code = Some(entry);
                 self.sites
-                    .extend(emitted.sites.into_iter().map(|(branch, pc)| Site {
+                    .extend(self.code.sites().iter().map(|&(branch, pc)| Site {
                         branch,
                         pc,
                         linked: false,

@@ -7,32 +7,43 @@ use crate::cpu::toolkit::{Pipeline, alu::Duration, execute};
 use crate::cpu::{Exception, HI, LO};
 use crate::gte::Gte;
 use retroflux_cpu::Word;
-use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Sym, Width};
+use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Retry, Sym, Width};
 
 // Long enough for most loops. The scheduler can wait for one block.
 const MAX_INSTRUCTIONS: u32 = 64;
 // How much further to look for a place to end.
 const MAX_OVERRUN: u32 = 16;
+const IN_SCRATCH: u32 = 0x1f80_0000;
 const LOAD: u32 = 5;
 const LOAD_COP: u32 = 4;
+// What a load costs more that does not follow another.
+const FIRST: u32 = 2;
 
 #[derive(Clone, Copy)]
 struct Pending<'b> {
     reg: usize,
     value: Sym<'b>,
     latency: u8,
+    origin: Origin,
 }
+
+/// A load that takes less if it turns out to be from the scratchpad: its
+/// place in [`Recorder::loads`], plus one. 0 is for everything else.
+type Origin = u8;
 
 /// The pipeline between two instructions, as [`crate::cpu::Cpu`] keeps it.
 #[derive(Clone, Copy)]
 struct State<'b> {
     pending: Option<Pending<'b>>,
     overlap: [u8; 32],
+    // Where each of those comes from.
+    origin: [Origin; 32],
     active: usize,
     // Cycles since the block began.
     cost: u32,
     product_done: u32,
-    geometry_done: u32,
+    // Unknown until the block has waited for it.
+    geometry_done: Option<u32>,
 }
 
 /// A point in the block to go back to.
@@ -40,6 +51,16 @@ struct Here<'b> {
     mark: Mark,
     state: State<'b>,
     pc: u32,
+    loads: usize,
+    hidden: usize,
+}
+
+/// Where an access goes.
+struct Target<'b> {
+    address: Sym<'b>,
+    region: Option<u8>,
+    // If not, `region` is the one to try first.
+    known: bool,
 }
 
 /// What an instruction does to the block.
@@ -52,18 +73,21 @@ pub(in crate::cpu) enum Step<'b> {
 
 pub(super) struct Recorder<'b, F> {
     builder: &'b Builder,
-    // Registers as the block is entered for the first time. Only a hint of
-    // which memory it uses.
+    // Registers as the block is entered for the first time. They decide only
+    // which memory to try first. Anything that the guest could notice has to
+    // depend on the code alone, for a loaded state comes without its blocks.
     live: [u32; ALL_SLOTS],
     fetch: F,
     geometry: bool,
     pc: u32,
     state: State<'b>,
-    // Where to start again if the instruction traps, and the cost until then.
-    retry: (u32, u32),
-    // Words of RAM that the block probably stored to. It has to end before it
-    // gets there.
-    stored: Vec<u32>,
+    // Where to start again if the interpreter has to run the instruction, and
+    // the cost until then. `None` in the slot of a branch that cannot repeat.
+    retry: Option<(u32, u32)>,
+    // Loads from an address that is not known.
+    loads: Vec<Sym<'b>>,
+    // For every cycle that one of those hid, which it was.
+    hidden: Vec<Origin>,
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
@@ -79,15 +103,17 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             fetch,
             geometry,
             pc: 0,
-            retry: (0, 0),
-            stored: Vec::new(),
+            retry: None,
+            loads: Vec::new(),
+            hidden: Vec::new(),
             state: State {
                 pending: None,
                 overlap: [0; 32],
+                origin: [0; 32],
                 active: 0,
                 cost: 0,
                 product_done: 0,
-                geometry_done: 0,
+                geometry_done: None,
             },
         }
     }
@@ -96,21 +122,27 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     /// even start.
     pub(super) fn record(&mut self, pc: u32) {
         self.pc = pc;
+        self.run();
+        // The scratchpad is too fast to hide anything.
+        for &origin in &self.hidden {
+            let load = self.loads[usize::from(origin) - 1];
+            self.builder.charge(load, SCRATCH.into(), 1);
+        }
+    }
+
+    fn run(&mut self) {
         // The last point with no load in flight.
         let mut rest = self.here();
         let mut count = 0;
         loop {
-            // The next instruction can be a branch that brings its slot along.
-            let changed = self.has_stored(self.pc) || self.has_stored(self.pc.wrapping_add(4));
-            if (changed || count >= MAX_INSTRUCTIONS) && !self.would_notice(self.pc) {
+            if count >= MAX_INSTRUCTIONS && !self.would_notice(self.pc) {
                 return self.finish(Sym::Imm(self.pc));
             }
             if self.state.pending.is_none() {
                 rest = self.here();
             }
             let word = self.issue_word(self.pc);
-            let Some(word) = word.filter(|_| !changed && count < MAX_INSTRUCTIONS + MAX_OVERRUN)
-            else {
+            let Some(word) = word.filter(|_| count < MAX_INSTRUCTIONS + MAX_OVERRUN) else {
                 return self.stop(rest, None);
             };
             let here = self.here();
@@ -131,7 +163,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         if can_overflow(word) && self.is_loading_for(word) {
             return false;
         }
-        self.retry = (self.pc, self.state.cost);
+        self.retry = Some((self.pc, self.state.cost));
         let loading = self.is_loading_for(word);
         self.tick();
         match execute(self, word) {
@@ -141,9 +173,11 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             }
             Step::Refuse => false,
             Step::Branch(taken, target) => {
-                // A trap in the slot runs the branch again as well.
-                let repeats = !loading && !links_through_register(word);
-                let done = self.slot(taken, target, repeats);
+                // The interpreter runs the branch again as well.
+                if loading || replaces_operand(word) {
+                    self.retry = None;
+                }
+                let done = self.slot(taken, target);
                 self.pc += 8;
                 done
             }
@@ -155,6 +189,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             mark: self.builder.mark(),
             state: self.state,
             pc: self.pc,
+            loads: self.loads.len(),
+            hidden: self.hidden.len(),
         }
     }
 
@@ -162,6 +198,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         self.builder.rewind(here.mark);
         self.state = here.state;
         self.pc = here.pc;
+        self.loads.truncate(here.loads);
+        self.hidden.truncate(here.hidden);
     }
 
     // End the block before an instruction it cannot hold.
@@ -212,6 +250,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             self.state.cost += 1;
         } else {
             *overlap -= 1;
+            let origin = self.state.origin[self.state.active];
+            self.hidden.extend((origin != 0).then_some(origin));
         }
     }
 
@@ -221,12 +261,12 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     }
 
     // Record the instruction after a branch, then the branch itself.
-    fn slot(&mut self, taken: Flag<'b>, target: Sym<'b>, repeats: bool) -> bool {
+    fn slot(&mut self, taken: Flag<'b>, target: Sym<'b>) -> bool {
         self.pc += 4;
         let word = self.issue_word(self.pc);
         let done = word.is_some_and(|word| {
             self.tick();
-            (repeats || !can_overflow(word)) && matches!(execute(self, word), Step::Next)
+            matches!(execute(self, word), Step::Next)
         });
         self.pc -= 4;
         if !done || target.known().is_some_and(|pc| self.would_notice(pc)) {
@@ -246,79 +286,103 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     // Whether the instruction that the block goes on to depends on the old
     // value of a register that is still being loaded.
     fn would_notice(&mut self, pc: u32) -> bool {
-        self.landing().is_some_and(|(reg, _)| {
-            // What the block wrote there is not known yet.
-            let word = self.issue_word(pc);
-            self.has_stored(pc) || word.is_some_and(|word| may_read(word, reg))
+        self.landing()
+            .is_some_and(|(reg, _)| self.issue_word(pc).is_some_and(|word| may_read(word, reg)))
+    }
+
+    // `None` if generated code cannot do this access. `partial` ones transfer
+    // part of the word that they are in, which devices can tell from the whole.
+    fn target(&self, mem: Mem, width: Width, partial: bool) -> Option<Target<'b>> {
+        let address = self.address(mem);
+        let Some(known) = address.known() else {
+            // One that was computed in this block is most likely an index
+            // into RAM.
+            let live = self.live[mem.rs].wrapping_add(mem.offset);
+            let scratch =
+                self.builder.is_untouched(mem.rs) && physical(live) & !0x3ff == IN_SCRATCH;
+            return Some(Target {
+                address,
+                region: Some(if scratch { SCRATCH } else { RAM }),
+                known: false,
+            });
+        };
+        let place = physical(known);
+        let region = match place {
+            0..0x80_0000 => Some(RAM),
+            _ if place & !0x3ff == IN_SCRATCH => Some(SCRATCH),
+            _ => None,
+        };
+        let possible = if partial {
+            region.is_some()
+        } else {
+            known & (width.bytes() - 1) == 0
+        };
+        possible.then_some(Target {
+            address: Sym::Imm(if region.is_some() { place } else { known }),
+            region,
+            known: true,
         })
     }
 
-    // The address that an access will probably have, unless it was computed in
-    // this block. Then it is most likely an index into RAM.
-    fn probable(&self, mem: Mem, address: Sym<'b>) -> Option<u32> {
-        let live = || self.live[mem.rs].wrapping_add(mem.offset);
-        address
-            .known()
-            .or_else(|| self.builder.is_untouched(mem.rs).then(live))
-    }
-
-    fn remember_store(&mut self, mem: Mem, address: Sym<'b>) {
-        self.stored
-            .extend(self.probable(mem, address).and_then(ram_word));
-    }
-
-    fn has_stored(&self, pc: u32) -> bool {
-        ram_word(pc).is_some_and(|word| self.stored.contains(&word))
-    }
-
-    // Which memory generated code should try to reach directly.
-    fn region(&self, mem: Mem, address: Sym<'b>) -> Option<u8> {
-        match self.probable(mem, address) {
-            None | Some(0..0x80_0000 | 0x8000_0000..0x8080_0000) => Some(RAM),
-            Some(0x1f80_0000..0x1f80_0400 | 0x9f80_0000..0x9f80_0400) => Some(SCRATCH),
-            _ => None,
+    // Let the interpreter repeat the instruction if need be. `None` if it
+    // could not, because one of these registers has a new value by then.
+    fn retry(&self, rounds: bool, needed: &[usize]) -> Option<Retry> {
+        let (pc, cost) = self.retry?;
+        let landing = self.landing();
+        if landing.is_some_and(|(reg, _)| needed.contains(&reg)) {
+            return None;
         }
-    }
-
-    // Part of a word is recorded as the whole word, which devices can tell.
-    fn is_partial_device(&self, mem: Mem, address: Sym<'b>, access: Lane) -> bool {
-        let is_memory =
-            |address| matches!(physical(address), 0..0x80_0000 | 0x1f80_0000..0x1f80_0400);
-        matches!(access, Lane::Left | Lane::Right)
-            && self
-                .probable(mem, address)
-                .is_some_and(|address| !is_memory(address))
+        Some(self.builder.retry(rounds, pc, cost, landing))
     }
 
     fn address(&self, mem: Mem) -> Sym<'b> {
         self.read(mem.rs).wrapping_add(Sym::Imm(mem.offset))
     }
 
-    // Charge for a read and describe it to the machine.
-    fn read_access(
+    // Read memory and charge for it. Every address that is not known counts as
+    // RAM until it turns out to be something else.
+    fn read_memory(
         &mut self,
-        width: Width,
-        region: Option<u8>,
-        consecutive: bool,
-        coprocessor: bool,
-    ) -> Access {
+        target: &Target<'b>,
+        (width, signed): (Width, bool),
+        (consecutive, coprocessor): (bool, bool),
+        retry: Option<Retry>,
+    ) -> Sym<'b> {
         self.stop_overlap();
-        let clock = self.state.cost;
         let latency = if coprocessor { LOAD_COP } else { LOAD };
-        let ram = latency + if consecutive { 0 } else { 2 };
-        // Only one of the two takes any time.
-        let (expected, other) = match region {
-            Some(SCRATCH) => (0, ram as i8),
-            _ => (ram, -(ram as i8)),
+        let ram = latency + if consecutive { 0 } else { FIRST };
+        let is_scratch = target.known && target.region == Some(SCRATCH);
+        let expected = if is_scratch { 0 } else { ram };
+        let less = if target.known { 0 } else { -(ram as i8) };
+        let access = Access {
+            width,
+            region: target.region,
+            extra: Some([0, less]),
+            clock: self.state.cost,
+            note: note(expected, consecutive, coprocessor),
+            retry,
         };
         self.state.cost += expected;
-        Access {
+        self.builder.load(target.address, signed, access)
+    }
+
+    // Writing takes no time.
+    fn write_memory(
+        &mut self,
+        target: &Target<'b>,
+        width: Width,
+        value: Sym<'b>,
+        retry: Option<Retry>,
+    ) {
+        let access = Access {
             width,
-            region,
-            other: Some(other),
-            clock,
-            note: note(expected, consecutive, coprocessor),
-        }
+            region: target.region,
+            extra: Some([0; 2]),
+            clock: self.state.cost,
+            note: 0,
+            retry,
+        };
+        self.builder.store(target.address, value, access);
     }
 
     // Retire the previous load, unless one to the same register replaces it.
@@ -327,6 +391,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             Some(load) if load.reg == reg => {
                 self.state.pending = None;
                 self.state.overlap[0] = load.latency;
+                self.state.origin[0] = load.origin;
                 Some(load.value)
             }
             _ => {
@@ -342,8 +407,15 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
 
     // --- Geometry unit. See `Gte` for what its registers do. ---
 
+    // Returns how long that took, as far as the block can know.
     fn wait_geometry(&mut self) -> u8 {
-        let stall = self.state.geometry_done.saturating_sub(self.state.cost);
+        let Some(done) = self.state.geometry_done else {
+            // A command from before the block could still be running.
+            self.call(Task::WaitGeometry, Sym::Imm(0));
+            self.state.geometry_done = Some(self.state.cost);
+            return 0;
+        };
+        let stall = done.saturating_sub(self.state.cost);
         self.state.cost += stall;
         stall as u8
     }
@@ -445,6 +517,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         };
         self.write(load.reg, load.value);
         self.state.overlap[load.reg] = load.latency;
+        self.state.origin[load.reg] = load.origin;
         self.state.active |= load.reg;
     }
 
@@ -454,8 +527,10 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
 
     fn done_unless_overflow(&mut self, dst: usize, value: Sym<'b>, overflow: Flag<'b>) -> Step<'b> {
         // Leave before the instruction. The interpreter runs it and traps.
-        self.builder
-            .interpret_if(overflow, self.retry.0, self.retry.1);
+        let Some((pc, cost)) = self.retry else {
+            return Step::Refuse;
+        };
+        self.builder.interpret_if(overflow, pc, cost);
         if self.builder.is_closed() {
             return Step::Refuse;
         }
@@ -503,15 +578,6 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
     }
 
     fn load_memory(&mut self, mem: Mem, access: Lane) -> Step<'b> {
-        let address = self.address(mem);
-        if self.is_partial_device(mem, address, access) {
-            return Step::Refuse;
-        }
-        self.end_overlaps([mem.rs]);
-        let consecutive = self.state.pending.is_some();
-        let old = self.read(mem.rt);
-        let previous = self.replace(mem.rt).unwrap_or(old);
-        let region = self.region(mem, address);
         let (width, signed) = match access {
             Lane::Byte => (Width::Byte, false),
             Lane::SignedByte => (Width::Byte, true),
@@ -519,8 +585,30 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
             Lane::SignedHalf => (Width::Half, true),
             Lane::Full | Lane::Left | Lane::Right => (Width::Word, false),
         };
-        let about = self.read_access(width, region, consecutive, false);
-        let data = self.builder.load(address, signed, about);
+        let partial = matches!(access, Lane::Left | Lane::Right);
+        let Some(target) = self.target(mem, width, partial) else {
+            return Step::Refuse;
+        };
+        // The load that this one adds to lands if the interpreter has to repeat
+        // this. The next instruction must not see that.
+        let adds = |(reg, _)| partial && !target.known && reg == mem.rt;
+        if self.landing().is_some_and(adds) && self.would_notice(self.pc.wrapping_add(4)) {
+            return Step::Refuse;
+        }
+        let retry = if target.known || width == Width::Byte {
+            None
+        } else {
+            match self.retry(partial, &[mem.rs]) {
+                None => return Step::Refuse,
+                retry => retry,
+            }
+        };
+        self.end_overlaps([mem.rs]);
+        let consecutive = self.state.pending.is_some();
+        let old = self.read(mem.rt);
+        let previous = self.replace(mem.rt).unwrap_or(old);
+        let data = self.read_memory(&target, (width, signed), (consecutive, false), retry);
+        let address = target.address;
         let value = match access {
             // Bytes from the start of the word up to the address, high in rt.
             Lane::Left => {
@@ -536,54 +624,59 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
             }
             _ => data,
         };
+        let mut origin = 0;
+        if !target.known {
+            self.loads.push(data);
+            origin = self.loads.len() as Origin;
+        }
+        let is_scratch = target.known && target.region == Some(SCRATCH);
         self.state.pending = Some(Pending {
             reg: mem.rt,
             value,
-            latency: if region == Some(SCRATCH) {
-                0
-            } else {
-                LOAD as u8
-            },
+            latency: if is_scratch { 0 } else { LOAD as u8 },
+            origin,
         });
         Step::Next
     }
 
     fn store_memory(&mut self, mem: Mem, access: Lane) -> Step<'b> {
-        let address = self.address(mem);
-        if self.is_partial_device(mem, address, access) {
+        let width = match access {
+            Lane::Byte | Lane::SignedByte => Width::Byte,
+            Lane::Half | Lane::SignedHalf => Width::Half,
+            Lane::Full | Lane::Left | Lane::Right => Width::Word,
+        };
+        let partial = matches!(access, Lane::Left | Lane::Right);
+        let Some(target) = self.target(mem, width, partial) else {
             return Step::Refuse;
-        }
-        self.remember_store(mem, address);
+        };
+        let Some(retry) = self.retry(partial, &[mem.rs, mem.rt]) else {
+            return Step::Refuse;
+        };
         self.end_overlaps([mem.rs]);
         self.end_overlaps([mem.rt]);
-        let region = self.region(mem, address);
-        let value = self.read(mem.rt);
-        let about = |width| Access {
-            width,
-            region,
-            other: Some(0),
-            clock: self.state.cost,
-            note: 0,
-        };
-        let (width, value) = match access {
-            Lane::Byte | Lane::SignedByte => (Width::Byte, value),
-            Lane::Half | Lane::SignedHalf => (Width::Half, value),
-            Lane::Full => (Width::Word, value),
-            // Replace part of the word in memory. Free, unlike a load.
-            Lane::Left | Lane::Right => {
-                let old = self.builder.load(address, false, about(Width::Word));
-                let shift = lane(address);
-                let all = Sym::Imm(u32::MAX);
-                let merged = if matches!(access, Lane::Left) {
-                    let shift = shift ^ Sym::Imm(24);
-                    old & all.shr(shift).not() | value.shr(shift)
-                } else {
-                    old & all.shl(shift).not() | value.shl(shift)
-                };
-                (Width::Word, merged)
-            }
-        };
-        self.builder.store(address, value, about(width));
+        let mut value = self.read(mem.rt);
+        // Replace part of the word in memory. Free, unlike a load.
+        let is_left = matches!(access, Lane::Left);
+        if partial {
+            let access = Access {
+                width,
+                region: target.region,
+                extra: Some([0; 2]),
+                clock: self.state.cost,
+                note: 0,
+                retry: Some(retry),
+            };
+            let old = self.builder.load(target.address, false, access);
+            let shift = lane(target.address);
+            let all = Sym::Imm(u32::MAX);
+            value = if is_left {
+                let shift = shift ^ Sym::Imm(24);
+                old & all.shr(shift).not() | value.shr(shift)
+            } else {
+                old & all.shl(shift).not() | value.shl(shift)
+            };
+        }
+        self.write_memory(&target, width, value, Some(retry));
         self.commit();
         Step::Next
     }
@@ -600,6 +693,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
             reg: rt,
             value,
             latency: 0,
+            origin: 0,
         });
         Step::Next
     }
@@ -611,9 +705,12 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let (rt, register) = ((word >> 16 & 31) as usize, (word >> 11 & 31) as usize);
         if word >> 25 & 1 != 0 {
             self.commit();
-            self.wait_geometry();
+            // The first in a block waits as it runs.
+            if self.state.geometry_done.is_some() {
+                self.wait_geometry();
+            }
             self.command(word);
-            self.state.geometry_done = self.state.cost + Gte::duration(word) as u32;
+            self.state.geometry_done = Some(self.state.cost + Gte::duration(word) as u32);
             return Step::Next;
         }
         match word >> 21 & 31 {
@@ -629,6 +726,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
                     reg: rt,
                     value,
                     latency,
+                    origin: 0,
                 });
             }
             to @ (4 | 6) => {
@@ -654,13 +752,17 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         if number != 2 || !self.geometry {
             return Step::Refuse;
         }
-        let address = self.address(mem);
+        let Some(target) = self.target(mem, Width::Word, false) else {
+            return Step::Refuse;
+        };
+        let Some(retry) = self.retry(false, &[mem.rs]) else {
+            return Step::Refuse;
+        };
         let consecutive = self.state.pending.is_some();
         self.commit();
-        let region = self.region(mem, address);
-        let about = self.read_access(Width::Word, region, consecutive, true);
-        let value = self.builder.load(address, false, about);
         self.wait_geometry();
+        let kind = (Width::Word, false);
+        let value = self.read_memory(&target, kind, (consecutive, true), Some(retry));
         self.write_geometry(mem.rt, value);
         Step::Next
     }
@@ -669,19 +771,15 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         if number != 2 || !self.geometry {
             return Step::Refuse;
         }
-        let address = self.address(mem);
-        let region = self.region(mem, address);
+        let Some(target) = self.target(mem, Width::Word, false) else {
+            return Step::Refuse;
+        };
+        let Some(retry) = self.retry(false, &[mem.rs]) else {
+            return Step::Refuse;
+        };
         self.wait_geometry();
         let value = self.read_geometry(mem.rt);
-        self.remember_store(mem, address);
-        let about = Access {
-            width: Width::Word,
-            region,
-            other: Some(0),
-            clock: self.state.cost,
-            note: 0,
-        };
-        self.builder.store(address, value, about);
+        self.write_memory(&target, Width::Word, value, Some(retry));
         self.commit();
         Step::Next
     }
@@ -712,9 +810,14 @@ fn can_overflow(word: u32) -> bool {
     word >> 26 == 8 || word >> 26 == 0 && matches!(word & 63, 32 | 34)
 }
 
-// JALR, BLTZAL and BGEZAL. They may replace the register that they read.
-fn links_through_register(word: u32) -> bool {
-    word >> 26 == 0 && word & 63 == 9 || word >> 26 == 1 && word >> 20 & 1 != 0
+// JALR, BLTZAL and BGEZAL, if they replace the register that they read.
+fn replaces_operand(word: u32) -> bool {
+    let (rs, rd) = (word >> 21 & 31, word >> 11 & 31);
+    match word >> 26 {
+        0 => word & 63 == 9 && rs == rd,
+        1 => word >> 17 & 15 == 8 && rs == 31,
+        _ => false,
+    }
 }
 
 fn may_read(word: u32, reg: usize) -> bool {

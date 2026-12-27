@@ -157,9 +157,9 @@ impl Assembler for Asm {
     const DIVIDES: bool = false;
     const SITE: u32 = 4;
 
-    fn new(origin: u32) -> Self {
+    fn new(origin: u32, buffer: Vec<u8>) -> Self {
         Self {
-            e: Encoder::default(),
+            e: Encoder::new(buffer),
             origin: origin / 4,
         }
     }
@@ -169,8 +169,7 @@ impl Assembler for Asm {
     }
 
     fn finish(self) -> Vec<u8> {
-        let words = self.e.finish();
-        words.into_iter().flat_map(u32::to_le_bytes).collect()
+        self.e.finish()
     }
 
     fn trampoline(&mut self) -> u32 {
@@ -372,20 +371,21 @@ impl Assembler for Asm {
         self.e.set_control(FAR);
     }
 
-    fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label {
+    fn enter_region(&mut self, region: &Region, address: R, width: Width, low: u32) -> Label {
         let (address, e) = (g(address), &mut self.e);
+        let bits = region.mask | low;
         if region.value == 0 {
-            let (low, ones) = (region.mask.trailing_zeros(), region.mask.count_ones());
-            if e.dp_imm(Dp::Tst, T0_UNUSED, address, region.mask) {
-            } else if region.mask >> low == u32::MAX >> (32 - ones) {
-                e.field(T1, address, low, ones);
+            let (first, ones) = (bits.trailing_zeros(), bits.count_ones());
+            if e.dp_imm(Dp::Tst, T0_UNUSED, address, bits) {
+            } else if bits >> first == u32::MAX >> (32 - ones) {
+                e.field(T1, address, first, ones);
                 e.dp_imm(Dp::Cmp, T0_UNUSED, T1, 0);
             } else {
-                e.imm(T1, region.mask);
+                e.imm(T1, bits);
                 e.dp(Dp::Tst, T0_UNUSED, address, T1);
             }
         } else {
-            e.imm(T1, region.mask);
+            e.imm(T1, bits);
             e.dp(Dp::And, T1, address, T1);
             if !e.dp_imm(Dp::Cmp, T0_UNUSED, T1, region.value) {
                 e.imm(T2, region.value);
@@ -398,6 +398,12 @@ impl Assembler for Asm {
             e.dp_imm(Dp::Bic, T1, T1, width.bytes() - 1);
         }
         miss
+    }
+
+    fn branch_if_any(&mut self, r: R, bits: u32) -> Label {
+        let done = self.e.dp_imm(Dp::Tst, T0_UNUSED, g(r), bits);
+        debug_assert!(done, "eight bits");
+        self.e.branch_if(Cc::Ne)
     }
 
     fn avoid_code(&mut self) -> Label {

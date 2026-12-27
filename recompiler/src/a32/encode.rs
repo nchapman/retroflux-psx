@@ -118,20 +118,23 @@ fn rotated(n: u32) -> Option<u32> {
 
 const ALWAYS: u32 = Cc::Always as u32;
 
-#[derive(Default)]
-pub(super) struct Encoder(Vec<u32>);
+pub(super) struct Encoder(Vec<u8>);
 
 impl Encoder {
-    pub(super) fn finish(self) -> Vec<u32> {
+    pub(super) fn new(buffer: Vec<u8>) -> Self {
+        Self(buffer)
+    }
+
+    pub(super) fn finish(self) -> Vec<u8> {
         self.0
     }
 
     pub(super) fn len(&self) -> u32 {
-        self.0.len() as u32
+        self.0.len() as u32 / 4
     }
 
     fn put(&mut self, word: u32) {
-        self.0.push(word);
+        self.0.extend_from_slice(&word.to_le_bytes());
     }
 
     /// `d = n op m`
@@ -305,6 +308,7 @@ impl Encoder {
     /// Point an earlier branch here.
     pub(super) fn bind(&mut self, label: Label) {
         let distance = self.len().wrapping_sub(label.0 + 2);
-        self.0[label.0 as usize] |= distance & 0x00ff_ffff;
+        let word = &mut self.0.as_chunks_mut::<4>().0[label.0 as usize];
+        *word = (u32::from_le_bytes(*word) | distance & 0x00ff_ffff).to_le_bytes();
     }
 }

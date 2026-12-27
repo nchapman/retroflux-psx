@@ -6,8 +6,9 @@
 
 use crate::compiler::{INTERPRET, LAST_CLOCK, describe};
 use crate::host::Asm;
-use crate::ir::{Access, Arg, Bin, Block, Cond, Leave, Op};
+use crate::ir::{Access, Arg, Bin, Block, Cond, Leave, Op, Retry};
 use crate::{FloatMode, FloatOp, Layout, Region, Width};
+use std::ops::Range;
 
 /// A host register, numbered as the host does. Those for floating point
 /// follow from 32.
@@ -82,7 +83,8 @@ pub(crate) trait Assembler: Sized {
     /// Bytes of a [`Site`].
     const SITE: u32;
 
-    fn new(origin: u32) -> Self;
+    /// Writes to `buffer`, which is empty, and gives it back in the end.
+    fn new(origin: u32, buffer: Vec<u8>) -> Self;
     fn here(&self) -> u32;
     fn finish(self) -> Vec<u8>;
 
@@ -129,9 +131,11 @@ pub(crate) trait Assembler: Sized {
     fn expect_mode(&mut self, number: u32) -> Label;
     fn enter_mode(&mut self, number: u32);
 
-    /// Branch if `address` is outside the region.
+    /// Branch if `address` is outside the region or has any of the bits `low`.
     /// Otherwise leave the offset within it in the second scratch register.
-    fn enter_region(&mut self, region: &Region, address: R, width: Width) -> Label;
+    fn enter_region(&mut self, region: &Region, address: R, width: Width, low: u32) -> Label;
+    /// Branch if a register has any of these bits, below 16.
+    fn branch_if_any(&mut self, r: R, bits: u32) -> Label;
     /// Branch if the offset in the second scratch register is close to code.
     /// Keeps the first, second and fourth.
     fn avoid_code(&mut self) -> Label;
@@ -140,7 +144,8 @@ pub(crate) trait Assembler: Sized {
     /// As `load`.
     fn store(&mut self, value: Operand, region: usize, width: Width);
 
-    /// Keeps the clock where a [`crate::Clock`] finds it.
+    /// Keeps the clock where a [`crate::Clock`] finds it. [`Function::Store`]
+    /// answers as [`CodeMap::changed`] does.
     fn call(&mut self, function: Function);
 
     fn bind(&mut self, label: Label);
@@ -170,16 +175,19 @@ struct Exit {
     at: Label,
     leave: u32,
     target: Place,
-    writes: Vec<(u8, Place)>,
+    // Where these are in the list of all exits.
+    writes: Range<usize>,
 }
 
 struct Miss {
-    at: Vec<Label>,
+    at: [Option<Label>; 2],
     back: u32,
     access: Access,
     address: Place,
     kind: MissKind,
-    live: Vec<usize>,
+    live: Set,
+    // Where to go if the core has to do it, and what to write back.
+    retry: Option<(Retry, Range<usize>)>,
     // What the code after `back` expects, by number.
     mode: Option<u32>,
 }
@@ -199,6 +207,25 @@ enum Kind {
     Any,
 }
 
+/// Small numbers, such as those of registers. Collecting them for every
+/// operation must not allocate.
+#[derive(Clone, Copy, Default)]
+struct Set(u64);
+
+impl Set {
+    fn insert(&mut self, n: usize) {
+        self.0 |= 1 << n;
+    }
+
+    fn contains(self, n: usize) -> bool {
+        self.0 & 1 << n != 0
+    }
+
+    fn iter(self) -> impl Iterator<Item = usize> {
+        (0..64).filter(move |&n| self.contains(n))
+    }
+}
+
 // The host as Rust expects it.
 const USUAL: u32 = 0;
 
@@ -215,27 +242,59 @@ enum MissKind {
     Store { value: Place },
 }
 
+/// The result of an operation.
+#[derive(Clone, Copy, Default)]
+struct Value {
+    // Index of the last operation to read it, or 0 for none.
+    last: u32,
+    // Better kept where calls preserve it, because one interrupts it.
+    crosses: bool,
+    // Starts in a register for floating point.
+    float: bool,
+    held: Option<R>,
+    spilled: Option<u32>,
+}
+
+/// Memory to use again for the next block.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    /// The code of the block.
+    pub code: Vec<u8>,
+    /// Its branches to others.
+    pub sites: Vec<Site>,
+    values: Vec<Value>,
+    // How many calls there are before each operation.
+    calls: Vec<u32>,
+    free_spills: Vec<u32>,
+    exits: Vec<Exit>,
+    writes: Vec<(u8, Place)>,
+    misses: Vec<Miss>,
+    switches: Vec<Switch>,
+}
+
+impl Buffers {
+    fn clear(&mut self) {
+        self.code.clear();
+        self.sites.clear();
+        self.values.clear();
+        self.calls.clear();
+        self.free_spills.clear();
+        self.exits.clear();
+        self.writes.clear();
+        self.misses.clear();
+        self.switches.clear();
+    }
+}
+
 struct Emit<'a> {
     a: Asm,
     block: &'a Block,
     layout: &'a Layout,
-    // Index of the last operation to read each value, or 0 for none.
-    last: Vec<u32>,
-    // Values that a call interrupts are better kept where it preserves them.
-    crosses: Vec<bool>,
-    // Values that start in a register for floating point.
-    floats: Vec<bool>,
-    held: Vec<Option<R>>,
-    spilled: Vec<Option<u32>>,
+    b: &'a mut Buffers,
     owner: [Option<u32>; 64],
-    free_spills: Vec<u32>,
     spills: u32,
-    exits: Vec<Exit>,
-    misses: Vec<Miss>,
-    switches: Vec<Switch>,
     // The mode that the host is in, by number, if we know.
     mode: Option<u32>,
-    sites: Vec<Site>,
     first_site: u32,
     leave: u32,
 }
@@ -248,66 +307,70 @@ pub(crate) fn block(
     first_site: u32,
     origin: u32,
     leave: u32,
-) -> Option<(Vec<u8>, Vec<Site>)> {
-    let (last, crosses) = lifetimes(block);
-    let count = block.ops.len();
+    buffers: &mut Buffers,
+) -> Option<()> {
+    buffers.clear();
+    lifetimes(block, buffers);
+    floats(block, &mut buffers.values);
     let mut e = Emit {
-        a: Asm::new(origin),
+        a: Asm::new(origin, std::mem::take(&mut buffers.code)),
         block,
         layout,
-        last,
-        crosses,
-        floats: floats(block),
-        held: vec![None; count],
-        spilled: vec![None; count],
+        b: buffers,
         owner: [None; 64],
-        free_spills: Vec::new(),
         spills: 0,
-        exits: Vec::new(),
-        misses: Vec::new(),
-        switches: Vec::new(),
         mode: None,
-        sites: Vec::new(),
         first_site,
         leave,
     };
-    for i in 0..count as u32 {
+    for i in 0..block.ops.len() as u32 {
         e.op(i)?;
     }
-    for exit in std::mem::take(&mut e.exits) {
+    let writes = std::mem::take(&mut e.b.writes);
+    let exits = std::mem::take(&mut e.b.exits);
+    for exit in &exits {
         e.a.bind(exit.at);
-        e.exit(exit.leave, exit.target, &exit.writes);
+        e.exit(exit.leave, exit.target, &writes[exit.writes.clone()]);
     }
-    for miss in std::mem::take(&mut e.misses) {
-        e.miss(&miss);
+    let misses = std::mem::take(&mut e.b.misses);
+    for miss in &misses {
+        e.miss(miss, &writes);
     }
-    for switch in std::mem::take(&mut e.switches) {
+    (e.b.writes, e.b.exits, e.b.misses) = (writes, exits, misses);
+    let switches = std::mem::take(&mut e.b.switches);
+    for switch in &switches {
         e.a.bind(switch.at);
         e.a.enter_mode(switch.mode);
         e.a.jump(switch.back);
     }
-    (e.a.here() - origin <= LONGEST).then(|| (e.a.finish(), e.sites))
+    e.b.switches = switches;
+    let length = e.a.here() - origin;
+    e.b.code = e.a.finish();
+    (length <= LONGEST).then_some(())
 }
 
-fn lifetimes(block: &Block) -> (Vec<u32>, Vec<bool>) {
+fn lifetimes(block: &Block, buffers: &mut Buffers) {
     let count = block.ops.len();
-    let mut last = vec![0; count];
-    let mut calls = vec![0u32; count + 1];
+    let Buffers { values, calls, .. } = buffers;
+    values.resize(count, Value::default());
     for (i, op) in block.ops.iter().enumerate().rev() {
-        if op.is_pure() && last[i] == 0 {
+        if op.is_pure() && values[i].last == 0 {
             continue;
         }
         let mut read = |arg: Arg| {
             if let Arg::Val(id) = arg {
-                let last = &mut last[id as usize];
+                let last = &mut values[id as usize].last;
                 *last = (*last).max(i as u32);
             }
         };
         op.args().into_iter().flatten().for_each(&mut read);
-        if let Op::Exit(leave) | Op::ExitIf(.., leave) = op {
-            let leave = &block.leaves[*leave as usize];
+        if let Some(leave) = op.leave() {
+            let leave = &block.leaves[leave as usize];
             read(leave.target);
-            leave.writes.iter().for_each(|&(_, value)| read(value));
+            block
+                .writes(leave)
+                .iter()
+                .for_each(|&(_, value)| read(value));
         }
         if let Op::Dot(_, terms) = op {
             block.dots[*terms as usize]
@@ -316,13 +379,14 @@ fn lifetimes(block: &Block) -> (Vec<u32>, Vec<bool>) {
                 .for_each(|&arg| read(arg));
         }
     }
+    calls.push(0);
     for (i, op) in block.ops.iter().enumerate() {
-        calls[i + 1] = calls[i] + u32::from(calls_out(op));
+        calls.push(calls[i] + u32::from(calls_out(op)));
     }
-    let crosses = (0..count)
-        .map(|i| last[i] > i as u32 && calls[last[i] as usize] > calls[i + 1])
-        .collect();
-    (last, crosses)
+    for (i, value) in values.iter_mut().enumerate() {
+        let last = value.last as usize;
+        value.crosses = last > i && calls[last] > calls[i + 1];
+    }
 }
 
 fn fuses_in_rust(op: FloatOp, mode: FloatMode) -> bool {
@@ -330,35 +394,35 @@ fn fuses_in_rust(op: FloatOp, mode: FloatMode) -> bool {
 }
 
 // Results that are numbers, and whole words on their way to become operands.
-fn floats(block: &Block) -> Vec<bool> {
-    let mut floats = vec![false; block.ops.len()];
-    let mut operands = Vec::new();
-    for (i, op) in block.ops.iter().enumerate() {
-        match op {
-            Op::Float(op, _, args) => {
-                floats[i] = op.makes_float();
-                if op.takes_float() {
-                    operands.extend_from_slice(&args[..op.operands()]);
-                }
-            }
-            Op::Dot(_, terms) => {
-                floats[i] = true;
-                operands.extend(block.dots[*terms as usize].iter().flatten());
-            }
-            _ => {}
-        }
-    }
-    for arg in operands {
+fn floats(block: &Block, values: &mut [Value]) {
+    let want = |values: &mut [Value], arg: Arg| {
         if let Arg::Val(id) = arg {
-            let id = id as usize;
-            floats[id] |= match block.ops[id] {
+            values[id as usize].float |= match block.ops[id as usize] {
                 Op::Get(_) => true,
                 Op::Load(access, ..) => access.width == Width::Word,
                 _ => false,
             };
         }
+    };
+    for (i, op) in block.ops.iter().enumerate() {
+        match op {
+            Op::Float(op, _, args) => {
+                values[i].float = op.makes_float();
+                if op.takes_float() {
+                    for &arg in &args[..op.operands()] {
+                        want(values, arg);
+                    }
+                }
+            }
+            Op::Dot(_, terms) => {
+                values[i].float = true;
+                for &arg in block.dots[*terms as usize].iter().flatten() {
+                    want(values, arg);
+                }
+            }
+            _ => {}
+        }
     }
-    floats
 }
 
 fn calls_out(op: &Op) -> bool {
@@ -374,14 +438,14 @@ fn calls_out(op: &Op) -> bool {
 impl Emit<'_> {
     // --- Registers ---
 
-    fn alloc(&mut self, id: u32, pinned: &[R]) -> Option<R> {
-        self.alloc_as(id, self.floats[id as usize], pinned)
+    fn alloc(&mut self, id: u32, pinned: Set) -> Option<R> {
+        self.alloc_as(id, self.b.values[id as usize].float, pinned)
     }
 
-    fn alloc_as(&mut self, id: u32, float: bool, pinned: &[R]) -> Option<R> {
+    fn alloc_as(&mut self, id: u32, float: bool, pinned: Set) -> Option<R> {
         let (first, second): (&[R], &[R]) = if float {
             (FLOATS, &[])
-        } else if self.crosses[id as usize] {
+        } else if self.b.values[id as usize].crosses {
             (PRESERVED, VOLATILE)
         } else {
             (VOLATILE, PRESERVED)
@@ -396,69 +460,69 @@ impl Emit<'_> {
             None => self.evict(float, pinned)?,
         };
         self.owner[usize::from(register.0)] = Some(id);
-        self.held[id as usize] = Some(register);
+        self.b.values[id as usize].held = Some(register);
         Some(register)
     }
 
     // Give up the register whose value lasts longest.
-    fn evict(&mut self, float: bool, pinned: &[R]) -> Option<R> {
+    fn evict(&mut self, float: bool, pinned: Set) -> Option<R> {
         let (register, id) = VOLATILE
             .iter()
             .chain(PRESERVED)
             .chain(FLOATS)
-            .filter(|r| r.is_float() == float && !pinned.contains(r))
+            .filter(|r| r.is_float() == float && !pinned.contains(r.0.into()))
             .filter_map(|&r| self.owner[usize::from(r.0)].map(|id| (r, id)))
-            .max_by_key(|&(_, id)| self.last[id as usize])?;
-        if self.spilled[id as usize].is_none() {
-            let word = self.free_spills.pop().or_else(|| {
+            .max_by_key(|&(_, id)| self.b.values[id as usize].last)?;
+        if self.b.values[id as usize].spilled.is_none() {
+            let word = self.b.free_spills.pop().or_else(|| {
                 let word = SPILLS + self.spills;
                 self.spills += 1;
                 (word < Asm::STACK).then_some(word)
             })?;
-            self.spilled[id as usize] = Some(word);
+            self.b.values[id as usize].spilled = Some(word);
             self.a.write_stack(word, register);
         }
         self.owner[usize::from(register.0)] = None;
-        self.held[id as usize] = None;
+        self.b.values[id as usize].held = None;
         Some(register)
     }
 
-    fn read(&mut self, arg: Arg, pinned: &mut Vec<R>) -> Option<Operand> {
+    fn read(&mut self, arg: Arg, pinned: &mut Set) -> Option<Operand> {
         self.read_as(arg, Kind::General, pinned)
     }
 
     // Bring an operand back from the stack if it went there, and move it to
     // the other kind of register if it has to be there.
-    fn read_as(&mut self, arg: Arg, kind: Kind, pinned: &mut Vec<R>) -> Option<Operand> {
+    fn read_as(&mut self, arg: Arg, kind: Kind, pinned: &mut Set) -> Option<Operand> {
         let id = match arg {
             Arg::Imm(n) => return Some(Operand::Imm(n)),
             Arg::Val(id) => id,
         };
-        let register = match self.held[id as usize] {
+        let register = match self.b.values[id as usize].held {
             Some(from) if kind == Kind::Any || from.is_float() == (kind == Kind::Float) => from,
             Some(from) => {
-                let register = self.alloc_as(id, kind == Kind::Float, pinned)?;
+                let register = self.alloc_as(id, kind == Kind::Float, *pinned)?;
                 self.a.copy(register, from);
                 self.owner[usize::from(from.0)] = None;
                 register
             }
             None => {
-                let word = self.spilled[id as usize]?;
-                let register = self.alloc_as(id, kind == Kind::Float, pinned)?;
+                let word = self.b.values[id as usize].spilled?;
+                let register = self.alloc_as(id, kind == Kind::Float, *pinned)?;
                 self.a.read_stack(register, word);
                 register
             }
         };
-        pinned.push(register);
+        pinned.insert(register.0.into());
         Some(Operand::Reg(register))
     }
 
     fn place(&self, arg: Arg) -> Option<Place> {
         Some(match arg {
             Arg::Imm(n) => Place::Known(n),
-            Arg::Val(id) => match self.held[id as usize] {
+            Arg::Val(id) => match self.b.values[id as usize].held {
                 Some(register) => Place::Held(register),
-                None => Place::Spilled(self.spilled[id as usize]?),
+                None => Place::Spilled(self.b.values[id as usize].spilled?),
             },
         })
     }
@@ -489,39 +553,44 @@ impl Emit<'_> {
         let block = self.block;
         let leave = &block.leaves[leave as usize];
         self.release_arg(i, leave.target);
-        for &(_, value) in &leave.writes {
+        for &(_, value) in block.writes(leave) {
             self.release_arg(i, value);
         }
     }
 
     fn release_arg(&mut self, i: u32, arg: Arg) {
         if let Arg::Val(id) = arg
-            && self.last[id as usize] == i
+            && self.b.values[id as usize].last == i
         {
-            if let Some(register) = self.held[id as usize].take() {
+            if let Some(register) = self.b.values[id as usize].held.take() {
                 self.owner[usize::from(register.0)] = None;
             }
-            self.free_spills.extend(self.spilled[id as usize].take());
+            self.b
+                .free_spills
+                .extend(self.b.values[id as usize].spilled.take());
         }
     }
 
     // Volatile registers that a call at `i` must not lose, by their word on
-    // the stack.
-    fn live(&self, i: u32, except: Option<R>) -> Vec<usize> {
+    // the stack. With `retry`, that includes what `i` is the last to need.
+    fn live(&self, i: u32, except: Option<R>, retry: bool) -> Set {
         let lost = |r: &R| {
             Some(*r) != except
-                && self.owner[usize::from(r.0)].is_some_and(|id| self.last[id as usize] > i)
+                && self.owner[usize::from(r.0)]
+                    .is_some_and(|id| self.b.values[id as usize].last + u32::from(retry) > i)
         };
-        (0..SPILLS as usize)
-            .filter(|&n| lost(&volatile(n)))
-            .collect()
+        let mut live = Set::default();
+        for n in (0..SPILLS as usize).filter(|&n| lost(&volatile(n))) {
+            live.insert(n);
+        }
+        live
     }
 
     // --- Operations ---
 
     fn op(&mut self, i: u32) -> Option<()> {
         let op = self.block.ops[i as usize];
-        if op.is_pure() && self.last[i as usize] == 0 {
+        if op.is_pure() && self.b.values[i as usize].last == 0 {
             return Some(());
         }
         if let Op::Load(access, ..) | Op::Store(access, ..) = op
@@ -529,10 +598,10 @@ impl Emit<'_> {
         {
             return None;
         }
-        let mut pins = Vec::with_capacity(4);
+        let mut pins = Set::default();
         match op {
             Op::Get(slot) => {
-                let d = self.alloc(i, &[])?;
+                let d = self.alloc(i, Set::default())?;
                 self.a.read_slot(d, slot);
             }
             Op::Put(slot, value) => {
@@ -550,21 +619,21 @@ impl Emit<'_> {
                 let a = self.read(a, &mut pins)?;
                 let b = self.read(b, &mut pins)?;
                 self.release(i);
-                let d = self.alloc(i, &pins)?;
+                let d = self.alloc(i, pins)?;
                 self.a.bin(bin, d, a, b);
             }
             Op::Test(cond, a, b) => {
                 let a = self.read(a, &mut pins)?;
                 let b = self.read(b, &mut pins)?;
                 self.release(i);
-                let d = self.alloc(i, &pins)?;
+                let d = self.alloc(i, pins)?;
                 self.a.test(cond, d, a, b);
             }
             Op::Select(cond, a, b, yes, no) => {
                 let compare = [self.read(a, &mut pins)?, self.read(b, &mut pins)?];
                 let choose = [self.read(yes, &mut pins)?, self.read(no, &mut pins)?];
                 self.release(i);
-                let d = self.alloc(i, &pins)?;
+                let d = self.alloc(i, pins)?;
                 self.a.select(cond, d, compare, choose);
             }
             Op::Float(op, mode, args) => self.float(i, op, mode, &args[..op.operands()])?,
@@ -581,7 +650,7 @@ impl Emit<'_> {
                 let b = self.read(b, &mut pins)?;
                 let at = self.a.branch_if(cond, a, b);
                 let (target, writes) = self.places(leave)?;
-                self.exits.push(Exit {
+                self.b.exits.push(Exit {
                     at,
                     leave,
                     target,
@@ -592,7 +661,9 @@ impl Emit<'_> {
             }
             Op::Exit(leave) => {
                 let (target, writes) = self.places(leave)?;
-                self.exit(leave, target, &writes);
+                let all = std::mem::take(&mut self.b.writes);
+                self.exit(leave, target, &all[writes]);
+                self.b.writes = all;
             }
         }
         Some(())
@@ -617,13 +688,13 @@ impl Emit<'_> {
         } else {
             Kind::General
         };
-        let mut pins = Vec::with_capacity(4);
+        let mut pins = Set::default();
         let args = args
             .iter()
             .map(|&arg| self.read_as(arg, kind, &mut pins))
             .collect::<Option<Vec<_>>>()?;
         self.release(i);
-        let d = self.alloc(i, &pins)?;
+        let d = self.alloc(i, pins)?;
         self.a.float(op, mode, d, &args);
         Some(())
     }
@@ -631,7 +702,7 @@ impl Emit<'_> {
     fn dot(&mut self, i: u32, mode: FloatMode, terms: u32) -> Option<()> {
         self.switch(mode.number());
         let block = self.block;
-        let mut pins = Vec::with_capacity(8);
+        let mut pins = Set::default();
         let terms = block.dots[terms as usize]
             .iter()
             .map(|&[a, b]| {
@@ -640,7 +711,7 @@ impl Emit<'_> {
             })
             .collect::<Option<Vec<_>>>()?;
         self.release(i);
-        let d = self.alloc(i, &pins)?;
+        let d = self.alloc(i, pins)?;
         self.a.dot(d, &terms);
         Some(())
     }
@@ -653,7 +724,7 @@ impl Emit<'_> {
             None => {
                 let at = self.a.expect_mode(mode);
                 let back = self.a.here();
-                self.switches.push(Switch { at, back, mode });
+                self.b.switches.push(Switch { at, back, mode });
             }
         }
     }
@@ -671,14 +742,40 @@ impl Emit<'_> {
     }
 
     // Leave the offset within the region in the second scratch register.
-    fn offset(&mut self, region: &Region, address: Operand, width: Width) -> Option<Label> {
+    fn offset(&mut self, region: &Region, address: Operand, access: &Access) -> Option<Label> {
+        let width = access.width;
         match address {
             Operand::Imm(n) => {
                 let mask = (region.size - 1) & !(width.bytes() - 1);
                 self.a.set(ARGS[0], n & mask);
                 None
             }
-            Operand::Reg(address) => Some(self.a.enter_region(region, address, width)),
+            Operand::Reg(address) => {
+                Some(
+                    self.a
+                        .enter_region(region, address, width, unwanted(access)),
+                )
+            }
+        }
+    }
+
+    // What to do if the core has to repeat an access.
+    fn retry(&mut self, access: &Access) -> Option<Option<(Retry, Range<usize>)>> {
+        Some(match access.retry {
+            Some(retry) => Some((retry, self.places(retry.leave)?.1)),
+            None => None,
+        })
+    }
+
+    fn release_retry(&mut self, i: u32, access: &Access) {
+        if let Some(retry) = access.retry {
+            self.release_leave(i, retry.leave);
+        }
+    }
+
+    fn charge(&mut self, access: &Access, region: usize) {
+        if let Some(cycles) = access.extra.map(|extra| extra[region]).filter(|&n| n != 0) {
+            self.a.charge(cycles.into());
         }
     }
 
@@ -686,30 +783,33 @@ impl Emit<'_> {
         let Some((index, region)) = self.expected(access, address) else {
             let args = [self.place(address)?, Place::Known(describe(&access))];
             self.call(i, Function::Load, &args)?;
+            self.release_retry(i, &access);
             return self.result(i, Some((access.width, signed)));
         };
-        let mut pins = Vec::with_capacity(1);
+        let mut pins = Set::default();
         let address = self.read(address, &mut pins)?;
+        let retry = self.retry(&access)?;
         self.release(i);
-        let unused = self.last[i as usize] == 0;
-        let d = if unused {
-            RESULT
-        } else {
-            self.alloc(i, &pins)?
-        };
-        let miss = self.offset(&region, address, access.width);
+        let unused = self.b.values[i as usize].last == 0;
+        let d = if unused { RESULT } else { self.alloc(i, pins)? };
+        let miss = self.offset(&region, address, &access);
         self.a.load(d, index, access.width, signed);
+        self.charge(&access, index);
         if let Some(miss) = miss {
-            self.misses.push(Miss {
-                at: vec![miss],
+            self.b.misses.push(Miss {
+                at: [Some(miss), None],
                 back: self.a.here(),
                 access,
                 address: settled(address),
                 kind: MissKind::Load { d, signed },
-                live: self.live(i, Some(d)),
+                live: self.live(i, Some(d), false),
+                retry,
                 mode: self.mode,
             });
         }
+        // Not before the result has a register, which can move others to
+        // the stack.
+        self.release_retry(i, &access);
         Some(())
     }
 
@@ -717,19 +817,20 @@ impl Emit<'_> {
         let Some((index, region)) = self.expected(access, address) else {
             let about = Place::Known(describe(&access));
             let args = [self.place(address)?, about, self.place(value)?];
-            return self.call(i, Function::Store, &args);
+            self.call(i, Function::Store, &args)?;
+            self.release_retry(i, &access);
+            return Some(());
         };
-        let mut pins = Vec::with_capacity(2);
+        let mut pins = Set::default();
         let address = self.read(address, &mut pins)?;
         let value = self.read_as(value, Kind::Any, &mut pins)?;
-        let mut at = Vec::with_capacity(2);
-        at.extend(self.offset(&region, address, access.width));
-        if region.holds_code {
-            at.push(self.a.avoid_code());
-        }
+        let retry = self.retry(&access)?;
+        let outside = self.offset(&region, address, &access);
+        let at = [outside, region.holds_code.then(|| self.a.avoid_code())];
         self.a.store(value, index, access.width);
-        if !at.is_empty() {
-            self.misses.push(Miss {
+        self.charge(&access, index);
+        if at.iter().any(Option::is_some) {
+            self.b.misses.push(Miss {
                 at,
                 back: self.a.here(),
                 access,
@@ -737,23 +838,40 @@ impl Emit<'_> {
                 kind: MissKind::Store {
                     value: settled(value),
                 },
-                live: self.live(i, None),
+                live: self.live(i, None, retry.is_some()),
+                retry,
                 mode: self.mode,
             });
         }
         self.release(i);
+        self.release_retry(i, &access);
         Some(())
     }
 
-    fn miss(&mut self, miss: &Miss) {
-        for &at in &miss.at {
+    fn miss(&mut self, miss: &Miss, writes: &[(u8, Place)]) {
+        for at in miss.at.into_iter().flatten() {
             self.a.bind(at);
         }
         let missed_again = self.try_other_region(miss);
-        for at in missed_again {
+        for at in missed_again.into_iter().flatten() {
             self.a.bind(at);
         }
-        self.save(&miss.live);
+        let again = |e: &mut Self| {
+            if let Some((retry, range)) = &miss.retry {
+                let target = e.block.leaves[retry.leave as usize].target;
+                let target = e.place(target).expect("a known address");
+                e.exit(retry.leave, target, &writes[range.clone()]);
+            }
+        };
+        let rounds = miss.retry.as_ref().is_some_and(|(retry, _)| retry.rounds);
+        if rounds && matches!(miss.kind, MissKind::Load { .. }) {
+            return again(self);
+        }
+        let mut retries = Vec::new();
+        if let (low @ 1.., Place::Held(address)) = (unwanted(&miss.access), miss.address) {
+            retries.push(self.a.branch_if_any(address, low));
+        }
+        self.save(miss.live);
         self.fetch(ARGS[0], miss.address);
         self.a.set(ARGS[1], describe(&miss.access));
         match miss.kind {
@@ -766,30 +884,52 @@ impl Emit<'_> {
                 self.a.call(Function::Store);
             }
         }
-        self.restore(&miss.live);
+        self.restore(miss.live);
+        if let (MissKind::Store { .. }, Some(_)) = (&miss.kind, &miss.retry) {
+            // The answer says which word of code changed.
+            let block = self.block;
+            for &(start, end) in &block.sources {
+                let first = Operand::Imm((start + 1).wrapping_neg());
+                self.a.bin(Bin::Add, ARGS[2], Operand::Reg(RESULT), first);
+                let size = Operand::Imm(end - start);
+                retries.push(
+                    self.a
+                        .branch_if(Cond::LtUnsigned, Operand::Reg(ARGS[2]), size),
+                );
+            }
+        }
         if let Some(mode) = miss.mode.filter(|&mode| mode != USUAL) {
             self.a.enter_mode(mode);
         }
         self.a.jump(miss.back);
+        if !retries.is_empty() {
+            for at in retries {
+                self.a.bind(at);
+            }
+            again(self);
+        }
     }
 
     // Returns the branches for when that was no use either.
-    fn try_other_region(&mut self, miss: &Miss) -> Vec<Label> {
+    fn try_other_region(&mut self, miss: &Miss) -> [Option<Label>; 2] {
         let access = &miss.access;
         let other = access.region.map(|index| usize::from(index ^ 1));
-        let (Some(cycles), Some(index), Place::Held(address)) = (access.other, other, miss.address)
+        let (Some(_), Some(index), Place::Held(address)) = (access.extra, other, miss.address)
         else {
-            return Vec::new();
+            return [None; 2];
         };
         let Some(region) = self.layout.regions.get(index).copied() else {
-            return Vec::new();
+            return [None; 2];
         };
-        let mut at = vec![self.a.enter_region(&region, address, access.width)];
+        let outside = self
+            .a
+            .enter_region(&region, address, access.width, unwanted(access));
+        let mut at = [Some(outside), None];
         match miss.kind {
             MissKind::Load { d, signed } => self.a.load(d, index, access.width, signed),
             MissKind::Store { value } => {
                 if region.holds_code {
-                    at.push(self.a.avoid_code());
+                    at[1] = Some(self.a.avoid_code());
                 }
                 let value = match value {
                     Place::Known(n) => Operand::Imm(n),
@@ -799,31 +939,29 @@ impl Emit<'_> {
                 self.a.store(value, index, access.width);
             }
         }
-        if cycles != 0 {
-            self.a.charge(cycles.into());
-        }
+        self.charge(access, index);
         self.a.jump(miss.back);
         at
     }
 
     // --- Calls ---
 
-    fn save(&mut self, live: &[usize]) {
-        for &n in live {
+    fn save(&mut self, live: Set) {
+        for n in live.iter() {
             self.a.write_stack(n as u32, volatile(n));
         }
     }
 
-    fn restore(&mut self, live: &[usize]) {
-        for &n in live {
+    fn restore(&mut self, live: Set) {
+        for n in live.iter() {
             self.a.read_stack(volatile(n), n as u32);
         }
     }
 
     // Leaves the answer in `RESULT`.
     fn call(&mut self, i: u32, function: Function, args: &[Place]) -> Option<()> {
-        let live = self.live(i, None);
-        self.save(&live);
+        let live = self.live(i, None, false);
+        self.save(live);
         for (d, &place) in ARGS.into_iter().zip(args) {
             self.fetch(d, place);
         }
@@ -831,14 +969,14 @@ impl Emit<'_> {
         if !matches!(function, Function::Divide { .. }) {
             self.mode = Some(USUAL);
         }
-        self.restore(&live);
+        self.restore(live);
         self.release(i);
         Some(())
     }
 
     fn result(&mut self, i: u32, width: Option<(Width, bool)>) -> Option<()> {
-        if self.last[i as usize] != 0 {
-            let d = self.alloc(i, &[])?;
+        if self.b.values[i as usize].last != 0 {
+            let d = self.alloc(i, Set::default())?;
             let (width, signed) = width.unwrap_or((Width::Word, false));
             self.a.extend(d, RESULT, width, signed);
         }
@@ -847,13 +985,16 @@ impl Emit<'_> {
 
     // --- Leaving ---
 
-    fn places(&self, leave: u32) -> Option<(Place, Vec<(u8, Place)>)> {
-        let Leave { target, writes, .. } = &self.block.leaves[leave as usize];
-        let writes = writes
-            .iter()
-            .map(|&(slot, value)| Some((slot, self.place(value)?)))
-            .collect::<Option<_>>()?;
-        Some((self.place(*target)?, writes))
+    // Where to go, and what to write back, as a range of `Buffers::writes`.
+    fn places(&mut self, leave: u32) -> Option<(Place, Range<usize>)> {
+        let block = self.block;
+        let leave = &block.leaves[leave as usize];
+        let start = self.b.writes.len();
+        for &(slot, value) in block.writes(leave) {
+            let place = self.place(value)?;
+            self.b.writes.push((slot, place));
+        }
+        Some((self.place(leave.target)?, start..self.b.writes.len()))
     }
 
     // Leaves with the guest address in `RESULT` and the site, or a reason for
@@ -874,8 +1015,8 @@ impl Emit<'_> {
             // Goes on to the next instruction until it is linked.
             let site = self.a.here();
             self.a.jump(site + Asm::SITE);
-            self.sites.push((site, pc));
-            self.first_site + self.sites.len() as u32
+            self.b.sites.push((site, pc));
+            self.first_site + self.b.sites.len() as u32
         } else {
             let missing = self.a.jump_to_target();
             self.a.bind(missing);
@@ -887,6 +1028,14 @@ impl Emit<'_> {
         }
         self.a.set(ARGS[0], site);
         self.a.jump(self.leave);
+    }
+}
+
+// Bits that the address must not have for generated code to do the access.
+fn unwanted(access: &Access) -> u32 {
+    match access.retry {
+        Some(Retry { rounds: false, .. }) => access.width.bytes() - 1,
+        _ => 0,
     }
 }
 
