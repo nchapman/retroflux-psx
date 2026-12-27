@@ -113,6 +113,9 @@ pub struct Access {
     /// The [`crate::Region`] this is expected to hit. Anything else, and
     /// every access without an expectation, calls the [`crate::Machine`].
     pub region: Option<u8>,
+    /// Try the other region too before that, for so many more cycles, or
+    /// fewer.
+    pub other: Option<i8>,
     /// Cycles since the start of the block.
     pub clock: u32,
     /// Passed to the machine unchanged, up to 255.

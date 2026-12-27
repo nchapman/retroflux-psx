@@ -147,6 +147,8 @@ pub(crate) trait Assembler: Sized {
     fn jump(&mut self, to: u32);
     /// Take from the budget. Branch if that ends it. Keeps every register.
     fn spend(&mut self, cycles: u32) -> Label;
+    /// Take from the budget, or give back. Keeps every register.
+    fn charge(&mut self, cycles: i32);
     /// Jump to the block for the guest address in the first scratch register.
     /// Branch if it is not in the table, and keep that register.
     fn jump_to_target(&mut self) -> Label;
@@ -747,6 +749,10 @@ impl Emit<'_> {
         for &at in &miss.at {
             self.a.bind(at);
         }
+        let missed_again = self.try_other_region(miss);
+        for at in missed_again {
+            self.a.bind(at);
+        }
         self.save(&miss.live);
         self.fetch(ARGS[0], miss.address);
         self.a.set(ARGS[1], describe(&miss.access));
@@ -765,6 +771,39 @@ impl Emit<'_> {
             self.a.enter_mode(mode);
         }
         self.a.jump(miss.back);
+    }
+
+    // Returns the branches for when that was no use either.
+    fn try_other_region(&mut self, miss: &Miss) -> Vec<Label> {
+        let access = &miss.access;
+        let other = access.region.map(|index| usize::from(index ^ 1));
+        let (Some(cycles), Some(index), Place::Held(address)) = (access.other, other, miss.address)
+        else {
+            return Vec::new();
+        };
+        let Some(region) = self.layout.regions.get(index).copied() else {
+            return Vec::new();
+        };
+        let mut at = vec![self.a.enter_region(&region, address, access.width)];
+        match miss.kind {
+            MissKind::Load { d, signed } => self.a.load(d, index, access.width, signed),
+            MissKind::Store { value } => {
+                if region.holds_code {
+                    at.push(self.a.avoid_code());
+                }
+                let value = match value {
+                    Place::Known(n) => Operand::Imm(n),
+                    Place::Held(r) => Operand::Reg(r),
+                    Place::Spilled(_) => unreachable!("settled values stay in registers"),
+                };
+                self.a.store(value, index, access.width);
+            }
+        }
+        if cycles != 0 {
+            self.a.charge(cycles.into());
+        }
+        self.a.jump(miss.back);
+        at
     }
 
     // --- Calls ---

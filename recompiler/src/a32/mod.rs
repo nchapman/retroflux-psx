@@ -451,6 +451,12 @@ impl Assembler for Asm {
         self.e.branch_if(Cc::Le)
     }
 
+    fn charge(&mut self, cycles: i32) {
+        let op = if cycles < 0 { Dp::Add } else { Dp::Sub };
+        let done = self.e.dp_imm(op, BUDGET, BUDGET, cycles.unsigned_abs());
+        debug_assert!(done, "charges are small");
+    }
+
     fn jump_to_target(&mut self) -> Label {
         let e = &mut self.e;
         e.field(T1, T0, 2, TARGETS.ilog2());

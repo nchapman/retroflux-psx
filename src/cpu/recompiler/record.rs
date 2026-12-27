@@ -304,14 +304,17 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         self.stop_overlap();
         let clock = self.state.cost;
         let latency = if coprocessor { LOAD_COP } else { LOAD };
-        let expected = match region {
-            Some(SCRATCH) => 0,
-            _ => latency + if consecutive { 0 } else { 2 },
+        let ram = latency + if consecutive { 0 } else { 2 };
+        // Only one of the two takes any time.
+        let (expected, other) = match region {
+            Some(SCRATCH) => (0, ram as i8),
+            _ => (ram, -(ram as i8)),
         };
         self.state.cost += expected;
         Access {
             width,
             region,
+            other: Some(other),
             clock,
             note: note(expected, consecutive, coprocessor),
         }
@@ -557,6 +560,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let about = |width| Access {
             width,
             region,
+            other: Some(0),
             clock: self.state.cost,
             note: 0,
         };
@@ -672,6 +676,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         let about = Access {
             width: Width::Word,
             region,
+            other: Some(0),
             clock: self.state.cost,
             note: 0,
         };

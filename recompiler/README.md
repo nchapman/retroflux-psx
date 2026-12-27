@@ -69,7 +69,7 @@ impl Toy {
             match code {
                 1 => b.set(d, add_scaled(b.get(d), n)),
                 2 => b.store(Sym::Imm(n), b.get(d), Access {
-                    width: Width::Word, region: Some(0), clock: cost, note: 0,
+                    width: Width::Word, region: Some(0), other: None, clock: cost, note: 0,
                 }),
                 3 => {
                     let (left, again) = count_down(b.get(d));

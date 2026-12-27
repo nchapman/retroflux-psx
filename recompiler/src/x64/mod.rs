@@ -503,6 +503,10 @@ impl Assembler for Asm {
         self.e.branch(Cc::Le)
     }
 
+    fn charge(&mut self, cycles: i32) {
+        self.e.alu_memory(Alu::Sub, RUNTIME, BUDGET, cycles as u32);
+    }
+
     fn jump_to_target(&mut self) -> Label {
         const { assert!(size_of::<Target>() == 16) };
         self.e.mov(SI, AX);

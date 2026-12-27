@@ -460,6 +460,11 @@ impl Assembler for Asm {
         self.e.b_cond(Cc::Le)
     }
 
+    fn charge(&mut self, cycles: i32) {
+        let done = self.e.add_imm(BUDGET, BUDGET, cycles.wrapping_neg() as u32);
+        debug_assert!(done, "charges are small");
+    }
+
     fn jump_to_target(&mut self) -> Label {
         let e = &mut self.e;
         e.field(T1, T0, 2, TARGETS.ilog2());

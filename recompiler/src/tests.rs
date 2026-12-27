@@ -225,6 +225,8 @@ fn access(width: Width, region: Option<u8>, clock: u32) -> Access {
     Access {
         width,
         region,
+        // Try both ways to miss.
+        other: (clock & 1 == 0).then_some(0),
         clock,
         note: 0xa5,
     }
@@ -483,6 +485,55 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>, next: Option<u32>)
     }
     let target = pick(r, &values) & I::constant(!3);
     stage.leave(next.map_or(target, I::constant), length + 1);
+}
+
+#[test]
+fn an_access_can_try_the_other_region_first() {
+    for (region, address, moved) in [(0, SCRATCH + 8, 1), (1, 0x208, 0)] {
+        let Some(mut compiler) = compiler() else {
+            return;
+        };
+        let mut board = Board::new(&mut Random(1));
+        board.registers[1] = address;
+        board.registers[2] = 0x1234_5678;
+        let left = compiler.run(&mut board, 0x100, 0, 1, |_, builder| {
+            let access = |other| Access {
+                width: Width::Word,
+                region: Some(region),
+                other: Some(other),
+                clock: 0,
+                // The board would object to this.
+                note: 0,
+            };
+            builder.store(builder.get(1), builder.get(2), access(-3));
+            let loaded = builder.load(builder.get(1), false, access(5));
+            builder.set(3, loaded);
+            builder.exit(Sym::Imm(0x300), 10, None);
+        });
+        assert_eq!(left.unwrap().now, 10 - 3 + 5);
+        assert_eq!(board.registers[3], 0x1234_5678);
+        let memory = [&board.ram[0x208..0x20c], &board.scratch[8..12]][moved];
+        assert_eq!(memory, 0x1234_5678u32.to_le_bytes());
+    }
+}
+
+#[test]
+fn a_write_to_compiled_code_in_the_other_region_discards_it() {
+    let Some(mut compiler) = compiler() else {
+        return;
+    };
+    let mut board = Board::new(&mut Random(1));
+    board.registers[1] = 0x200;
+    compiler.run(&mut board, 0x200, 0, 1, |_, builder| {
+        builder.source(0x200, 0x204);
+        builder.exit(Sym::Imm(0x300), 1, None);
+    });
+    compiler.run(&mut board, 0x100, 0, 1, |_, builder| {
+        let scratch = access(Width::Word, Some(1), 0);
+        builder.store(builder.get(1), Sym::Imm(0), scratch);
+        builder.exit(Sym::Imm(0x300), 1, None);
+    });
+    assert!(board.map.is_stale());
 }
 
 fn compiler() -> Option<Compiler> {
