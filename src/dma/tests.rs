@@ -17,6 +17,8 @@ struct Bus {
     cd: u32,
     loose: bool,
     gpu_busy: u32,
+    /// Longest run of words that the GPU takes at once.
+    gpu_run: u32,
 }
 
 impl DmaBus for Bus {
@@ -49,6 +51,14 @@ impl DmaBus for Bus {
     }
     fn gpu_write(&mut self, address: u32, value: u32) {
         self.gpu.push((address, value));
+    }
+    fn gpu_write_run(&mut self, address: u32, count: u32) -> u32 {
+        let count = count.min(self.gpu_run);
+        for i in 0..count {
+            let address = address + 4 * i;
+            self.gpu_write(address, self.ram[&address]);
+        }
+        count
     }
     fn gpu_read(&mut self) -> u32 {
         0xfeed
@@ -391,6 +401,31 @@ fn a_loose_list_is_sent_at_once_but_ends_when_its_time_has_passed() {
     dma.advance(128, &mut bus);
     assert!(!dma.gpu_busy());
     assert_eq!(dma.quiet_clocks(0, &bus), u32::MAX);
+}
+
+#[test]
+fn runs_of_words_leave_a_loose_transfer_where_single_words_do() {
+    let send = |gpu_run, mode, block| {
+        let mut dma = Dma::default();
+        let mut bus = Bus {
+            gpu_run,
+            ..loose_bus()
+        };
+        bus.ram.extend((0..64).map(|i| (4 * i, i)));
+        bus.ram
+            .extend([(0, 9 << 24 | 0x80), (0x80, 20 << 24 | ADDRESS)]);
+        dma.write(DPCR, 0x800);
+        start(&mut dma, &mut bus, GPU, 0, block, mode | FROM_RAM);
+        let quiet = dma.quiet_clocks(0, &bus);
+        dma.advance(quiet, &mut bus);
+        (dma, bus.gpu, quiet)
+    };
+    for (mode, block) in [(LIST, 0), (BLOCK, 0x2_0010), (0, 40)] {
+        let words = send(0, mode, block);
+        for run in [1, 7, 64] {
+            assert_eq!(send(run, mode, block), words, "{mode:x} by {run}");
+        }
+    }
 }
 
 #[test]

@@ -164,9 +164,11 @@ impl Timers {
         self.counts_scanlines().then_some(self.channels[1].count)
     }
 
-    /// Whether a counter depends on where each scan line ends.
+    /// Whether the end of a scan line does more than count, and so has to
+    /// arrive on time.
     pub(crate) fn follows_lines(&self) -> bool {
-        self.counts_scanlines() || self.channels[0].mode & (GPU_CLOCK | 1) != 0
+        self.counts_scanlines() && self.channels[1].mode & (TARGET_IRQ | OVERFLOW_IRQ) != 0
+            || self.channels[0].mode & (GPU_CLOCK | 1) != 0
     }
 
     pub(crate) fn counts_scanlines(&self) -> bool {
@@ -238,10 +240,10 @@ impl Timers {
         self.hretrace = active;
     }
 
-    /// Supply one horizontal retrace tick to timer 1.
-    pub fn clock_hretrace(&mut self) {
-        if self.channels[1].mode & GPU_CLOCK != 0 {
-            self.channels[1].clock(1, 1);
+    /// Supply horizontal retraces to timer 1.
+    pub fn clock_hretrace(&mut self, count: u32) {
+        if count != 0 && self.channels[1].mode & GPU_CLOCK != 0 {
+            self.channels[1].clock(1, count);
         }
     }
 
@@ -451,13 +453,13 @@ mod tests {
         t.advance(50);
         t.add_dot_clocks(17);
         t.set_hretrace(true);
-        t.clock_hretrace();
+        t.clock_hretrace(1);
         assert_eq!(t.read(T0), 17);
         assert_eq!(t.read(T1), 1);
         t.set_hretrace(false);
         assert_eq!(t.read(T0), 0);
         t.set_vblank(true);
-        t.clock_hretrace();
+        t.clock_hretrace(1);
         assert_eq!(t.read(T1), 1);
     }
 

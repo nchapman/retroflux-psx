@@ -174,15 +174,7 @@ impl State for Gpu {
             .copied()
             .map(u16::from_le_bytes)
             .collect();
-        let canvas = Canvas {
-            vram,
-            cache,
-            pixels,
-            published,
-            enhanced: None,
-            loose: false,
-            scratch: Default::default(),
-        };
+        let canvas = Canvas::resume(vram, cache, pixels, published);
         Ok(Self {
             pending,
             fifo,
@@ -198,6 +190,7 @@ impl State for Gpu {
             worker: Worker::default(),
             enhancement: None,
             loose: false,
+            palette: None,
         })
     }
 }

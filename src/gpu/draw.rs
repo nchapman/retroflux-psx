@@ -97,7 +97,10 @@ impl Gpu {
     }
 
     fn palette(&mut self, clut: u32) {
-        if let Some(clut) = Clut::new(clut, &self.drawing) {
+        if let Some(clut) = Clut::new(clut, &self.drawing)
+            && self.palette != Some(clut)
+        {
+            self.palette = Some(clut);
             self.perform(Op::Palette(clut), 0);
         }
     }
@@ -242,20 +245,21 @@ impl Gpu {
             style: self.style(op),
             corners: v,
             half,
-            precise: [None; 3],
+            precise: None,
             whole: false,
         };
         if let Some(e) = &mut self.enhancement {
             // On screen, like the packed ones.
             let [x, y] = [0, 11].map(|bit| f64::from(signed(self.drawing.offset >> bit)));
             let vertices = e.vertices.triangle(words, half == Half::Second);
-            triangle.precise = vertices.map(|vertex| {
+            let precise = vertices.map(|vertex| {
                 vertex.map(|v| Precise {
                     x: v.x + x,
                     y: v.y + y,
                     z: v.z,
                 })
             });
+            triangle.precise = precise.iter().any(Option::is_some).then(|| precise.into());
             triangle.whole = e.vertices.whole;
         }
         let size = |p: [i32; 3]| p.iter().max().unwrap() - p.iter().min().unwrap();
@@ -490,7 +494,7 @@ pub(super) struct Triangle {
     half: Half,
     // Only for the enhanced picture: unrounded corners on screen, and whether
     // every one so far is known, also of the quad's other half.
-    precise: [Option<Precise>; 3],
+    precise: Option<Box<[Option<Precise>; 3]>>,
     whole: bool,
 }
 
@@ -550,7 +554,7 @@ impl Triangle {
             .enhance(picture, source, area, perspective, |target| {
                 let corners = std::array::from_fn(|i| Corner {
                     vertex: self.corners[i],
-                    precise: self.precise[i],
+                    precise: self.precise.as_ref().and_then(|precise| precise[i]),
                 });
                 (!held).then(|| target.triangle(corners))?
             });

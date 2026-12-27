@@ -130,7 +130,7 @@ impl Rig {
         self.visit(gpu, |frame, gpu| {
             draw(frame, gpu, |_| ())?;
             let (width, height) = match gpu.picture() {
-                Picture::Pixels(_, width, height) => (width, height),
+                Picture::Pixels(_, width, height, _) => (width, height),
                 Picture::Hardware(shot) => (shot.width, shot.height),
             };
             MODE.set(Some(size(width, height)));
@@ -293,7 +293,7 @@ fn assert_shows_native(
     assert_eq!((width, height), (w << shift, h << shift));
     let shown = native_pixels(pixels, width, shift);
     let context = "native frame";
-    assert_alike(native, &shown, w, display_channels, TOLERANCE, context);
+    assert_alike(&native, &shown, w, display_channels, TOLERANCE, context);
 }
 
 fn assert_has_native(gpu: &Gpu, surface: &[u16], context: &str) {

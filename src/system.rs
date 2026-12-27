@@ -18,6 +18,7 @@ use crate::precision::{Move, Tag, Tracker};
 use crate::timers::Timers;
 use devices::Devices;
 use retroflux_recompiler::CodeMap;
+use std::borrow::Cow;
 use std::io;
 
 /// All mutable console state belongs to one instance.
@@ -169,12 +170,16 @@ impl System {
     pub fn card(&self) -> &[u8] {
         self.bus.serial.card()
     }
+    /// How often a program has written to a card.
+    pub(crate) fn card_changes(&self) -> u64 {
+        self.bus.serial.card_changes()
+    }
     /// Import a host card before the next serial transfer.
     pub fn card_mut(&mut self) -> &mut [u8] {
         self.bus.serial.card_mut()
     }
     /// Last completed display and its dimensions.
-    pub fn frame(&self) -> (&[u32], usize, usize) {
+    pub fn frame(&self) -> (Cow<'_, [u32]>, usize, usize) {
         self.bus.devices.gpu.frame()
     }
     /// Draw an additional, enhanced picture. The console itself, including
@@ -517,17 +522,11 @@ impl SystemBus {
         d.gpu.advance(u64::from(gpu_step));
         self.timers
             .add_dot_clocks((d.gpu.dot_clocks() - dots) as u32);
-        if blank != d.gpu.hblank() {
-            self.timers.set_hretrace(!blank);
-            if !blank {
-                self.timers.clock_hretrace();
-            } else {
-                self.timers.set_vblank(d.gpu.vblank());
-                self.interrupts.set(1, d.gpu.vblank());
-            }
-        }
-        if d.gpu.loose() {
-            // Whole lines may have passed, and with them that edge.
+        let retraces = d.gpu.take_retraces();
+        // With loose timing, whole lines may have passed.
+        if blank != d.gpu.hblank() || retraces != 0 {
+            self.timers.set_hretrace(d.gpu.hblank());
+            self.timers.clock_hretrace(retraces);
             self.timers.set_vblank(d.gpu.vblank());
             self.interrupts.set(1, d.gpu.vblank());
         }
@@ -638,7 +637,10 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
                     return self.bus.devices.gpu.read(address) & mask(width);
                 }
                 // Timer reads include an additional cycle before the sample.
-                0x1f80_1110..=0x1f80_1113 if elapsed + 1 < self.scheduled => {
+                0x1f80_1110..=0x1f80_1113
+                    if elapsed + 1 < self.scheduled
+                        && elapsed + 1 < self.bus.devices.gpu.scan_deadline() =>
+                {
                     if let Some(count) = self.bus.timers.scanline_count() {
                         return (count >> (8 * (address & 3))) & mask(width);
                     }
@@ -702,6 +704,16 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         if self.accessed
             && self.scheduled != 0
             && matches!(address, 0x1f80_1080..=0x1f80_10ff | 0x1f80_1814..=0x1f80_1817)
+        {
+            self.accessed = false;
+            return self.bus.read(address, width);
+        }
+        // Reading a counter changes no deadline. With loose timing the clock
+        // that TIMER_Read adds is not worth stopping for.
+        if self.accessed
+            && self.scheduled != 0
+            && (0x1f80_1100..=0x1f80_113f).contains(&address)
+            && self.bus.devices.gpu.loose()
         {
             self.accessed = false;
             return self.bus.read(address, width);
@@ -779,6 +791,38 @@ impl SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+
+    #[test]
+    fn a_loose_window_spans_lines_that_a_timer_counts() {
+        const LINES: u32 = 0x1f80_1110;
+        let count = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.write(LINES + 4, 4, 0x100);
+            let window = bus.cpu_window();
+            if loose {
+                bus.advance_step(20_000).unwrap();
+            } else {
+                bus.advance(20_000).unwrap();
+            }
+            (window, bus.read(LINES, 4))
+        };
+        let (window, lines) = count(true);
+        assert!(window > 20_000, "stopped after {window}");
+        assert_eq!(lines, count(false).1);
+        assert!(lines > 8);
+    }
+
+    #[test]
+    fn a_loose_window_ends_with_a_line_whose_count_interrupts() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let bus = &mut machine.bus;
+        bus.devices.gpu.set_loose(true);
+        bus.write(0x1f80_1118, 4, 5);
+        bus.write(0x1f80_1114, 4, 0x110);
+        assert!(bus.cpu_window() <= bus.devices.gpu.scan_deadline());
+    }
 
     #[test]
     fn disconnected_link_retains_control_and_shifts_without_a_peer() {

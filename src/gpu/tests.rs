@@ -998,7 +998,7 @@ fn draw_on_another_thread(settings: Settings) {
         drawn += u32::from(alone.frame().0.iter().any(|&pixel| pixel != 0));
         let pictures = gpus.each_mut().map(|gpu| {
             let shown = match gpu.picture() {
-                Picture::Pixels(shown, width, height) => (shown.to_vec(), width, height),
+                Picture::Pixels(shown, width, height, _) => (shown.to_vec(), width, height),
                 #[cfg(feature = "hardware")]
                 Picture::Hardware(_) => panic!("software draws here"),
             };
@@ -1007,4 +1007,63 @@ fn draw_on_another_thread(settings: Settings) {
         assert!(pictures[0] == pictures[1], "enhanced frame {frame}");
     }
     assert!(drawn > 10, "only {drawn} frames show anything");
+}
+
+#[test]
+fn loose_commands_do_the_same_in_a_run_as_word_by_word() {
+    let mut seed = 1u32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+        seed.rotate_left(16)
+    };
+    const OPS: [u32; 20] = [
+        0x01, 0x02, 0x1f, 0x20, 0x26, 0x2c, 0x2e, 0x34, 0x38, 0x3c, 0x40, 0x48, 0x58, 0x60, 0x64,
+        0x7c, 0x80, 0xa0, 0xe1, 0xe5,
+    ];
+    let mut single = Gpu::default();
+    single.set_loose(true);
+    let mut run = single.clone();
+    for round in 0..300 {
+        let words: Vec<u32> = (0..random() % 90)
+            .map(|_| match random() % 8 {
+                0 | 1 => OPS[random() as usize % OPS.len()] << 24 | random() & 0xff_ffff,
+                2 => 0x5555_5555,
+                // Small, so that uploads end.
+                3 | 4 => random() & 0x000f_000f,
+                _ => random() & 0x00ff_00ff,
+            })
+            .collect();
+        send(&mut single, &words);
+        run.write_loosely(&words);
+        // A download holds up everything until it is read.
+        for gpu in [&mut single, &mut run] {
+            while gpu.read_ready() {
+                gpu.read(GP0);
+            }
+            gpu.advance(100);
+        }
+        assert!(snapshot(&single) == snapshot(&run), "round {round}");
+    }
+}
+
+#[test]
+fn a_loose_picture_is_the_same_without_a_copy() {
+    let mut copied = Gpu::default();
+    // 320 pixels, the lower half in another colour.
+    send(&mut copied, &[0x0200_ff00, 0, 0x100_0200, 0x0200_00ff]);
+    send(&mut copied, &[120 << 16, 0x100_0200]);
+    copied.write(GP1, 0x0800_0001);
+    copied.write(GP1, 0x0300_0000);
+    let mut in_place = copied.clone();
+    in_place.set_loose(true);
+    for gpu in [&mut copied, &mut in_place] {
+        gpu.advance(2 * at_line(263));
+    }
+    let (_, stride) = in_place.canvas.published(320);
+    assert!(stride > 320);
+    let (pixels, width, height) = in_place.frame();
+    assert_eq!(pixels.len(), width * height);
+    assert_eq!([pixels[0], pixels[pixels.len() - 1]], [0x00f800, 0xf80000]);
+    assert_eq!(in_place.frame(), copied.frame());
+    assert!(snapshot(&in_place) == snapshot(&copied));
 }

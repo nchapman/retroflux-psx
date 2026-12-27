@@ -152,7 +152,6 @@ impl Core {
     }
 
     fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
-        frame.copy_save_ram_from(self.system.card())?;
         self.draw(frame)?;
         if self.configure(frame, interlaced)? {
             // The host may have replaced its GPU, and that may draw at
@@ -165,8 +164,8 @@ impl Core {
             return frame.render(&DISPLAY, self.system.gpu());
         }
         match self.system.picture() {
-            gpu::Picture::Pixels(pixels, width, height) => {
-                frame.present_xrgb8888(pixels, width.try_into()?, height.try_into()?, width)
+            gpu::Picture::Pixels(pixels, width, height, stride) => {
+                frame.present_xrgb8888(pixels, width.try_into()?, height.try_into()?, stride)
             }
             #[cfg(feature = "hardware")]
             gpu::Picture::Hardware(_) => Err("the picture is on a GPU that is gone".into()),
@@ -195,9 +194,9 @@ impl Core {
         frame: &mut FrameContext<'_>,
         interlaced: bool,
     ) -> Result<bool, CoreError> {
-        let (_, _, native_height) = self.system.frame();
+        let native_height = self.system.gpu().frame_height();
         let (width, height) = match self.system.picture() {
-            gpu::Picture::Pixels(_, width, height) => (width, height),
+            gpu::Picture::Pixels(_, width, height, _) => (width, height),
             #[cfg(feature = "hardware")]
             gpu::Picture::Hardware(shot) => (shot.width, shot.height),
         };
@@ -514,7 +513,12 @@ impl Emulator for Core {
         // Beetle publishes the previous input buffer before latching the
         // controllers and running the CPU (libretro.c: retro_run).
         controller::feedback(&self.system, frame);
+        let card_changes = self.system.card_changes();
         self.system.run_pads(pads)?;
+        // Otherwise the frontend's copy is still the same.
+        if self.system.card_changes() != card_changes {
+            frame.copy_save_ram_from(self.system.card())?;
+        }
         // Consume the completed batch even if the host rejects the display.
         let video = self.present(frame, interlaced);
         #[cfg(feature = "profile")]

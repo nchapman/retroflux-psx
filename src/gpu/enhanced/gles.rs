@@ -6,7 +6,7 @@ use super::hardware::{Drawer, Limits, open_largest};
 use super::pages::{LAYERS, PAGE};
 use super::passes::{Blend, Kind, Variant, dither, dither_scale, steps};
 use super::scene::{Batch, Draw, Vertex};
-use super::{MAX_ROWS, Picture, STRIDE};
+use super::{MAX_ROWS, Picture, STRIDE, pack};
 use crate::gpu::Gpu;
 use glow::HasContext;
 use retroflux_graphics::gles::{GlesContext, GlesFrame, glow};
@@ -173,7 +173,7 @@ impl Renderer<GlesContext, Gpu> for Gles {
 
     fn render(&mut self, frame: GlesFrame<'_>, gpu: &Gpu) -> Result<(), GraphicsError> {
         let picture = gpu.picture();
-        let (Picture::Pixels(_, width, height)
+        let (Picture::Pixels(_, width, height, _)
         | Picture::Hardware(super::Shot { width, height, .. })) = picture;
         let (columns, rows) = frame.extent();
         if [width, height] != [columns as usize, rows as usize] {
@@ -190,8 +190,9 @@ impl Renderer<GlesContext, Gpu> for Gles {
                         .ok_or("PlayStation picture is on another renderer")?;
                     (scene.woven.texture.handle, shot.x)
                 }
-                Picture::Pixels(pixels, ..) => {
-                    self.present.upload(gl, pixels, [width, height])?;
+                Picture::Pixels(pixels, .., stride) => {
+                    let pixels = pack(pixels, [width, height], stride);
+                    self.present.upload(gl, &pixels, [width, height])?;
                     (self.present.pixels.handle, 0)
                 }
             };

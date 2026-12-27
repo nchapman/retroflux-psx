@@ -23,7 +23,7 @@ impl Random {
 /// The presented picture as XRGB8888, if software has drawn it.
 fn presented(gpu: &Gpu) -> (Vec<u32>, usize, usize) {
     match gpu.picture() {
-        Picture::Pixels(pixels, width, height) => (pixels.to_vec(), width, height),
+        Picture::Pixels(pixels, width, height, _) => (pixels.to_vec(), width, height),
         #[cfg(feature = "hardware")]
         Picture::Hardware(_) => panic!("ask the renderer"),
     }

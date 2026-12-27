@@ -66,6 +66,11 @@ pub trait DmaBus {
     }
     /// Submit GP0 data with its original 24-bit source address.
     fn gpu_write(&mut self, address: u32, value: u32);
+    /// Submit up to `count` consecutive words from RAM at once, with loose
+    /// timing. Returns how many that was.
+    fn gpu_write_run(&mut self, _address: u32, _count: u32) -> u32 {
+        0
+    }
     /// Read GPU transfer data.
     fn gpu_read(&mut self) -> u32;
     /// Consume a word from the CD data FIFO.
@@ -452,7 +457,7 @@ impl Transfer {
                 self.remaining = (word >> 24) as u16;
                 self.base = word & ADDRESS;
                 self.clocks -= if self.remaining == 0 { 10 } else { 15 };
-            } else {
+            } else if !(loose && index == GPU && self.send_run(bus)) {
                 self.payload(index, bus);
             }
             if self.control & CHOP != 0 {
@@ -486,6 +491,20 @@ impl Transfer {
         } else {
             true
         }
+    }
+
+    // Move many words from RAM to the GPU, if possible.
+    fn send_run(&mut self, bus: &mut impl DmaBus) -> bool {
+        if self.control & (FROM_RAM | CHOP | 2) != FROM_RAM {
+            return false;
+        }
+        let sent = bus.gpu_write_run(self.cursor & RAM_MASK & !3, self.remaining.into());
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaGpuWords, sent.into());
+        self.clocks -= i64::from(sent);
+        self.cursor = (self.cursor + 4 * sent) & ADDRESS;
+        self.remaining -= sent as u16;
+        sent != 0
     }
 
     fn payload(&mut self, index: usize, bus: &mut impl DmaBus) {

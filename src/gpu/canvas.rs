@@ -160,7 +160,7 @@ pub(super) trait Pen {
     fn span(&mut self, style: &Style, y: i32, xs: Range<i32>, span: Span);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Clut {
     key: u32,
     count: usize,
@@ -218,6 +218,7 @@ pub(super) struct Row {
     pub other: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Crop {
     pub x: usize,
     pub width: usize,
@@ -367,8 +368,9 @@ pub(super) struct Canvas {
     pub cache: Cache,
     /// The frontend's woven surface.
     pub pixels: Vec<u32>,
-    /// The last complete picture.
-    pub published: Vec<u32>,
+    /// The last complete picture, unless it can stay among the pixels.
+    published: Vec<u32>,
+    in_place: Option<Crop>,
     /// Another picture, drawn from the same operations.
     pub enhanced: Option<Box<Enhanced>>,
     /// Read texels straight from VRAM, not through the latches.
@@ -384,6 +386,7 @@ impl Default for Canvas {
             cache: Cache::default(),
             pixels: vec![0; STRIDE * MAX_ROWS],
             published: Vec::new(),
+            in_place: None,
             enhanced: None,
             loose: false,
             scratch: Scratch::default(),
@@ -392,6 +395,19 @@ impl Default for Canvas {
 }
 
 impl Canvas {
+    pub fn resume(vram: Box<[u16]>, cache: Cache, pixels: Vec<u32>, published: Vec<u32>) -> Self {
+        Self {
+            vram,
+            cache,
+            pixels,
+            published,
+            in_place: None,
+            enhanced: None,
+            loose: false,
+            scratch: Scratch::default(),
+        }
+    }
+
     #[inline]
     fn enhance(&mut self, run: impl FnOnce(&mut Enhanced, Source<'_>)) {
         if let Some(enhanced) = &mut self.enhanced {
@@ -553,7 +569,22 @@ impl Canvas {
         }
     }
 
+    /// The last complete picture, and pixels from one row to the next.
+    /// `width` is the picture's.
+    pub fn published(&self, width: usize) -> (&[u32], usize) {
+        match &self.in_place {
+            Some(crop) if crop.height != 0 => (&self.pixels[crop.x..], STRIDE),
+            _ => (&self.published, width),
+        }
+    }
+
     fn publish(&mut self, crop: &Crop) {
+        // A frame ends here, so nothing draws over it before it is shown.
+        // An enhanced picture starts from a copy.
+        self.in_place = (self.loose && self.enhanced.is_none()).then_some(*crop);
+        if self.in_place.is_some() {
+            return;
+        }
         self.published.clear();
         for row in self.pixels.as_chunks::<STRIDE>().0.iter().take(crop.height) {
             self.published
