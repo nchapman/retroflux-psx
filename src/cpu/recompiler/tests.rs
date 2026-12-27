@@ -208,9 +208,10 @@ fn compare(program: &[u32], start: &Cpu, name: &str) {
         );
     }
     let (a, b) = (actual.cycles, expected.cycles);
-    // Overlap and the length of a multiplication are lost between blocks.
+    // Overlap is lost between blocks. The length of a multiplication is a guess
+    // unless its operand is known.
     // The trap handler is cached, which only the interpreter pays for.
-    let slack = if actual.cpu.cop0[14] == 0 { 8 } else { 40 };
+    let slack = if actual.cpu.cop0[14] == 0 { 16 } else { 48 };
     assert!(
         a.abs_diff(b) <= slack + b / 4,
         "{a} cycles, not {b}, in {}",
@@ -417,4 +418,60 @@ fn code_can_overwrite_what_comes_next() {
         0,
     ];
     compare(&program, &cpu(&bases()), "self-modifying loop");
+}
+
+#[test]
+fn code_can_overwrite_what_comes_later_in_the_same_block() {
+    let program = [
+        0x3c08_2529, // lui r8,0x2529
+        0x3508_0100, // ori r8,r8,0x100 (addiu r9,r9,256)
+        0x3c0a_8001, // lui r10,0x8001
+        0xad48_0018, // sw r8,24(r10)
+        0,
+        0,
+        0x2529_0001, // addiu r9,r9,1   <- replaced
+    ];
+    compare(&program, &cpu(&bases()), "overwrites ahead");
+}
+
+#[test]
+fn a_second_load_cancels_the_first_after_a_branch() {
+    let program = [
+        0x240a_0007, // li r10,7
+        0x1000_0002, // b +2
+        0x8f4a_0000, // lw r10,0(r26)
+        0,
+        0x834a_0007, // lb r10,7(r26)
+        0x0140_4821, // move r9,r10
+        0x0140_5821, // move r11,r10
+    ];
+    compare(&program, &cpu(&bases()), "cancelled load");
+}
+
+#[test]
+fn a_long_run_of_loads_takes_its_time() {
+    // The same register, then two in turn.
+    let one = [0x8f48_0000; 1000];
+    let two: Vec<u32> = (0..1000).map(|i| 0x8f48_0000 | (i & 1) << 16).collect();
+    compare(&one, &cpu(&bases()), "loads to one register");
+    compare(&two, &cpu(&bases()), "loads to two registers");
+}
+
+#[test]
+fn only_the_segments_with_memory_reach_memory() {
+    // The base is computed, so the block has to find out where it is.
+    let program = [
+        0x0349_4021, // addu r8,r26,r9
+        0xad0a_0000, // sw r10,0(r8)
+        0x8d0b_0000, // lw r11,0(r8)
+        0x0369_4021, // addu r8,r27,r9
+        0xad0a_0000, // sw r10,0(r8)
+        0x8d0c_0000, // lw r12,0(r8)
+    ];
+    for segment in 0..8 {
+        let mut start = bases().to_vec();
+        start[0].1 = DATA;
+        start.extend([(9, segment << 29), (10, 0x1234_5678)]);
+        compare(&program, &cpu(&start), &format!("segment {segment}"));
+    }
 }

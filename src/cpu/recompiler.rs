@@ -8,6 +8,9 @@
 //! - A load in the last branch slot of a block has landed by the next block.
 //!   Where the target is known and would notice, the interpreter runs instead.
 //! - Misaligned addresses are rounded down, not faults.
+//! - A block that overwrites its own later instructions can still run the old
+//!   ones, if it computed the address. Hardware does so too for instructions
+//!   that it already fetched.
 //!
 //! Anything that can change the CPU's mode is left to the interpreter.
 
@@ -168,15 +171,17 @@ impl Recompiler {
         let compiler = Compiler::new(Layout {
             slots: SLOTS,
             regions: vec![
-                // KUSEG, KSEG0 and KSEG1 all reach RAM, four times over.
+                // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
+                // but no one mask selects just these three. It is the rarest,
+                // and goes through the bus.
                 Region {
-                    mask: 0x1f80_0000,
+                    mask: 0x7f80_0000,
                     value: 0,
                     size: 2 << 20,
                     holds_code: true,
                 },
                 Region {
-                    mask: 0x1fff_fc00,
+                    mask: 0x7fff_fc00,
                     value: 0x1f80_0000,
                     size: 1024,
                     holds_code: false,
@@ -255,7 +260,7 @@ impl Cpu {
     }
 
     // As `step`, with an instruction cache that always hits.
-    fn step_uncached(&mut self, bus: &mut impl BatchBus) {
+    pub(crate) fn step_uncached(&mut self, bus: &mut impl BatchBus) {
         if self.pc & 3 != 0 {
             return self.step(bus);
         }

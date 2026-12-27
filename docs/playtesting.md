@@ -12,6 +12,7 @@ Set them in the frontend or pass key/value pairs to the SDK at load.
 
 | Startup key | Default | Other values |
 | --- | --- | --- |
+| `retroflux_psx_cpu` | `interpreter` | `recompiler` (faster, less exact timing) |
 | `retroflux_psx_pad1` | `digital` | `dualshock` |
 | `retroflux_psx_pad2` | `disabled` | `enabled` (digital), `dualshock` |
 | `retroflux_psx_card2` | `disabled` | `enabled` |

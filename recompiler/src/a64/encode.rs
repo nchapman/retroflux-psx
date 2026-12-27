@@ -1,5 +1,7 @@
 //! Encodings of the instructions we use, from the Arm architecture manual.
 
+use crate::emit::Label;
+
 /// A 32-bit register. 31 reads as zero, except in immediate additions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct W(pub u32);
@@ -26,12 +28,8 @@ impl Cc {
     }
 }
 
-/// An instruction whose branch distance is not known yet.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Label(u32);
-
 #[derive(Default)]
-pub(super) struct Asm(Vec<u32>);
+pub(super) struct Encoder(Vec<u32>);
 
 /// Encodes a run of ones, repeated and rotated, as `and` and friends take it.
 pub(super) fn bitmask(n: u32) -> Option<u32> {
@@ -69,7 +67,7 @@ fn add_immediate(n: u32) -> Option<u32> {
     }
 }
 
-impl Asm {
+impl Encoder {
     pub(super) fn finish(self) -> Vec<u32> {
         self.0
     }
@@ -213,6 +211,9 @@ impl Asm {
         };
         self.put(word | n.0 << 5 | 31);
         true
+    }
+    pub(super) fn subs(&mut self, d: W, n: W, m: W) {
+        self.rrr(0x6b00_0000, d, n, m);
     }
     pub(super) fn subs_imm(&mut self, d: W, n: W, imm: u32) {
         debug_assert!(imm < 4096);

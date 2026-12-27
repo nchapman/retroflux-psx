@@ -9,7 +9,7 @@
 //!
 //! - [`Builder`]: records a block, folds constants, forwards registers and
 //!   drops writes that nothing can see.
-//! - A code generator with register allocation (AArch64 so far).
+//! - A code generator with register allocation for ARM64, x86-64 and 32-bit ARM.
 //! - [`Compiler`]: finds, links and runs blocks, and discards them when the
 //!   memory they came from changes.
 //! - [`CodeMap`]: tells a write to code from a write to data cheaply.
@@ -17,23 +17,39 @@
 //! All unsafe code lives here. A core implements [`Machine`] in safe Rust.
 //! On other hosts [`Compiler::new`] returns `None` and the core interprets.
 
+#![cfg_attr(
+    not(generates),
+    allow(dead_code, reason = "most of it serves the generator")
+)]
+
 mod code_map;
 mod compiler;
 mod int;
 mod ir;
 
-#[cfg(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
-))]
+// One host each. Everything else is shared.
+#[cfg(generates)]
+#[cfg(target_arch = "aarch64")]
 #[path = "a64/mod.rs"]
 mod host;
-#[cfg(not(all(
-    target_arch = "aarch64",
-    any(target_os = "linux", target_os = "android", target_os = "macos")
-)))]
-#[path = "unsupported.rs"]
+#[cfg(generates)]
+#[cfg(target_arch = "x86_64")]
+#[path = "x64/mod.rs"]
 mod host;
+#[cfg(generates)]
+#[cfg(target_arch = "arm")]
+#[path = "a32/mod.rs"]
+mod host;
+
+#[cfg(generates)]
+mod emit;
+#[cfg(generates)]
+mod memory;
+#[cfg(not(generates))]
+#[path = "unsupported.rs"]
+mod memory;
+#[cfg(test)]
+mod tests;
 
 pub use code_map::CodeMap;
 pub use compiler::{Clock, Compiler, Layout, Left, Machine, Region, Stats};

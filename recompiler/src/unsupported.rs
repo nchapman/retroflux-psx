@@ -11,11 +11,20 @@ pub(crate) struct Emitted {
     pub sites: Vec<(u32, u32)>,
 }
 
+pub(crate) enum Refused {
+    Full,
+}
+
 impl Code {
-    pub(crate) fn new(_: u32) -> Option<Self> {
+    pub(crate) fn new(_: usize) -> Option<Self> {
         None
     }
-    pub(crate) fn emit(&mut self, _: &Block, _: &crate::Layout, _: u32) -> Option<Emitted> {
+    pub(crate) fn emit(
+        &mut self,
+        _: &Block,
+        _: &crate::Layout,
+        _: u32,
+    ) -> Result<Emitted, Refused> {
         match *self {}
     }
     pub(crate) fn clear(&mut self) {
@@ -24,10 +33,13 @@ impl Code {
     pub(crate) fn link(&mut self, _: u32, _: u32) {
         match *self {}
     }
+    pub(crate) fn unlink(&mut self, _: u32) {
+        match *self {}
+    }
     pub(crate) fn address(&self, _: u32) -> usize {
         match *self {}
     }
-    pub(crate) fn run(&self, _: &mut Runtime, _: usize) -> (u32, u32) {
+    pub(crate) fn run(&self, _: &mut Runtime, _: usize) {
         match *self {}
     }
 }

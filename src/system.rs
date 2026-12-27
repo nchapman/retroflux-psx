@@ -311,6 +311,9 @@ impl System {
             self.cpu.set_irq(port.bus.interrupts.pending());
             // Writes and consuming reads can change the next deadline or IRQ level.
             // Only the poll proof may cross an unchanged CD bank selection.
+            // Generated code writes past a watch.
+            #[cfg(feature = "diagnostics")]
+            let batch = batch && (self.recompiler.is_none() || port.bus.devices.watch.is_none());
             if batch && !port.bus.timers.dot_clock_active() {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemBatches, 1);
@@ -348,7 +351,11 @@ impl System {
             } else {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemSingleSteps, 1);
-                self.cpu.step(&mut port);
+                if self.recompiler.is_some() {
+                    self.cpu.step_uncached(&mut port);
+                } else {
+                    self.cpu.step(&mut port);
+                }
             }
         }
         port.result?;
@@ -751,6 +758,58 @@ mod tests {
             assert_eq!(bus.read(data + 4, 2), 5);
             machine.unserialize(&bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn a_dot_clock_leaves_no_stale_instructions_behind() {
+        let run = |recompile| {
+            let (dots, a, b) = (0xac45_1104, 0x0060_f809, 0x0080_f809);
+            let program = [
+                0x3c01_fffe, // lui r1,0xfffe
+                0x3402_0804, // li r2,0x804
+                0xac22_0130, // sw r2,0x130(r1) (cache on)
+                0x3c03_8000, // lui r3,0x8000
+                0x3464_2000, // ori r4,r3,0x2000
+                0x3463_1000, // ori r3,r3,0x1000
+                0x3c02_1f80, // lui r2,0x1f80
+                0x3405_0100, // li r5,0x100
+                0x3c06_2508, // lui r6,0x2508
+                0x34c6_0100, // ori r6,r6,0x100 (addiu r8,r8,256)
+                dots,        // the timer counts dots
+                0,
+                a, // jalr r3
+                0,
+                dots & !0x001f_0000, // and no longer
+                0,
+                b, // jalr r4, on the same cache line
+                0,
+                0xac66_0000, // sw r6,0(r3)
+                dots,
+                0,
+                a,
+                0,
+                0x1000_ffff, // b .
+                0,
+            ];
+            let mut machine = System::from_memory(Memory::with_program(&program));
+            let memory = &mut machine.bus.devices.memory;
+            for (at, word) in [
+                (0x1000, 0x2508_0001), // addiu r8,r8,1
+                (0x1004, 0x03e0_0008), // jr ra
+                (0x2000, 0x03e0_0008),
+            ] {
+                memory.write(at, 4, word);
+            }
+            if machine.recompile(recompile) != recompile {
+                return 0x101; // Not on this host.
+            }
+            for _ in 0..500 {
+                machine.execute(true).unwrap();
+            }
+            machine.cpu.reg(8)
+        };
+        assert_eq!(run(false), 0x101);
+        assert_eq!(run(true), 0x101);
     }
 
     #[cfg(feature = "diagnostics")]

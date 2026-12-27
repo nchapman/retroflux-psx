@@ -210,6 +210,25 @@ a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
 cycle count, general registers and data word. Hashing is outside the timed
 windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
 
+## CPU recompiler
+
+The [recompiler crate](../recompiler/src/lib.rs) knows no PlayStation code.
+Its tests run random operations once as plain arithmetic and once as generated
+code, on whichever processor runs the tests:
+
+```sh
+cargo test --release --locked -p retroflux-recompiler
+cargo test --release --locked -p retroflux-psx --lib cpu::recompiler
+```
+
+The second command runs random PlayStation programs through the interpreter
+and the recompiler. Registers, memory and device accesses must match exactly,
+and the cycle count closely. After a change to a file under `a64`, `x64` or
+`a32`, run both on that processor. A Linux container is enough.
+
+`mise run verify` covers the interpreter only. The recompiler's timing
+differs, so its frames are not expected to match the frozen ones.
+
 ## Checking CPU code generation
 
 Run `cargo rustc --offline --locked --release --lib -- --emit=asm` and inspect

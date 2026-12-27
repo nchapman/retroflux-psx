@@ -6,8 +6,8 @@
 )]
 
 use crate::CodeMap;
-use crate::host::Code;
 use crate::ir::{Block, Builder};
+use crate::memory::{Code, Refused};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -39,8 +39,12 @@ pub struct Layout {
     pub regions: Vec<Region>,
 }
 
-/// A core, as generated code sees it. The methods return the same memory for
-/// as long as one [`Compiler::run`] lasts.
+/// A core, as generated code sees it.
+///
+/// Generated code keeps pointers into the first three. They must return the
+/// same memory for as long as one [`Compiler::run`] lasts, whatever the others
+/// do. A panic in any of them ends the process, because it cannot pass through
+/// generated code.
 pub trait Machine {
     /// Every register that a block can name, by slot.
     fn registers(&mut self) -> &mut [u32];
@@ -67,7 +71,8 @@ impl Clock<'_> {
     #[inline]
     #[must_use]
     pub fn now(&self) -> u64 {
-        self.runtime.now() + u64::from(self.offset)
+        // An earlier refund can put the start of the block before cycle zero.
+        self.runtime.now().wrapping_add(self.offset.into())
     }
 
     /// Spend more cycles than the block accounts for, or fewer.
@@ -82,24 +87,51 @@ impl Clock<'_> {
         let left = self.runtime.budget;
         if left > 0 {
             self.runtime.budget = 0;
-            self.runtime.deadline -= u64::from(left.unsigned_abs());
+            self.runtime.deadline = self
+                .runtime
+                .deadline
+                .wrapping_sub(left.unsigned_abs().into());
         }
     }
 }
 
-type LoadFn = extern "C" fn(*mut Runtime, u32, u32) -> u32;
-type StoreFn = extern "C" fn(*mut Runtime, u32, u32, u32);
-type CallFn = extern "C" fn(*mut Runtime, u32, u32, u32) -> u32;
+// Windows has its own convention for x86-64. Use one for every system there.
+#[cfg(target_arch = "x86_64")]
+macro_rules! callable {
+    ($(fn $name:ident $(<$machine:ident>)? ($($arg:ident: $kind:ty),*) $(-> $result:ty)? $body:block)*) => {
+        $(extern "sysv64" fn $name$(<$machine: Machine>)?($($arg: $kind),*) $(-> $result)? $body)*
+    };
+    (type $name:ident = fn($($kind:ty),*) $(-> $result:ty)?) => {
+        type $name = extern "sysv64" fn($($kind),*) $(-> $result)?;
+    };
+}
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! callable {
+    ($(fn $name:ident $(<$machine:ident>)? ($($arg:ident: $kind:ty),*) $(-> $result:ty)? $body:block)*) => {
+        $(extern "C" fn $name$(<$machine: Machine>)?($($arg: $kind),*) $(-> $result)? $body)*
+    };
+    (type $name:ident = fn($($kind:ty),*) $(-> $result:ty)?) => {
+        type $name = extern "C" fn($($kind),*) $(-> $result)?;
+    };
+}
+
+callable!(type LoadFn = fn(*mut Runtime, u32, u32) -> u32);
+callable!(type StoreFn = fn(*mut Runtime, u32, u32, u32));
+callable!(type CallFn = fn(*mut Runtime, u32, u32, u32) -> u32);
+callable!(type DivideFn = fn(*mut Runtime, u32, u32) -> u32);
 
 /// Shared with generated code, which knows these offsets.
 #[repr(C)]
 pub(crate) struct Runtime {
     pub budget: i32,
-    unused: u32,
+    // Where generated code left, and why.
+    pub pc: u32,
+    pub site: u32,
     pub deadline: u64,
     pub load: LoadFn,
     pub store: StoreFn,
     pub call: CallFn,
+    divide: [DivideFn; 2],
     pub targets: *const Target,
     machine: *mut c_void,
     pub registers: *mut u32,
@@ -108,6 +140,21 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(generates)]
+    pub(crate) fn offset(function: crate::emit::Function) -> u32 {
+        use crate::emit::Function;
+        use std::mem::{offset_of, size_of};
+        let offset = match function {
+            Function::Load => offset_of!(Self, load),
+            Function::Store => offset_of!(Self, store),
+            Function::Call => offset_of!(Self, call),
+            Function::Divide { signed } => {
+                offset_of!(Self, divide) + usize::from(signed) * size_of::<DivideFn>()
+            }
+        };
+        offset as u32
+    }
+
     fn now(&self) -> u64 {
         self.deadline.wrapping_sub_signed(i64::from(self.budget))
     }
@@ -125,15 +172,30 @@ pub(crate) struct Target {
 pub(crate) const INTERPRET: u32 = u32::MAX;
 
 pub(crate) const TARGETS: usize = 4096;
-// No guest instruction starts at an odd address.
-const NO_TARGET: Target = Target { pc: 1, code: 0 };
+
+/// Fill an entry that is not in use. The guest can go to any address at all,
+/// so this has to be one that belongs in another entry.
+fn vacate(targets: &mut [Target], index: usize) {
+    let pc = u32::from(index == 0) << 2;
+    targets[index] = Target { pc, code: 0 };
+}
+
+fn no_targets() -> Box<[Target]> {
+    let mut targets = vec![Target { pc: 0, code: 0 }; TARGETS];
+    vacate(&mut targets, 0);
+    targets.into()
+}
+
+/// The last cycle of a block that an access can happen at.
+pub(crate) const LAST_CLOCK: u32 = 0xffff;
 
 /// Packs what a call needs to know about an access into one argument.
 pub(crate) fn describe(access: &crate::Access) -> u32 {
-    access.width.bytes() | u32::from(access.note) << 8 | access.clock.min(0xffff) << 16
+    access.width.bytes() | u32::from(access.note) << 8 | access.clock << 16
 }
 
-extern "C" fn load<M: Machine>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
+callable! {
+fn load<M>(runtime: *mut Runtime, address: u32, about: u32) -> u32 {
     // SAFETY: `run` made the runtime and its machine pointer from exclusive
     // borrows of these types, which last until generated code returns.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
@@ -144,7 +206,7 @@ extern "C" fn load<M: Machine>(runtime: *mut Runtime, address: u32, about: u32) 
     machine.load(&mut clock, address, about & 0xff, (about >> 8) as u8)
 }
 
-extern "C" fn store<M: Machine>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
+fn store<M>(runtime: *mut Runtime, address: u32, about: u32, value: u32) {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
     let mut clock = Clock {
@@ -157,10 +219,20 @@ extern "C" fn store<M: Machine>(runtime: *mut Runtime, address: u32, about: u32,
     }
 }
 
-extern "C" fn call<M: Machine>(runtime: *mut Runtime, id: u32, offset: u32, arg: u32) -> u32 {
+fn call<M>(runtime: *mut Runtime, id: u32, offset: u32, arg: u32) -> u32 {
     // SAFETY: as for `load`.
     let (machine, runtime) = unsafe { (&mut *(*runtime).machine.cast::<M>(), &mut *runtime) };
     machine.call(&mut Clock { runtime, offset }, id, arg)
+}
+
+// For hosts that cannot divide. `Int::divide` defines the odd cases.
+fn divide_unsigned(_runtime: *mut Runtime, a: u32, b: u32) -> u32 {
+    a.checked_div(b).unwrap_or(0)
+}
+
+fn divide_signed(_runtime: *mut Runtime, a: u32, b: u32) -> u32 {
+    if b == 0 { 0 } else { (a as i32).wrapping_div(b as i32) as u32 }
+}
 }
 
 /// Where a block stopped.
@@ -266,7 +338,7 @@ impl Compiler {
             by_pc: HashMap::default(),
             by_page: HashMap::default(),
             sites: Vec::new(),
-            targets: vec![NO_TARGET; TARGETS].into(),
+            targets: no_targets(),
             stats: Stats::default(),
         })
     }
@@ -285,7 +357,7 @@ impl Compiler {
         self.by_pc.clear();
         self.by_page.clear();
         self.sites.clear();
-        self.targets.fill(NO_TARGET);
+        self.targets = no_targets();
         self.stats.emptied += 1;
     }
 
@@ -326,11 +398,13 @@ impl Compiler {
         let budget = deadline.saturating_sub(now).min(1 << 30) as i32;
         let mut runtime = Runtime {
             budget,
-            unused: 0,
+            pc: 0,
+            site: 0,
             deadline: now + u64::from(budget.unsigned_abs()),
             load: load::<M>,
             store: store::<M>,
             call: call::<M>,
+            divide: [divide_unsigned, divide_signed],
             targets: self.targets.as_ptr(),
             machine: std::ptr::from_mut(machine).cast(),
             registers: std::ptr::null_mut(),
@@ -352,7 +426,8 @@ impl Compiler {
                 runtime.pages = map.pages().as_ptr();
             }
         }
-        let (pc, site) = self.code.run(&mut runtime, self.code.address(entry));
+        self.code.run(&mut runtime, self.code.address(entry));
+        let Runtime { pc, site, .. } = runtime;
         if site != 0 && site != INTERPRET {
             self.link(site - 1);
         }
@@ -369,12 +444,11 @@ impl Compiler {
             self.stats.declined += 1;
         } else {
             let mut emitted = self.code.emit(block, &self.layout, self.sites.len() as u32);
-            if emitted.is_none() {
-                // Most likely full. An empty cache fits any block we accept.
+            if matches!(emitted, Err(Refused::Full)) {
                 self.clear(map);
                 emitted = self.code.emit(block, &self.layout, 0);
             }
-            if let Some(emitted) = emitted {
+            if let Ok(emitted) = emitted {
                 self.stats.blocks += 1;
                 code = Some(emitted.entry);
                 self.sites
@@ -450,13 +524,11 @@ impl Compiler {
         for site in std::mem::take(&mut block.incoming) {
             let site = &mut self.sites[site as usize];
             site.linked = false;
-            // The code after a site handles having nowhere to go.
-            self.code.link(site.branch, site.branch + 1);
+            self.code.unlink(site.branch);
         }
         self.by_pc.remove(&pc);
-        let target = &mut self.targets[target_index(pc)];
-        if target.pc == pc {
-            *target = NO_TARGET;
+        if self.targets[target_index(pc)].pc == pc {
+            vacate(&mut self.targets, target_index(pc));
         }
         for (start, end) in sources {
             for page in CodeMap::page(start)..=CodeMap::page(end - 4) {

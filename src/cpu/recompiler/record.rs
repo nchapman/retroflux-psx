@@ -10,6 +10,8 @@ use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Sym, Width};
 
 // Long enough for most loops. The scheduler can wait for one block.
 const MAX_INSTRUCTIONS: u32 = 64;
+// How much further to look for a place to end.
+const MAX_OVERRUN: u32 = 16;
 // A GTE wait is only known when it happens.
 const LOAD: u32 = 5;
 const LOAD_COP: u32 = 4;
@@ -58,6 +60,8 @@ pub(super) struct Recorder<'b, F> {
     state: State<'b>,
     // Where to start again if the instruction traps, and the cost until then.
     retry: (u32, u32),
+    // Whether the block stored over instructions that come next.
+    overwrites: bool,
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
@@ -69,6 +73,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             geometry,
             pc: 0,
             retry: (0, 0),
+            overwrites: false,
             state: State {
                 pending: None,
                 overlap: [0; 32],
@@ -87,13 +92,14 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         let mut rest = self.here();
         let mut count = 0;
         loop {
+            if self.overwrites || count >= MAX_INSTRUCTIONS && !self.would_notice(self.pc) {
+                return self.finish(Sym::Imm(self.pc));
+            }
             if self.state.pending.is_none() {
-                if count >= MAX_INSTRUCTIONS {
-                    return self.finish(Sym::Imm(self.pc));
-                }
                 rest = self.here();
             }
-            let Some(word) = self.issue_word() else {
+            let word = self.issue_word(self.pc);
+            let Some(word) = word.filter(|_| count < MAX_INSTRUCTIONS + MAX_OVERRUN) else {
                 return self.stop(rest, None);
             };
             let here = self.here();
@@ -177,9 +183,9 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     }
 
     // The instruction at `pc`. The block now depends on it.
-    fn issue_word(&mut self) -> Option<u32> {
-        let word = (self.fetch)(self.pc)?;
-        let address = physical(self.pc);
+    fn issue_word(&mut self, pc: u32) -> Option<u32> {
+        let word = (self.fetch)(pc)?;
+        let address = physical(pc);
         if address < 0x80_0000 {
             let offset = address & 0x1f_ffff;
             self.builder.source(offset, offset + 4);
@@ -208,13 +214,13 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     // Record the instruction after a branch, then the branch itself.
     fn slot(&mut self, taken: Flag<'b>, target: Sym<'b>, repeats: bool) -> bool {
         self.pc += 4;
-        let word = self.issue_word();
+        let word = self.issue_word(self.pc);
         let done = word.is_some_and(|word| {
             self.tick();
             (repeats || !can_overflow(word)) && matches!(execute(self, word), Step::Next)
         });
         self.pc -= 4;
-        if !done || self.would_notice(target) {
+        if !done || target.known().is_some_and(|pc| self.would_notice(pc)) {
             return false;
         }
         match target.known() {
@@ -228,33 +234,41 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         true
     }
 
-    // Whether the instruction at a branch target reads the register that the
-    // branch slot loads, and so has to see its old value.
-    fn would_notice(&mut self, target: Sym<'b>) -> bool {
-        let (Some((reg, _)), Some(target)) = (self.landing(), target.known()) else {
-            return false;
-        };
-        (self.fetch)(target).is_some_and(|word| may_read(word, reg))
+    // Whether the instruction that the block goes on to depends on the old
+    // value of a register that is still being loaded.
+    fn would_notice(&mut self, pc: u32) -> bool {
+        self.landing().is_some_and(|(reg, _)| {
+            let word = self.issue_word(pc);
+            word.is_some_and(|word| may_read(word, reg))
+        })
     }
 
-    // Which memory an address probably belongs to.
+    // The address that an access will probably have, unless it was computed in
+    // this block. Then it is most likely an index into RAM.
+    fn probable(&self, mem: Mem, address: Sym<'b>) -> Option<u32> {
+        let live = || self.live[mem.rs].wrapping_add(mem.offset);
+        address
+            .known()
+            .or_else(|| self.builder.is_untouched(mem.rs).then(live))
+    }
+
+    // Which memory generated code should try to reach directly.
     fn region(&self, mem: Mem, address: Sym<'b>) -> Option<u8> {
-        let probable = match address.known() {
-            Some(address) => address,
-            None if self.builder.is_untouched(mem.rs) => self.live[mem.rs].wrapping_add(mem.offset),
-            // Computed in this block: most likely an index into RAM.
-            None => return Some(RAM),
-        };
-        match physical(probable) {
-            0..0x80_0000 => Some(RAM),
-            0x1f80_0000..0x1f80_0400 => Some(SCRATCH),
+        match self.probable(mem, address) {
+            None | Some(0..0x80_0000 | 0x8000_0000..0x8080_0000) => Some(RAM),
+            Some(0x1f80_0000..0x1f80_0400 | 0x9f80_0000..0x9f80_0400) => Some(SCRATCH),
             _ => None,
         }
     }
 
     // Part of a word is recorded as the whole word, which devices can tell.
     fn is_partial_device(&self, mem: Mem, address: Sym<'b>, access: Lane) -> bool {
-        matches!(access, Lane::Left | Lane::Right) && self.region(mem, address).is_none()
+        let is_memory =
+            |address| matches!(physical(address), 0..0x80_0000 | 0x1f80_0000..0x1f80_0400);
+        matches!(access, Lane::Left | Lane::Right)
+            && self
+                .probable(mem, address)
+                .is_some_and(|address| !is_memory(address))
     }
 
     fn address(&self, mem: Mem) -> Sym<'b> {
@@ -444,6 +458,10 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         if self.is_partial_device(mem, address, access) {
             return Step::Refuse;
         }
+        if let Some(address) = self.probable(mem, address) {
+            let ahead = physical(address).wrapping_sub(physical(self.pc));
+            self.overwrites |= ahead < (MAX_INSTRUCTIONS + MAX_OVERRUN) * 4;
+        }
         self.end_overlaps([mem.rs]);
         self.end_overlaps([mem.rt]);
         let region = self.region(mem, address);
@@ -580,8 +598,9 @@ fn may_read(word: u32, reg: usize) -> bool {
     match word >> 26 {
         // J and JAL have no register fields.
         2 | 3 => false,
-        // Immediates and whole loads only write rt.
-        8..=15 | 32 | 33 | 35..=37 => rs == reg,
+        // Immediates only write rt. Loads do too, but one to the same register
+        // cancels the load in flight, which shows its old value once more.
+        8..=15 => rs == reg,
         _ => rs == reg || rt == reg,
     }
 }

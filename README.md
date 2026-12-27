@@ -117,6 +117,12 @@ and interrupt check. The machine owns pending loads, branch delay slots,
 coprocessor access, memory timing and exception retirement. Frame execution
 does not require recording or a compiler.
 
+For slower devices, the `retroflux_psx_cpu` option set to `recompiler` turns
+guest code into ARM64, x86-64 or 32-bit ARM code. Its
+[timing is less exact](src/cpu/recompiler.rs), so frames can differ from the
+interpreter, which stays the default and the only mode we compare with Beetle.
+Hosts that forbid generated code, such as iOS, always interpret.
+
 Run `mise run test:cpu` for the release CPU tests or the [standalone CPU
 benchmark](docs/quality.md#standalone-cpu-benchmark) for interpreter
 throughput without a BIOS or disc.
