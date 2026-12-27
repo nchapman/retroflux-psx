@@ -57,6 +57,6 @@ pub use code_map::CodeMap;
 pub use compiler::{Clock, Compiler, Layout, Left, Machine, Region, Stats};
 pub use float::{FloatMode, FloatOp};
 pub use int::Int;
-pub use ir::{Access, Builder, Flag, Mark, Retry, Sym, Width};
+pub use ir::{Access, Builder, Fetch, Flag, Mark, Retry, Sym, Width};
 /// What [`Int`] builds on, so that a core needs no matching version of it.
 pub use retroflux_cpu::Word;

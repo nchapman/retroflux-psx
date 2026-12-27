@@ -127,8 +127,8 @@ struct Outcome {
 }
 
 // The jump to itself that a program ends in.
-fn end(program: &[u32]) -> u32 {
-    0xa000_0000 + PROGRAM + (program.len() as u32 - 2) * 4
+fn end(program: &[u32], start: &Cpu) -> u32 {
+    start.pc + (program.len() as u32 - 2) * 4
 }
 
 // Every program ends in a jump to itself.
@@ -137,7 +137,7 @@ fn interpret(program: &[u32], start: &Cpu) -> Outcome {
     board.place_handler();
     board.place(PROGRAM, program);
     let mut cpu = start.clone();
-    let end = end(program);
+    let end = end(program, start);
     for _ in 0..20_000 {
         if cpu.pc == end && cpu.load.is_none() {
             break;
@@ -158,7 +158,7 @@ fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
     board.place_handler();
     board.place(PROGRAM, program);
     let mut cpu = start.clone();
-    let end = end(program);
+    let end = end(program, start);
     for _ in 0..20_000 {
         if cpu.pc == end && cpu.load.is_none() {
             break;
@@ -676,12 +676,15 @@ fn half_a_word_reaches_a_device_as_half_a_word() {
 }
 
 fn assert_takes_as_long(program: &[u32], name: &str) {
+    assert_takes_as_long_from(program, &cpu(&bases()), name);
+}
+
+fn assert_takes_as_long_from(program: &[u32], start: &Cpu, name: &str) {
     // Go to the loop, or the block before it would run it once.
     let to_loop = [0, 0x1000_0001, 0];
     let program: Vec<u32> = program.iter().copied().chain(to_loop).chain(LOOP).collect();
-    let start = cpu(&bases());
-    let expected = interpret(&program, &start).cycles;
-    let Some(actual) = recompile(&program, &start) else {
+    let expected = interpret(&program, start).cycles;
+    let Some(actual) = recompile(&program, start) else {
         return;
     };
     let actual = actual.cycles;
@@ -719,4 +722,86 @@ fn the_scratchpad_takes_as_long_wherever_its_address_came_from() {
         let program = [base, 0x8d09_0000, 0, 0x2529_0001, 0x2529_0001, 0x2529_0001];
         assert_takes_as_long(&program, "scratchpad");
     }
+}
+
+// As `cpu`, but where fetches go through the instruction cache.
+fn cached(registers: &[(usize, u32)]) -> Cpu {
+    let mut cpu = cpu(registers);
+    cpu.enable_cache();
+    cpu.pc -= 0x2000_0000;
+    cpu.next -= 0x2000_0000;
+    cpu
+}
+
+fn assert_cached_takes_as_long(program: &[u32], name: &str) {
+    assert_takes_as_long_from(program, &cached(&bases()), name);
+}
+
+#[test]
+fn fetches_that_miss_the_cache_take_time() {
+    let add = 0x2508_0001; // addiu r8,r8,1
+    assert_cached_takes_as_long(&[add; 40], "straight");
+    // The first word that is fetched is not the first of its line.
+    for skipped in 0..4 {
+        let mut program = vec![0x1000_0000 | (3 + skipped), 0];
+        program.extend([add; 20]);
+        assert_cached_takes_as_long(&program, "into a line");
+    }
+    // Ten times around, from the cache.
+    let mut program = vec![0x2409_000a]; // li r9,10
+    program.extend([add; 9]);
+    program.extend([0x2529_ffff, 0x1520_fff5, 0]); // addiu r9,r9,-1; bne r9,r0,-11
+    assert_cached_takes_as_long(&program, "loop");
+}
+
+#[test]
+fn code_that_shares_a_line_of_the_cache_takes_turns() {
+    let mut program = vec![0x2409_000a, 0]; // li r9,10
+    // j to the line 4 KiB further, which jumps back.
+    let far = PROGRAM / 4 + 1024;
+    program.extend([0x0800_0000 | far, 0, 0x2529_ffff, 0x1520_fffc, 0]);
+    program.extend([0x1000_0000 | (1026 - 8), 0]); // b past both
+    program.resize(1024, 0);
+    program.extend([0x0800_0000 | (PROGRAM / 4 + 4), 0]);
+    assert_cached_takes_as_long(&program, "conflict");
+}
+
+#[test]
+fn a_miss_ends_the_time_that_a_load_hides() {
+    for at in 0..8 {
+        let mut program = vec![0x2508_0001; 16];
+        program[at] = 0x8f49_0000; // lw r9,0(r26)
+        assert_cached_takes_as_long(&program, "load before a miss");
+    }
+}
+
+#[test]
+fn a_product_takes_as_long_as_its_operand_makes_it() {
+    // mult, then mflo at once, in the next block, and after the interpreter.
+    for operand in [3, 0x1000, 0x40_0000, u32::MAX, 0x8000_0000] {
+        for first in [0x0149_0018, 0x0149_0019, 0x0149_001a] {
+            for between in [&[][..], &[0x1000_0001, 0], &[0x4080_1800]] {
+                let mut program = vec![first];
+                program.extend(between);
+                program.extend([0x0000_5812, 0x2508_0001]); // mflo r11
+                let start = cpu(&[(10, operand), (9, 7)]);
+                assert_takes_as_long_from(&program, &start, "product");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_target_of_a_computed_jump_sees_a_load_in_the_slot_land_late() {
+    let program = [
+        0x2408_0007, // li r8,7
+        0x0320_0008, // jr r25
+        0x8f48_0000, // lw r8,0(r26)
+        0,
+        0x0100_4821, // move r9,r8
+        0x0100_5021, // move r10,r8
+    ];
+    let mut start = bases().to_vec();
+    start.push((25, 0xa000_0000 + PROGRAM + 16));
+    compare(&program, &cpu(&start), "load before a computed target");
 }

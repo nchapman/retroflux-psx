@@ -9,6 +9,7 @@ use retroflux_cpu::Word;
 
 const RAM: u32 = 1 << 16;
 const SLOTS: usize = 100;
+const LINES: usize = 4;
 // Region 1 starts here, and nothing at all is at `DEVICE`.
 const SCRATCH: u32 = 0x1f80_0000;
 const DEVICE: u32 = 0x4000_0000;
@@ -38,7 +39,9 @@ fn assert_usual_arithmetic() {
 impl Board {
     fn new(r: &mut Random) -> Self {
         Self {
-            registers: (0..SLOTS).map(|_| r.value()).collect(),
+            registers: (0..SLOTS + LINES)
+                .map(|i| if i < SLOTS { r.value() } else { r.below(32) })
+                .collect(),
             ram: (0..RAM).map(|_| r.next() as u8).collect(),
             scratch: (0..SCRATCH_SIZE).map(|_| r.next() as u8).collect(),
             map: CodeMap::new(RAM as usize),
@@ -125,6 +128,7 @@ impl Machine for Board {
 fn layout() -> Layout {
     Layout {
         slots: SLOTS,
+        lines: LINES,
         regions: vec![
             Region {
                 mask: 0x7f80_0000,
@@ -233,6 +237,7 @@ trait Stage<I: Int> {
         at: u32,
         or: Again<I>,
     ) -> Option<()>;
+    fn fetch(&mut self, line: usize, tag: u32, word: u8, cycles: u8);
     /// Returns true if nothing after this counts.
     fn leave_if(&mut self, flag: I::Flag, target: u32, cost: u32, last: (usize, I)) -> bool;
     fn leave(&mut self, target: I, cost: u32);
@@ -346,6 +351,10 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
     fn call(&mut self, id: u32, arg: Sym<'b>, at: u32) -> Sym<'b> {
         self.0.call(id, arg, at)
     }
+    fn fetch(&mut self, line: usize, tag: u32, word: u8, cycles: u8) {
+        let fetch = self.0.fetch(line, tag, word, cycles - 1);
+        self.0.delay(fetch, 1);
+    }
     fn call_with(
         &mut self,
         id: u32,
@@ -372,7 +381,7 @@ impl<'b> Stage<Sym<'b>> for Recording<'b> {
 }
 
 struct Direct<'a> {
-    // The cycle at which the block starts.
+    // The cycle at which the block starts, plus what fetches took.
     start: u64,
     board: &'a mut Board,
     left: Option<(u32, u32)>,
@@ -460,6 +469,13 @@ impl Stage<u32> for Direct<'_> {
     }
     fn call(&mut self, id: u32, arg: u32, at: u32) -> u32 {
         self.board.answer(self.start + u64::from(at), id, arg)
+    }
+    fn fetch(&mut self, line: usize, tag: u32, word: u8, cycles: u8) {
+        let holds = &mut self.board.registers[SLOTS + line];
+        if !(tag..=tag + u32::from(word)).contains(holds) {
+            *holds = tag + u32::from(word);
+            self.start += u64::from(cycles);
+        }
     }
     fn call_with(&mut self, id: u32, arg: u32, at: u32, _: usize, _: usize) -> u32 {
         self.board.answer(self.start + u64::from(at), id, arg)
@@ -602,6 +618,15 @@ fn program<I: Int>(r: &mut Random, stage: &mut impl Stage<I>, next: Option<u32>)
             }
             continue;
         }
+        if r.below(12) == 0 {
+            let tag = 4 * [0, 1, 2, 0x1000_0000][r.below(4) as usize];
+            stage.fetch(
+                r.below(4) as usize,
+                tag,
+                r.below(4) as u8,
+                1 + r.below(9) as u8,
+            );
+        }
         match r.below(16) {
             0..=2 => values.push(stage.get(slot)),
             3..=5 => stage.set(slot, a),
@@ -736,6 +761,7 @@ fn generated_code_computes_what_the_operations_say() {
         };
         program(&mut r.clone(), &mut direct, None);
         let (pc, cost) = direct.left.unwrap();
+        let now = direct.start + u64::from(cost);
         compiler.clear(&mut actual.map);
         let mut listing = String::new();
         let left = compiler
@@ -745,7 +771,7 @@ fn generated_code_computes_what_the_operations_say() {
                 listing = format!("round {round}\n{builder:?}");
             })
             .unwrap();
-        assert_eq!((left.pc, left.now), (pc, cost.into()), "{listing}");
+        assert_eq!((left.pc, left.now), (pc, now), "{listing}");
         assert_eq!(actual.registers, expected.registers, "{listing}");
         assert_eq!(actual.seen, expected.seen, "{listing}");
         assert!(actual.ram == expected.ram, "{listing}");
@@ -777,7 +803,7 @@ fn blocks_that_go_to_each_other_compute_the_same() {
             };
             let (mut r, next) = block(n % BLOCKS);
             program(&mut r, &mut direct, next);
-            end += u64::from(direct.left.unwrap().1);
+            end = direct.start + u64::from(direct.left.unwrap().1);
         }
 
         compiler.clear(&mut actual.map);

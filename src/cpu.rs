@@ -27,6 +27,8 @@ use memory::Cache;
 const HI: usize = 32;
 const LO: usize = 33;
 const SLOTS: usize = 34;
+// Of the instruction cache.
+const LINES: usize = 256;
 
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
@@ -82,6 +84,8 @@ struct Registers {
     // HI and LO follow the general registers.
     gpr: [u32; SLOTS],
     gte: Gte,
+    // What generated code knows of the instruction cache. See `Place`.
+    lines: [u32; LINES],
 }
 
 impl Default for Registers {

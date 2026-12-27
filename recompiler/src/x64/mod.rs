@@ -281,11 +281,11 @@ impl Assembler for Asm {
         self.write(SP, word * 4, from);
     }
 
-    fn read_slot(&mut self, d: R, slot: u8) {
+    fn read_slot(&mut self, d: R, slot: u16) {
         self.read(d, REGISTERS, u32::from(slot) * 4);
     }
 
-    fn write_slot(&mut self, slot: u8, value: Operand) {
+    fn write_slot(&mut self, slot: u16, value: Operand) {
         let offset = u32::from(slot) * 4;
         match value {
             Operand::Reg(from) => self.write(REGISTERS, offset, from),

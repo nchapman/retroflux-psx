@@ -152,6 +152,7 @@ pub(crate) enum Op {
     // The machine may be called for either.
     Store(Access, Arg, Arg),
     Call { id: u32, arg: Arg, clock: u32 },
+    Fetch(Line),
     ExitIf(Cond, Arg, Arg, u32),
     Exit(u32),
 }
@@ -160,7 +161,7 @@ impl Op {
     // See `Block::dots` and `Block::leaves` for the others.
     pub(crate) fn args(&self) -> [Option<Arg>; 4] {
         match *self {
-            Self::Get(_) | Self::Exit(_) | Self::Dot(..) => [None; 4],
+            Self::Get(_) | Self::Exit(_) | Self::Dot(..) | Self::Fetch(_) => [None; 4],
             Self::Bin(_, a, b) | Self::Test(_, a, b) | Self::Store(_, a, b) => {
                 [Some(a), Some(b), None, None]
             }
@@ -201,6 +202,19 @@ impl Op {
     }
 }
 
+/// See [`Builder::fetch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub line: u16,
+    pub tag: u32,
+    pub word: u8,
+    pub cycles: u8,
+}
+
+/// Names one [`Builder::fetch`].
+#[derive(Clone, Copy, Debug)]
+pub struct Fetch(u32);
+
 /// Leaving the block: registers to write back, then where to go.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Leave {
@@ -225,6 +239,8 @@ struct Slot {
 struct Inner {
     block: Block,
     slots: Vec<Slot>,
+    // Lines of the instruction cache.
+    lines: usize,
     // One bit for each slot that is dirty.
     dirty: u128,
     // What slots held before each change, to go back to a mark.
@@ -294,13 +310,14 @@ impl Builder {
     #[cfg(test)]
     pub(crate) fn new(slots: usize) -> Self {
         let mut builder = Self::default();
-        builder.reset(slots);
+        builder.reset(slots, 0);
         builder
     }
 
     /// Start another block, in the memory of the last one.
-    pub(crate) fn reset(&mut self, slots: usize) {
+    pub(crate) fn reset(&mut self, slots: usize, lines: usize) {
         let inner = self.0.get_mut();
+        inner.lines = lines;
         let block = &mut inner.block;
         block.ops.clear();
         block.leaves.clear();
@@ -442,6 +459,34 @@ impl Builder {
             && let Some(extra) = &mut access.extra
         {
             extra[region] += cycles;
+        }
+    }
+
+    /// Fetch `word` of a line of the guest's instruction cache, and the rest of
+    /// the line after it. That takes `cycles` unless the cache has it.
+    ///
+    /// The core keeps one word for each line, after the registers. It holds
+    /// the tag plus the first word that is there, so leave room between tags.
+    /// Small ones compare the fastest.
+    ///
+    /// # Panics
+    /// If the layout has no such line.
+    pub fn fetch(&self, line: usize, tag: u32, word: u8, cycles: u8) -> Fetch {
+        assert!(line < self.0.borrow().lines, "no line {line}");
+        let line = line as u16;
+        self.push(Op::Fetch(Line {
+            line,
+            tag,
+            word,
+            cycles,
+        }));
+        Fetch(self.0.borrow().block.ops.len() as u32 - 1)
+    }
+
+    /// Have an earlier [`Self::fetch`] take longer if the line is not there.
+    pub fn delay(&self, fetch: Fetch, more: u8) {
+        if let Op::Fetch(line) = &mut self.0.borrow_mut().block.ops[fetch.0 as usize] {
+            line.cycles += more;
         }
     }
 

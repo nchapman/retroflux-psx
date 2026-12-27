@@ -2,12 +2,12 @@
 //! Records blocks of instructions, with the pipeline that they meet.
 
 use super::{ALL_SLOTS, GEOMETRY, GEOMETRY_CONTROL, RAM, SCRATCH, Task, note};
-use crate::cpu::memory::{Access as Lane, Mem, physical};
+use crate::cpu::memory::{Access as Lane, Mem, Place, physical};
 use crate::cpu::toolkit::{Pipeline, alu::Duration, execute};
 use crate::cpu::{Exception, HI, LO};
 use crate::gte::Gte;
 use retroflux_cpu::Word;
-use retroflux_recompiler::{Access, Builder, Flag, Int, Mark, Retry, Sym, Width};
+use retroflux_recompiler::{Access, Builder, Fetch, Flag, Int, Mark, Retry, Sym, Width};
 
 // Long enough for most loops. The scheduler can wait for one block.
 const MAX_INSTRUCTIONS: u32 = 64;
@@ -41,9 +41,21 @@ struct State<'b> {
     active: usize,
     // Cycles since the block began.
     cost: u32,
-    product_done: u32,
+    product: Product,
     // Unknown until the block has waited for it.
     geometry_done: Option<u32>,
+    // The last line fetched since a load began to hide time.
+    fetched: Option<Fetch>,
+}
+
+/// When HI and LO are done.
+#[derive(Clone, Copy)]
+enum Product {
+    // It started before the block.
+    Unknown,
+    // Only the generated code will know how long the operand takes.
+    Around(u32),
+    At(u32),
 }
 
 /// A point in the block to go back to.
@@ -53,6 +65,7 @@ struct Here<'b> {
     pc: u32,
     loads: usize,
     hidden: usize,
+    exposed: usize,
 }
 
 /// Where an access goes.
@@ -79,6 +92,8 @@ pub(super) struct Recorder<'b, F> {
     live: [u32; ALL_SLOTS],
     fetch: F,
     geometry: bool,
+    // Where the block starts, and where it is.
+    start: u32,
     pc: u32,
     state: State<'b>,
     // Where to start again if the interpreter has to run the instruction, and
@@ -88,6 +103,8 @@ pub(super) struct Recorder<'b, F> {
     loads: Vec<Sym<'b>>,
     // For every cycle that one of those hid, which it was.
     hidden: Vec<Origin>,
+    // For every cycle that a load hides unless this line has to be filled.
+    exposed: Vec<Fetch>,
 }
 
 impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
@@ -102,18 +119,21 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             live,
             fetch,
             geometry,
+            start: 0,
             pc: 0,
             retry: None,
             loads: Vec::new(),
             hidden: Vec::new(),
+            exposed: Vec::new(),
             state: State {
                 pending: None,
                 overlap: [0; 32],
                 origin: [0; 32],
                 active: 0,
                 cost: 0,
-                product_done: 0,
+                product: Product::Unknown,
                 geometry_done: None,
+                fetched: None,
             },
         }
     }
@@ -121,8 +141,11 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     /// Record from `pc` for as long as we can. Records nothing if we cannot
     /// even start.
     pub(super) fn record(&mut self, pc: u32) {
-        self.pc = pc;
+        (self.start, self.pc) = (pc, pc);
         self.run();
+        for &fetch in &self.exposed {
+            self.builder.delay(fetch, 1);
+        }
         // The scratchpad is too fast to hide anything.
         for &origin in &self.hidden {
             let load = self.loads[usize::from(origin) - 1];
@@ -191,6 +214,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             pc: self.pc,
             loads: self.loads.len(),
             hidden: self.hidden.len(),
+            exposed: self.exposed.len(),
         }
     }
 
@@ -200,6 +224,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         self.pc = here.pc;
         self.loads.truncate(here.loads);
         self.hidden.truncate(here.hidden);
+        self.exposed.truncate(here.exposed);
     }
 
     // End the block before an instruction it cannot hold.
@@ -244,6 +269,11 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         if self.pc >= 0xa000_0000 {
             self.stop_overlap();
             self.state.cost += 4;
+        } else if self.pc & 15 == 0 || self.pc == self.start {
+            let place = Place::of(self.pc);
+            let (word, cycles) = (place.word as u8, place.cycles() as u8);
+            let fetch = self.builder.fetch(place.line, place.tag, word, cycles);
+            self.state.fetched = Some(fetch);
         }
         let overlap = &mut self.state.overlap[self.state.active];
         if *overlap == 0 {
@@ -252,6 +282,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             *overlap -= 1;
             let origin = self.state.origin[self.state.active];
             self.hidden.extend((origin != 0).then_some(origin));
+            self.exposed.extend(self.state.fetched);
         }
     }
 
@@ -269,7 +300,12 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             matches!(execute(self, word), Step::Next)
         });
         self.pc -= 4;
-        if !done || target.known().is_some_and(|pc| self.would_notice(pc)) {
+        // Whatever a computed target is, it could notice.
+        let noticed = match target.known() {
+            Some(pc) => self.would_notice(pc),
+            None => self.landing().is_some(),
+        };
+        if !done || noticed {
             return false;
         }
         match target.known() {
@@ -392,6 +428,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
                 self.state.pending = None;
                 self.state.overlap[0] = load.latency;
                 self.state.origin[0] = load.origin;
+                self.state.fetched = None;
                 Some(load.value)
             }
             _ => {
@@ -518,6 +555,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
         self.write(load.reg, load.value);
         self.state.overlap[load.reg] = load.latency;
         self.state.origin[load.reg] = load.origin;
+        self.state.fetched = None;
         self.state.active |= load.reg;
     }
 
@@ -561,20 +599,34 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
     }
 
     fn start_product(&mut self, source: Sym<'b>, duration: Duration) {
-        // Only the interpreter knows the operand. Most are short.
-        let source = source.known().unwrap_or(0x1000);
-        self.state.product_done = self.state.cost + duration.cycles(source) as u32;
+        // The next block may have to wait for it.
+        self.call(Task::StartProduct(duration), source);
+        // Most operands are short.
+        let cycles = duration.cycles(source.known().unwrap_or(0x1000)) as u32;
+        let done = self.state.cost + cycles;
+        self.state.product = match (duration, source.known()) {
+            (Duration::Divide, _) | (_, Some(_)) => Product::At(done),
+            _ => Product::Around(done),
+        };
     }
 
     fn wait_product(&mut self) {
-        let stall = self.state.product_done.saturating_sub(self.state.cost);
-        if stall == 1 {
-            self.state.product_done = self.state.cost;
-        } else {
+        let now = self.state.cost;
+        let (done, is_known) = match self.state.product {
+            Product::Unknown => (now, false),
+            Product::Around(done) => (done, false),
+            Product::At(done) => (done, true),
+        };
+        let stall = done.saturating_sub(now);
+        if !is_known {
+            self.call(Task::WaitProduct, Sym::Imm(0));
+        }
+        if stall != 1 {
             let overlap = &mut self.state.overlap[self.state.active];
             *overlap = overlap.saturating_sub(stall as u8);
-            self.state.cost += stall;
+            self.state.cost += if is_known { stall } else { 0 };
         }
+        self.state.product = Product::At(self.state.cost);
     }
 
     fn load_memory(&mut self, mem: Mem, access: Lane) -> Step<'b> {

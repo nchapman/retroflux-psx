@@ -49,7 +49,13 @@ impl System {
         w.bytes(d.memory.firmware_id().as_bytes())?;
         w.bytes(&self.disc_id())?;
         d.memory.snapshot().encode(&mut w)?;
-        w.write(&self.cpu)?;
+        if self.recompiler.is_some() {
+            let mut cpu = self.cpu.clone();
+            cpu.recall_cache(|address| d.memory.read(address, 4));
+            w.write(&cpu)?;
+        } else {
+            w.write(&self.cpu)?;
+        }
         w.write(&bus.interrupts)?;
         w.write(&bus.timers)?;
         w.write(&bus.dma)?;

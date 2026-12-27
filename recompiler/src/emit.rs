@@ -6,7 +6,7 @@
 
 use crate::compiler::{INTERPRET, LAST_CLOCK, describe};
 use crate::host::Asm;
-use crate::ir::{Access, Arg, Bin, Block, Cond, Leave, Op, Retry};
+use crate::ir::{Access, Arg, Bin, Block, Cond, Leave, Line, Op, Retry};
 use crate::{FloatMode, FloatOp, Layout, Region, Width};
 use std::ops::Range;
 
@@ -98,8 +98,8 @@ pub(crate) trait Assembler: Sized {
     fn read_stack(&mut self, d: R, word: u32);
     fn write_stack(&mut self, word: u32, from: R);
     /// Guest registers.
-    fn read_slot(&mut self, d: R, slot: u8);
-    fn write_slot(&mut self, slot: u8, value: Operand);
+    fn read_slot(&mut self, d: R, slot: u16);
+    fn write_slot(&mut self, slot: u16, value: Operand);
     /// Can use the second and third scratch register.
     fn write_slots(&mut self, writes: &[(u8, Place)]) {
         for &(slot, place) in writes {
@@ -111,7 +111,7 @@ pub(crate) trait Assembler: Sized {
                     Operand::Reg(Self::SCRATCH[1])
                 }
             };
-            self.write_slot(slot, value);
+            self.write_slot(slot.into(), value);
         }
     }
 
@@ -199,6 +199,15 @@ struct Switch {
     mode: u32,
 }
 
+/// A line that the guest's instruction cache did not hold.
+struct Absent {
+    at: Label,
+    back: u32,
+    slot: u16,
+    holds: u32,
+    cycles: u8,
+}
+
 /// Which registers an operation needs a value in.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -270,6 +279,7 @@ pub(crate) struct Buffers {
     writes: Vec<(u8, Place)>,
     misses: Vec<Miss>,
     switches: Vec<Switch>,
+    absent: Vec<Absent>,
 }
 
 impl Buffers {
@@ -283,6 +293,7 @@ impl Buffers {
         self.writes.clear();
         self.misses.clear();
         self.switches.clear();
+        self.absent.clear();
     }
 }
 
@@ -344,6 +355,14 @@ pub(crate) fn block(
         e.a.jump(switch.back);
     }
     e.b.switches = switches;
+    let absent = std::mem::take(&mut e.b.absent);
+    for line in &absent {
+        e.a.bind(line.at);
+        e.a.write_slot(line.slot, Operand::Imm(line.holds));
+        e.a.charge(line.cycles.into());
+        e.a.jump(line.back);
+    }
+    e.b.absent = absent;
     let length = e.a.here() - origin;
     e.b.code = e.a.finish();
     (length <= LONGEST).then_some(())
@@ -602,13 +621,14 @@ impl Emit<'_> {
         match op {
             Op::Get(slot) => {
                 let d = self.alloc(i, Set::default())?;
-                self.a.read_slot(d, slot);
+                self.a.read_slot(d, slot.into());
             }
             Op::Put(slot, value) => {
                 let value = self.read_as(value, Kind::Any, &mut pins)?;
-                self.a.write_slot(slot, value);
+                self.a.write_slot(slot.into(), value);
                 self.release(i);
             }
+            Op::Fetch(fetch) => self.fetch_line(fetch),
             Op::Bin(Bin::DivSigned | Bin::DivUnsigned, a, b) if !Asm::DIVIDES => {
                 let signed = matches!(op, Op::Bin(Bin::DivSigned, ..));
                 let args = [self.place(a)?, self.place(b)?];
@@ -667,6 +687,35 @@ impl Emit<'_> {
             }
         }
         Some(())
+    }
+
+    fn fetch_line(&mut self, fetch: Line) {
+        let Line {
+            line,
+            tag,
+            word,
+            cycles,
+        } = fetch;
+        let slot = self.layout.slots as u16 + line;
+        let held = ARGS[2];
+        self.a.read_slot(held, slot);
+        let held = Operand::Reg(held);
+        let at = if word == 0 {
+            self.a.branch_if(Cond::Ne, held, Operand::Imm(tag))
+        } else {
+            // Any of the words up to this one can be the first that is there.
+            let first = Operand::Imm(tag.wrapping_neg());
+            self.a.bin(Bin::Add, ARGS[2], held, first);
+            let beyond = Operand::Imm(u32::from(word) + 1);
+            self.a.branch_if(Cond::GeUnsigned, held, beyond)
+        };
+        self.b.absent.push(Absent {
+            at,
+            back: self.a.here(),
+            slot,
+            holds: tag + u32::from(word),
+            cycles,
+        });
     }
 
     // --- Floating point ---

@@ -67,7 +67,7 @@ pub(super) fn divide<I: Int>(a: I, b: I, unsigned: bool) -> (I, I) {
 }
 
 /// How long HI and LO take.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::cpu) enum Duration {
     // A zero divisor does not shorten the wait.
     Divide,

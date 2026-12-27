@@ -109,16 +109,20 @@ impl System {
     }
 
     /// Run the CPU as generated code, where the host allows it. That is much
-    /// faster, but it does not time the instruction cache. Returns whether it
-    /// is on. Geometry correction needs the interpreter and turns it off.
+    /// faster. Returns whether it is on. Geometry correction needs the
+    /// interpreter and turns it off.
     pub fn recompile(&mut self, on: bool) -> bool {
+        if self.recompiler.is_some() {
+            let memory = &self.bus.devices.memory;
+            self.cpu.recall_cache(|address| memory.read(address, 4));
+        }
         self.recompiler = (on && !self.follows_vertices())
             .then(Recompiler::new)
             .flatten();
         let on = self.recompiler.is_some();
         self.bus.devices.memory.follow_code(on);
         self.bus.devices.gpu.set_loose(on);
-        self.cpu.forget_cache();
+        self.cpu.note_cache();
         on
     }
 
@@ -132,7 +136,7 @@ impl System {
             (&mut self.recompiler, self.bus.devices.memory.code_map())
         {
             recompiler.clear(map);
-            self.cpu.forget_cache();
+            self.cpu.note_cache();
         }
     }
 
@@ -369,7 +373,7 @@ impl System {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemSingleSteps, 1);
                 if self.recompiler.is_some() {
-                    self.cpu.step_uncached(&mut port);
+                    self.cpu.step_by_lines(&mut port);
                 } else {
                     self.cpu.step(&mut port);
                 }

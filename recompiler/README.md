@@ -121,6 +121,7 @@ fn run(recompile: bool) -> ([u32; 8], Vec<u8>, u64) {
     // `None` on a host that we cannot generate code for.
     let mut compiler = recompile.then(|| Compiler::new(Layout {
         slots: 8,
+        lines: 0,
         regions: vec![Region { mask: !0xfff, value: 0, size: 4096, holds_code: true }],
     })).flatten();
 

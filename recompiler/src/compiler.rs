@@ -38,6 +38,9 @@ pub struct Layout {
     /// Guest registers, of 32 bits each. At most 128. Put the busiest
     /// first: ARM64 stores the first 64 in pairs.
     pub slots: usize,
+    /// Lines of the instruction cache, if blocks should time it with
+    /// [`Builder::fetch`]. At most 512.
+    pub lines: usize,
     /// At most two. Put the busiest first. Only the first can hold code.
     pub regions: Vec<Region>,
 }
@@ -49,7 +52,8 @@ pub struct Layout {
 /// do, so replacing it during a call panics. A panic in any of them ends the
 /// process, because it cannot pass through generated code.
 pub trait Machine {
-    /// Every register that a block can name, by slot.
+    /// Every register that a block can name, by slot. Then one word for each
+    /// line of the instruction cache.
     fn registers(&mut self) -> &mut [u32];
     /// The memory behind `layout.regions[index]`.
     fn region(&mut self, index: usize) -> &mut [u8];
@@ -395,6 +399,7 @@ impl Compiler {
     #[must_use]
     pub fn new(layout: Layout) -> Option<Self> {
         assert!(layout.slots <= 128, "too many registers");
+        assert!(layout.lines <= 512, "too many lines");
         assert!(layout.regions.len() <= 2, "too many regions");
         for (i, region) in layout.regions.iter().enumerate() {
             let least = if region.holds_code { 256 } else { 16 };
@@ -461,7 +466,7 @@ impl Compiler {
             Some(&block) => block,
             None => {
                 let mut builder = std::mem::take(&mut self.builder);
-                builder.reset(self.layout.slots);
+                builder.reset(self.layout.slots, self.layout.lines);
                 translate(machine, &builder);
                 let block = self.add(pc, builder.block(), machine.code_map());
                 self.builder = builder;
@@ -501,7 +506,7 @@ impl Compiler {
         // Generated code checks no bounds, so these checks are what makes it
         // stay inside.
         let registers = machine.registers();
-        assert!(registers.len() >= self.layout.slots);
+        assert!(registers.len() >= self.layout.slots + self.layout.lines);
         runtime.registers = registers.as_mut_ptr();
         for (i, region) in self.layout.regions.iter().enumerate() {
             let memory = machine.region(i);

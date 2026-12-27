@@ -4,17 +4,16 @@
 //! Load delays, branch slots and overlapping loads are resolved while
 //! recording, so they cost nothing later. What differs from the interpreter:
 //!
-//! - Fetches from the instruction cache always hit.
-//! - A load in the last branch slot of a block has landed by the next block.
-//!   Where the target is known and would notice, the interpreter runs instead.
-//! - The length of a multiplication is a guess, and it is done by the next
-//!   block.
+//! - The time that a load hides ends with the block.
+//! - The instruction cache only takes time. A program that overwrites itself
+//!   runs what it wrote, even where the console still has the old code cached.
 //!
 //! Misaligned addresses, parts of words in devices and blocks that overwrite
 //! themselves are left to the interpreter as they come up.
 //!
-//! What a block does and how long it takes depends on nothing but its code. So
-//! a loaded state goes on exactly as when it was saved.
+//! What a block does and how long it takes depends on nothing but its code and
+//! the state of the machine. So a loaded state goes on exactly as when it was
+//! saved.
 //!
 //! Anything that can change the CPU's mode is left to the interpreter.
 //!
@@ -32,8 +31,9 @@ mod record;
 #[cfg(test)]
 mod tests;
 
-use super::memory::{LoadTarget, physical};
-use super::{BatchBus, Cpu, Registers, SLOTS, SR};
+use super::memory::{LoadTarget, Place, physical};
+use super::toolkit::alu::Duration;
+use super::{BatchBus, Cpu, LINES, Registers, SLOTS, SR};
 use record::Recorder;
 use retroflux_recompiler::{Clock, CodeMap, Compiler, Layout, Machine, Region, Stats};
 
@@ -44,7 +44,7 @@ const COP2_ENABLE: u32 = 1 << 30;
 // The slots of generated code are `Registers`, one word each.
 const GEOMETRY: usize = SLOTS;
 const GEOMETRY_CONTROL: usize = GEOMETRY + 32;
-const ALL_SLOTS: usize = size_of::<Registers>() / 4;
+const ALL_SLOTS: usize = size_of::<Registers>() / 4 - LINES;
 
 /// Memory that generated code may reach without the bus.
 pub(crate) trait Compiled: BatchBus {
@@ -64,6 +64,9 @@ enum Task {
     ReadCop0(u32),
     // Wait for the last command.
     WaitGeometry,
+    // HI and LO take this long from now.
+    StartProduct(Duration),
+    WaitProduct,
 }
 
 impl Task {
@@ -74,6 +77,10 @@ impl Task {
             Self::WriteGeometry(register) => 2 << 28 | register,
             Self::ReadCop0(register) => 3 << 28 | register,
             Self::WaitGeometry => 4 << 28,
+            Self::StartProduct(Duration::Divide) => 5 << 28,
+            Self::StartProduct(Duration::Signed) => 5 << 28 | 1,
+            Self::StartProduct(Duration::Unsigned) => 5 << 28 | 2,
+            Self::WaitProduct => 6 << 28,
         }
     }
 
@@ -84,7 +91,13 @@ impl Task {
             1 => Self::ReadGeometry(register),
             2 => Self::WriteGeometry(register),
             3 => Self::ReadCop0(register),
-            _ => Self::WaitGeometry,
+            4 => Self::WaitGeometry,
+            5 => Self::StartProduct(match register {
+                0 => Duration::Divide,
+                1 => Duration::Signed,
+                _ => Duration::Unsigned,
+            }),
+            _ => Self::WaitProduct,
         }
     }
 }
@@ -151,7 +164,8 @@ impl<B: Compiled> Machine for Session<'_, B> {
     #[inline]
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
         // The recorder accounts for the time that these take, other than to
-        // wait for a command from before the block.
+        // wait for what it cannot know.
+        let now = clock.now();
         let mut wait = |done: u64| clock.charge(done.saturating_sub(clock.now()) as i32);
         let geometry = &mut self.cpu.registers.gte;
         match Task::decode(id) {
@@ -162,6 +176,18 @@ impl<B: Compiled> Machine for Session<'_, B> {
             }
             Task::WaitGeometry => {
                 wait(self.cpu.gte_done);
+                0
+            }
+            Task::StartProduct(duration) => {
+                self.cpu.muldiv_done = now + duration.cycles(arg);
+                0
+            }
+            Task::WaitProduct => {
+                // As the interpreter, which gives away the last cycle.
+                if self.cpu.muldiv_done == now + 1 {
+                    self.cpu.muldiv_done = now;
+                }
+                wait(self.cpu.muldiv_done);
                 0
             }
             Task::ReadGeometry(register) => geometry.read_data(register as usize),
@@ -186,6 +212,7 @@ impl Recompiler {
     pub(crate) fn new() -> Option<Self> {
         let compiler = Compiler::new(Layout {
             slots: ALL_SLOTS,
+            lines: LINES,
             regions: vec![
                 // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
                 // but no one mask selects just these three. It is the rarest,
@@ -230,7 +257,7 @@ impl Recompiler {
                 }
             }
             if !cpu.at_rest() || !self.enter(cpu, bus, deadline) {
-                cpu.step_uncached(bus);
+                cpu.step_by_lines(bus);
             }
         }
     }
@@ -242,7 +269,9 @@ impl Recompiler {
         let left = self
             .compiler
             .run(&mut session, pc, now, deadline, |session, builder| {
-                let registers = bytemuck::cast(session.cpu.registers);
+                let registers = session.registers()[..ALL_SLOTS]
+                    .try_into()
+                    .expect("that many");
                 let fetch = |pc| fetch(session.bus, pc);
                 Recorder::new(builder, registers, fetch, geometry).record(pc);
             });
@@ -271,18 +300,26 @@ impl Cpu {
             && self.delay_taken.is_none()
             && self.next == self.pc.wrapping_add(4)
             && self.pc & 3 == 0
+            && (self.pc >= 0xa000_0000 || self.cache_enabled())
             && !self.isolated()
             && !self.irq_pending()
     }
 
-    // As `step`, with an instruction cache that always hits.
-    pub(crate) fn step_uncached(&mut self, bus: &mut impl BatchBus) {
+    // As `step`, with what generated code knows of the instruction cache.
+    pub(crate) fn step_by_lines(&mut self, bus: &mut impl BatchBus) {
         if self.pc & 3 != 0 {
             return self.step(bus);
         }
-        if self.pc >= 0xa000_0000 {
+        if self.pc >= 0xa000_0000 || !self.cache_enabled() {
             self.stop_overlap();
             self.cycles += 4;
+        } else {
+            let place = Place::of(self.pc);
+            if !place.is_in(self.registers.lines[place.line]) {
+                self.registers.lines[place.line] = place.tag + place.word;
+                self.stop_overlap();
+                self.cycles += u64::from(place.cycles());
+            }
         }
         let word = bus.read(physical(self.pc), 4);
         self.tick();
