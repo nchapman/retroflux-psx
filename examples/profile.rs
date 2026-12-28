@@ -4,7 +4,7 @@ use native_retroflux_psx::Core;
 use retroflux_core::{AudioSink, AvInfo, AvSink, Host, Session, VideoSink};
 use retroflux_libretro::{HardwareApi, OffscreenVideo};
 use retroflux_recording::{Frame, Replay, content_id};
-use retroflux_sdk::{CoreError, NativeSession, Step};
+use retroflux_sdk::{CoreError, Emulator, NativeSession, Step};
 use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
 use serde_json::{Value, json};
 use std::{
@@ -267,15 +267,26 @@ fn profile_window(player: &mut Player, pads: &[Frame]) -> Result<(), CoreError> 
     Ok(())
 }
 
+/// Results only agree between revisions and enhancements with exact timing, so
+/// interpret unless told otherwise. Older revisions have no such option.
+fn with_cpu(chosen: &[(String, String)]) -> Vec<(&str, &str)> {
+    const CPU: &str = "retroflux_psx_cpu";
+    let mut options: Vec<_> = chosen
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    let known = Core::OPTIONS.iter().any(|option| option.key == CPU);
+    if known && options.iter().all(|(key, _)| *key != CPU) {
+        options.push((CPU, "interpreter"));
+    }
+    options
+}
+
 fn main() -> Result<(), CoreError> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut input = io::stdin().lock();
     let data = selection(&mut input, &options)?;
-    let [core, against] = [&options.core, &options.against].map(|list| {
-        list.iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect::<Vec<_>>()
-    });
+    let [core, against] = [&options.core, &options.against].map(|list| with_cpu(list));
     let bios = fs::read(field(&data, "bios")?)?;
     for case in data["cases"].as_array().ok_or("missing routes")? {
         let disc = Path::new(field(case, "content")?);

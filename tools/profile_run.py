@@ -67,7 +67,8 @@ def frozen_routes(suite, selected):
     project = tomllib.loads((ROOT / 'retroflux.toml').read_text())
     settings = project['suites'][suite]
     if (settings['group'] != 'acceptance' or settings['mode'] != 'ntsc'
-            or project['modes']['ntsc'].get('candidate_options')):
+            # The native example runs the interpreter too.
+            or project['modes']['ntsc'].get('candidate_options') != ['retroflux_psx_cpu=interpreter']):
         raise ValueError('Expected stock NTSC acceptance suite')
     root = ROOT / project['project'].get('workspace', '.retroflux') / settings['workspace']
     lock = json.loads((root / 'lock.json').read_bytes())

@@ -18,7 +18,9 @@ pub fn load() -> Result<NativeSession<Core>, CoreError> {
         .and_then(|s| s.to_str())
         .ok_or("invalid firmware filename")?;
     let bios = std::fs::read(&firmware)?;
-    NativeSession::load_path(&path, &[], &[(name, &bios)])
+    // Digests only agree between revisions with exact timing.
+    let options = [("retroflux_psx_cpu", "interpreter")];
+    NativeSession::load_path(&path, &options, &[(name, &bios)])
 }
 
 pub fn counting_host() -> Result<TestHost<Core, VideoCount, AudioCount, LatestAv>, CoreError> {

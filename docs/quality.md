@@ -223,8 +223,10 @@ They run random PlayStation programs through the interpreter and the
 recompiler. Registers, memory and device accesses must match exactly, and the
 cycle count closely.
 
-`mise run verify` covers the interpreter only. The recompiler's timing
-differs, so its frames are not expected to match the frozen ones.
+`mise run verify` sets `retroflux_psx_cpu=interpreter`, though the recompiler is
+the default. The recompiler's timing differs, so its frames are not expected
+to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
+release builds are fast in either.
 
 ## Checking CPU code generation
 

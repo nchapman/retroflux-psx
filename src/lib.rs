@@ -129,7 +129,7 @@ pub struct Core {
     system: System,
     av: AvInfo,
     disc_menu: disc_menu::Menu,
-    /// What to tell a player who chose the recompiler and cannot have it.
+    /// What to tell a player who wants the recompiler and cannot have it.
     cpu_notice: Option<&'static str>,
     /// What the player knows of a picture that is less than they chose.
     told: Option<&'static str>,
@@ -243,16 +243,12 @@ impl Core {
     }
 }
 
-/// Returns what to tell a player who cannot have the recompiler they chose.
+/// Returns what to tell a player who wants the recompiler and cannot have it.
 fn choose_cpu(system: &mut System, options: &[(&str, &str)]) -> Option<&'static str> {
     let wanted = options.contains(&(CPU, "recompiler"));
-    if system.recompile(wanted) == wanted {
-        None
-    } else if system.follows_vertices() {
-        Some("Geometry correction needs the interpreter: running without the recompiler")
-    } else {
-        Some("This device does not allow the recompiler: running slower without it")
-    }
+    // The option says already that geometry correction is without it.
+    let missing = system.recompile(wanted) != wanted && !system.follows_vertices();
+    missing.then_some("This device does not allow the recompiler: running slower without it")
 }
 
 /// Lend the frontend's renderer, whichever API it uses.
@@ -369,7 +365,7 @@ impl Emulator for Core {
         },
         CoreOption {
             key: GEOMETRY,
-            description: "Geometry correction (textures includes vertices, reload required)",
+            description: "Geometry correction (textures includes vertices, needs the slower interpreter, reload required)",
             default: "disabled",
             values: &["disabled", "vertices", "textures"],
         },
@@ -381,9 +377,9 @@ impl Emulator for Core {
         },
         CoreOption {
             key: CPU,
-            description: "CPU (recompiler = faster, less exact timing, reload required)",
-            default: "interpreter",
-            values: &["interpreter", "recompiler"],
+            description: "CPU (interpreter = exact timing, much slower, reload required)",
+            default: "recompiler",
+            values: &["recompiler", "interpreter"],
         },
         CoreOption {
             key: DISC,

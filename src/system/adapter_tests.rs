@@ -139,7 +139,7 @@ fn a_player_who_chose_the_gpu_hears_once_that_it_is_missing() {
 }
 
 #[test]
-fn a_player_who_chose_the_recompiler_hears_when_it_cannot_run() {
+fn a_player_who_wants_the_recompiler_hears_when_it_cannot_run() {
     let mut core = mounted();
     let recompiler = [(crate::CPU, "recompiler")];
     assert_eq!(crate::choose_cpu(&mut core.system, &[]), None);
@@ -154,6 +154,7 @@ fn a_player_who_chose_the_recompiler_hears_when_it_cannot_run() {
         (crate::GEOMETRY, "vertices"),
         (crate::CPU, "recompiler"),
     ]));
-    let notice = crate::choose_cpu(&mut core.system, &recompiler).unwrap();
-    assert!(notice.starts_with("Geometry correction"));
+    // Their own choice, and the option told them.
+    assert_eq!(crate::choose_cpu(&mut core.system, &recompiler), None);
+    assert!(!core.system.recompile(true));
 }
