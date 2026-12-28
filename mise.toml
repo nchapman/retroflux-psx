@@ -20,7 +20,7 @@ depends = ["lock"]
 run = "sh tools/pgo.sh export"
 
 [tasks."pgo:record"]
-description = "Replay trusted local suites and replace the play profile (libretro/pgo.txt.gz)"
+description = "Replay trusted local suites in both CPU modes and replace the play profile (libretro/pgo.txt.gz)"
 depends = ["lock"]
 run = "sh tools/pgo.sh record"
 

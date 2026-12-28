@@ -25,4 +25,9 @@ except (ValueError, KeyError, TypeError, StopIteration, IndexError):
 if not tool.is_file():
     sys.exit("pgo: pinned retroflux-sdk is missing tools/pgo.py; update the SDK revision")
 print(tool)')
+# Ours covers both CPU modes.
+if [ "${1:-}" = record ]; then
+    [ $# -eq 1 ] || { echo 'pgo: record takes no options here; it replays every acceptance suite' >&2; exit 2; }
+    exec python3 -B tools/record_play.py "$(dirname "$script")"
+fi
 exec python3 -B "$script" "$@"
