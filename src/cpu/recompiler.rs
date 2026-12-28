@@ -8,6 +8,7 @@
 //! - Where that time spans a miss in the instruction cache, it can be a few
 //!   cycles off: after a load from the scratchpad, if the block is left before
 //!   the end of it, or if the line after that one is there.
+//! - A load from RAM does not wait for the cycles that a transfer takes.
 //! - Turning the instruction cache off counts from the next block.
 //! - The instruction cache only takes time. A program that overwrites itself
 //!   runs what it wrote, even where the console still has the old code cached.
@@ -25,10 +26,18 @@
 //!
 //! - Devices catch up when a program looks at them or an event is due, not
 //!   every few cycles.
+//! - A CPU that a transfer stopped does not finish its fetch first.
+//! - A counter of dots gets them at the end of a line, when a program looks, or
+//!   a few cycles after they should have interrupted.
+//! - Transfers run ahead by up to 4096 clocks, and sound and disc data arrive at
+//!   once. A program that changes a list while the GPU goes through it can get
+//!   a different picture.
+//! - Interrupts can be late by the rest of a block, and reading a timer takes a
+//!   clock less.
 //! - GPU commands issue without waiting for the time that drawing takes, which
 //!   is estimated from their size.
-//! - Texels come straight from VRAM. A program that changes a texture and draws
-//!   with what the console still has cached looks different. So does one that
+//! - Texels come straight from VRAM. A program that draws over a texture and then
+//!   uses what the console still has cached looks different. So does one that
 //!   draws with the area that it is drawing to.
 
 mod record;

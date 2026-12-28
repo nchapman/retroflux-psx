@@ -636,6 +636,26 @@ fn restore_retains_texture_and_palette_hits_after_vram_changes() {
 }
 
 #[test]
+fn a_loose_machine_leaves_no_old_texture_behind() {
+    // The same texture sprite as above, whose texel changes in loose timing.
+    let mut gpu = ready();
+    gpu.canvas.vram[64] = 1;
+    gpu.canvas.vram[129] = 0x7c00;
+    gpu.canvas.vram[128] = 0x001f;
+    let sprite = [0x6d00_0000, 0, 0x80000];
+    send(&mut gpu, &[0xe407_ffff, 0xe100_0001]);
+    send(&mut gpu, &sprite);
+    let mut loose = Gpu::default();
+    loose.set_loose(true);
+    loose.adopt(restored(&gpu));
+    loose.canvas.vram[64] = 0;
+    let mut gpu = Gpu::default();
+    gpu.adopt(restored(&loose));
+    send(&mut gpu, &sprite);
+    assert_eq!(gpu.canvas.vram[0], 0x001f);
+}
+
+#[test]
 fn polygon_clipping_stops_each_half_before_wrapping_back_into_range() {
     // A +16 Y offset straddles the signed 11-bit wrap. The visible clip
     // ends at 511. Only rows approaching the clip cost two clocks each.

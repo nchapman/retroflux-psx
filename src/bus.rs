@@ -90,7 +90,8 @@ impl Memory {
             .map(u32::from_le_bytes)
     }
 
-    /// Writable mapping of the same RAM accessed by the CPU and DMA.
+    /// The same RAM that the CPU and DMA access. Compiled code does not notice.
+    #[cfg(test)]
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.ram.as_mut_slice()
     }

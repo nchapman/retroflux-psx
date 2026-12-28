@@ -245,7 +245,7 @@ impl Default for Keys {
 }
 
 impl Keys {
-    fn forget_texture(&mut self) {
+    pub(super) fn forget_texture(&mut self) {
         self.tags.fill(u32::MAX);
     }
 

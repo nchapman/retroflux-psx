@@ -194,8 +194,12 @@ impl System {
         self.bus.devices.gpu.frame()
     }
     /// Draw an additional, enhanced picture. The console itself, including
-    /// its RAM and save states, does not change.
+    /// its RAM and save states, does not change. But generated code does not
+    /// follow vertices, so correcting geometry turns the recompiler off.
     pub(crate) fn enhance(&mut self, settings: Settings) {
+        if settings.geometry != Geometry::Console && self.recompiler.is_some() {
+            self.recompile(false);
+        }
         let devices = &mut self.bus.devices;
         devices.tracker = (settings.geometry != Geometry::Console).then(Tracker::default);
         devices.gpu.enhance_picture(settings);
@@ -335,7 +339,9 @@ impl System {
             // Generated code writes past a watch.
             #[cfg(feature = "diagnostics")]
             let batch = batch && (self.recompiler.is_none() || port.bus.devices.watch.is_none());
-            if batch && !port.bus.timers.dot_clock_active() {
+            // Dots arrive at the end of a window, which only loose timing allows.
+            let loose = port.bus.devices.gpu.loose();
+            if batch && (loose || !port.bus.timers.dot_clock_active()) {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemBatches, 1);
                 port.scheduled = port.bus.cpu_window();
@@ -351,12 +357,14 @@ impl System {
                         self.cpu.seek_drive_poll(&mut port, deadline, window);
                     }
                     recompiler.run(&mut self.cpu, &mut port, deadline);
-                } else if port.scheduled >= 64 {
-                    let window = port.poll_window();
-                    self.cpu.seek_poll(&mut port, deadline, window);
-                }
-                while self.cpu.cycles() < deadline && !port.accessed {
-                    self.cpu.run_chunk(&mut port, deadline);
+                } else {
+                    if port.scheduled >= 64 {
+                        let window = port.poll_window();
+                        self.cpu.seek_poll(&mut port, deadline, window);
+                    }
+                    while self.cpu.cycles() < deadline && !port.accessed {
+                        self.cpu.run_chunk(&mut port, deadline);
+                    }
                 }
                 #[cfg(feature = "profile")]
                 {
@@ -457,6 +465,7 @@ impl SystemBus {
         };
         let window = window
             .min(self.timers.irq_deadline())
+            .min(self.timers.dot_deadline())
             // A counter must not wrap and reach its target in one step.
             .min(self.timers.loose_limit() - 1)
             .min(self.serial_deadline())
@@ -550,10 +559,15 @@ impl SystemBus {
             self.timers.set_vblank(d.gpu.vblank());
             self.interrupts.set(1, d.gpu.vblank());
         }
+        // On the same clock the drive comes first. But a new sector must find
+        // that the last one has been played, and with loose timing many samples
+        // can be due before it.
+        let before = if d.gpu.loose() { step - 1 } else { 0 };
+        d.spu.advance_with_cd(before, || d.cd.audio_sample());
         if let Some(disc) = self.discs.get_mut(usize::from(self.selected)) {
             d.cd.advance_step(step, disc)?;
         }
-        d.spu.advance_with_cd(step, || d.cd.audio_sample());
+        d.spu.advance_with_cd(step - before, || d.cd.audio_sample());
         if !decodes {
             d.mdec.advance(step);
         }
@@ -1220,6 +1234,124 @@ mod tests {
             assert_eq!(bus.read(data + 4, 2), 5);
             machine.unserialize(&bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn a_stream_from_the_disc_has_no_gaps() {
+        // Sound in every fourth sector lasts just until the next.
+        let bcd = |n: u8| (n / 10) << 4 | (n % 10);
+        let sectors: Vec<_> = (0..200_u8)
+            .map(|n| {
+                let mut bytes = discs::sector();
+                // The address, which the drive checks. The disc starts at 2 s.
+                bytes[13..15].copy_from_slice(&[bcd(2 + n / 75), bcd(n % 75)]);
+                bytes[16..20].copy_from_slice(&[1, u8::from(n % 4 == 0), 0x64, 1]);
+                for group in bytes[24..2328].as_chunks_mut::<128>().0 {
+                    group[16..].fill(0x11);
+                }
+                bytes
+            })
+            .collect();
+        let play = |loose: bool| {
+            let mut machine = discs::with_sectors([(1, sectors.clone())]);
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            for (register, value) in [(0x80, 0x3fff), (0x82, 0x3fff), (0xb0, 0x7fff)] {
+                machine.bus.write(0x1f80_1d00 + register, 2, value);
+            }
+            machine.bus.write(0x1f80_1db2, 2, 0x7fff);
+            machine.bus.write(0x1f80_1daa, 2, 0xc001);
+            // Choose sound from file 1, channel 1, then read.
+            for (command, arguments) in [(13, &[1, 1][..]), (14, &[0x48]), (0x1b, &[])] {
+                let drive = 0x1f80_1800;
+                machine.bus.write(drive, 1, 0);
+                for &argument in arguments {
+                    machine.bus.write(drive + 2, 1, argument);
+                }
+                machine.bus.write(drive + 1, 1, command);
+                machine.bus.write(drive, 1, 1);
+                for _ in 0..200 {
+                    if machine.bus.read(drive + 3, 1) & 7 != 0 {
+                        break;
+                    }
+                    machine.run_frame(0).unwrap();
+                }
+                assert_eq!(machine.bus.read(drive + 3, 1) & 7, 3);
+                machine.bus.write(drive + 3, 1, 0x1f);
+            }
+            // Listen from the start of the stream.
+            let mut sound: Vec<i16> = Vec::new();
+            for _ in 0..120 {
+                machine.run_frame(0).unwrap();
+                let left = machine.audio().iter().map(|pair| pair[0]);
+                let quiet = sound.is_empty();
+                sound.extend(left.skip_while(|&sample| quiet && sample == 0));
+            }
+            assert!(sound.len() > 40_000);
+            Some(sound.iter().filter(|&&sample| sample == 0).count())
+        };
+        let exact = play(false).unwrap();
+        assert!(exact < 100, "{exact} silent samples");
+        if let Some(loose) = play(true) {
+            assert!(loose < 100, "{loose} silent samples");
+        }
+    }
+
+    #[test]
+    fn a_dot_clock_interrupts_on_time_without_single_steps() {
+        // Dots, back to 0, repeat: at a target, and at the overflow.
+        for (target, mode) in [(1000, 0x158), (0xffff, 0x160)] {
+            check_dot_clock(target, mode);
+        }
+    }
+
+    fn check_dot_clock(target: u32, mode: u32) {
+        // Returns when each interrupt came, and how often the CPU stopped.
+        let run = |loose: bool| {
+            let mut machine = cached_loop();
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            while machine.bus.devices.memory.read(0x100, 4) < 5 {
+                machine.execute(true).unwrap();
+            }
+            let start = machine.cpu.cycles();
+            machine.bus.write(0x1f80_1108, 2, target);
+            machine.bus.write(0x1f80_1104, 2, mode);
+            let mut stops: u64 = 0;
+            let times = [0; 5].map(|_| {
+                while machine.bus.read(0x1f80_1070, 2) & 0x10 == 0 {
+                    machine.execute(true).unwrap();
+                    stops += 1;
+                }
+                machine.bus.write(0x1f80_1070, 2, !0x10);
+                machine.cpu.cycles() - start
+            });
+            Some((times, stops))
+        };
+        let (exact, _) = run(false).unwrap();
+        let Some((loose, stops)) = run(true) else {
+            return;
+        };
+        for (loose, exact) in loose.iter().zip(&exact) {
+            assert!(loose.abs_diff(*exact) < 100, "{loose}, not {exact}");
+        }
+        let clocks = loose[4];
+        assert!(stops * 100 < clocks, "stopped {stops} times in {clocks}");
+    }
+
+    #[test]
+    fn correcting_geometry_turns_the_recompiler_off() {
+        let mut machine = cached_loop();
+        machine.recompile(true);
+        machine.enhance(Settings {
+            geometry: Geometry::Precise,
+            ..Default::default()
+        });
+        assert!(machine.recompiler.is_none());
+        assert!(!machine.gpu().loose());
+        assert!(!machine.recompile(true));
     }
 
     #[test]

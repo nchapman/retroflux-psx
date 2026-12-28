@@ -124,6 +124,15 @@ impl Timer {
         }
     }
 
+    fn ticks_to_match(&self) -> u32 {
+        let end = if self.mode & (RESET_AT_TARGET | TARGET_IRQ) != 0 && self.count < self.target {
+            self.target
+        } else {
+            WRAP
+        };
+        end - self.count
+    }
+
     fn deadline(&self, index: usize) -> Option<u32> {
         if self.mode & (TARGET_IRQ | OVERFLOW_IRQ) == 0 {
             return None;
@@ -137,12 +146,7 @@ impl Timer {
         {
             return None;
         }
-        let end = if self.mode & (RESET_AT_TARGET | TARGET_IRQ) != 0 && self.count < self.target {
-            self.target
-        } else {
-            WRAP
-        };
-        let ticks = end - self.count;
+        let ticks = self.ticks_to_match();
         Some(if index == 2 && self.mode & DIVIDE_BY_8 != 0 {
             ticks * 8 - self.phase
         } else {
@@ -196,6 +200,22 @@ impl Timers {
             .enumerate()
             .filter_map(|(i, t)| t.deadline(i))
             .fold(u32::MAX, u32::min)
+    }
+
+    /// Clocks in which a counter of dots cannot reach its interrupt yet. Exact
+    /// timing has no use for this: it delivers dots after each instruction.
+    pub(crate) fn dot_deadline(&self) -> u32 {
+        // The widest picture has a dot every 2.5 clocks.
+        const FASTEST: u32 = 2;
+        let timer = &self.channels[0];
+        if self.dot_clock_active()
+            && timer.mode & (TARGET_IRQ | OVERFLOW_IRQ) != 0
+            && timer.gate == Gate::Running
+        {
+            timer.ticks_to_match() * FASTEST
+        } else {
+            u32::MAX
+        }
     }
 
     // Even with IRQs disabled an overflow and target match must not

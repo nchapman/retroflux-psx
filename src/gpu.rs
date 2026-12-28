@@ -57,7 +57,9 @@ pub struct Gpu {
     // picture itself is with the canvas.
     enhancement: Option<Box<Enhancement>>,
     /// Trade exact timing for speed: run commands as they arrive, and only
-    /// estimate how long they take. A setting, not part of a save state.
+    /// estimate how long they take. The whole machine asks this, for the CPU,
+    /// transfers, timers and the drive follow. A setting, not part of a save
+    /// state.
     loose: bool,
     /// The last palette asked for, which need not be asked for again.
     palette: Option<Clut>,
@@ -127,6 +129,11 @@ impl Gpu {
     pub(crate) fn set_loose(&mut self, on: bool) {
         self.loose = on;
         self.canvas.loose = on;
+        if on {
+            // Nothing replaces what the cache holds from here on, so it would
+            // be out of date for a machine with exact timing.
+            self.canvas.cache.keys.forget_texture();
+        }
     }
 
     pub(crate) fn loose(&self) -> bool {

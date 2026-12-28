@@ -1,6 +1,7 @@
 //! Stock PSX DMA, ported from Mednafen / Beetle PSX `mednafen/psx/dma.c`
 //! (libretro/beetle-psx-libretro 0e58788ab10521f18a96c5b0a956589044a7c6c1,
-//! GPL-2.0-or-later). No patch-memory lanes, PGXP or dynarec hooks.
+//! GPL-2.0-or-later). No patch-memory lanes or PGXP hooks. With
+//! loose timing transfers run ahead.
 //!
 //! The machine advances the GPU and MDEC first, then calls [`Dma::advance`]
 //! at each DMA event and immediately before DMA register writes. After each
