@@ -3,9 +3,12 @@
 use super::record::can_overflow;
 use super::*;
 use crate::cpu::{BatchBus, Bus, SLOTS};
+use retroflux_recompiler::Patience;
 
 const PROGRAM: u32 = 0x1_0000;
 const DATA: u32 = 0x4_0000;
+// Control of the DMA channel for the disc.
+const TRANSFER: u32 = 0x1f80_10b8;
 
 struct Board {
     ram: Vec<u8>,
@@ -85,6 +88,11 @@ impl Bus for Board {
             }
         } else {
             self.device.push((address, width, value));
+            if address == TRANSFER {
+                // As a disc would hand out its next words: addiu r9,r9,n.
+                let word = 0x2529_0000 | self.device.len() as u32;
+                self.write(PROGRAM + 0x18, 4, word);
+            }
         }
     }
 }
@@ -96,14 +104,8 @@ impl BatchBus for Board {
 }
 
 impl Compiled for Board {
-    fn ram(&mut self) -> &mut [u8] {
-        &mut self.ram
-    }
-    fn scratch(&mut self) -> &mut [u8] {
-        &mut self.scratch
-    }
-    fn code_map(&mut self) -> Option<&mut CodeMap> {
-        Some(&mut self.map)
+    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+        (&mut self.ram, &mut self.scratch, Some(&mut self.map))
     }
 }
 
@@ -154,8 +156,35 @@ fn interpret(program: &[u32], start: &Cpu) -> Outcome {
 }
 
 fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
-    let mut board = Board::new();
+    let generated = run_blocks(program, start, eager()?);
+    // Blocks that did not run often enough yet have to do exactly the same.
+    let direct = run_blocks(program, start, patient(u32::MAX)?);
+    assert_eq!(direct.cycles, generated.cycles, "{program:x?}");
+    let registers = |outcome: &Outcome| outcome.cpu.registers;
+    assert!(registers(&direct).gpr == registers(&generated).gpr);
+    assert!(registers(&direct).lines == registers(&generated).lines);
+    assert!(direct.board.ram == generated.board.ram);
+    assert!(direct.board.scratch == generated.board.scratch);
+    Some(generated)
+}
+
+/// Generates code for blocks that ran so many times.
+fn patient(runs: u32) -> Option<Recompiler> {
     let mut recompiler = Recompiler::new()?;
+    recompiler.compiler.set_patience(Patience {
+        least: runs,
+        most: runs,
+        cycles: 1,
+    });
+    Some(recompiler)
+}
+
+fn eager() -> Option<Recompiler> {
+    patient(0)
+}
+
+fn run_blocks(program: &[u32], start: &Cpu, mut recompiler: Recompiler) -> Outcome {
+    let mut board = Board::new();
     board.place_handler();
     board.place(PROGRAM, program);
     let mut cpu = start.clone();
@@ -168,12 +197,12 @@ fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
         let deadline = cpu.cycles + 1;
         recompiler.run(&mut cpu, &mut board, deadline);
     }
-    assert_eq!(cpu.pc, end, "generated code never finished");
-    Some(Outcome {
+    assert_eq!(cpu.pc, end, "the program never finished");
+    Outcome {
         cycles: cpu.cycles,
         board,
         cpu,
-    })
+    }
 }
 
 const LOOP: [u32; 2] = [0x1000_ffff, 0]; // b .; nop
@@ -400,7 +429,7 @@ fn overflow_traps_even_at_the_start_of_a_block() {
     let mut start = cpu(&[(8, 1), (9, i32::MAX as u32)]);
     let mut board = Board::new();
     board.place(PROGRAM, &program);
-    let Some(mut recompiler) = Recompiler::new() else {
+    let Some(mut recompiler) = eager() else {
         return;
     };
     recompiler.run(&mut start, &mut board, 1);
@@ -411,7 +440,7 @@ fn overflow_traps_even_at_the_start_of_a_block() {
 
 #[test]
 fn overwritten_code_runs_as_written() {
-    let Some(mut recompiler) = Recompiler::new() else {
+    let Some(mut recompiler) = eager() else {
         return;
     };
     // r9 += 1, until something else is written there.
@@ -480,6 +509,25 @@ fn code_can_overwrite_what_comes_later_in_the_same_block() {
     far[3] = 0xad48_0000 + far.len() as u32 * 4;
     far.push(program[6]);
     compare(&far, &cpu(&bases()), "overwrites far ahead");
+}
+
+#[test]
+fn a_transfer_over_the_code_that_starts_it_happens_once() {
+    let program = [
+        0x3c08_1100, // lui r8,0x1100
+        0x3c0a_1f80, // lui r10,0x1f80
+        0xad48_10b8, // sw r8,0x10b8(r10)
+        0,
+        0,
+        0,
+        0x2529_0100, // addiu r9,r9,256 <- replaced
+    ];
+    compare(&program, &cpu(&bases()), "known address");
+    // Where the recorder cannot tell the address.
+    let mut computed = program;
+    computed[1] = 0;
+    let bases: Vec<_> = bases().into_iter().chain([(10, 0x1f80_0000)]).collect();
+    compare(&computed, &cpu(&bases), "computed address");
 }
 
 #[test]
@@ -586,7 +634,7 @@ fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
         program.extend(LOOP);
 
         let (mut old, mut new) = (Vec::new(), Vec::new());
-        let Some(mut recompiler) = Recompiler::new() else {
+        let Some(mut recompiler) = eager() else {
             return;
         };
         let mut board = Board::new();
@@ -620,7 +668,7 @@ fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
         });
         cpu.registers.lines.fill(0);
         cpu.note_cache();
-        let mut recompiler = Recompiler::new().expect("worked before");
+        let mut recompiler = patient(round as u32 % 4).expect("worked before");
         for &stop in &stops[saved_at..] {
             go(&mut cpu, &mut board, &mut recompiler, stop, &mut new);
         }
@@ -847,16 +895,57 @@ fn turning_the_cache_off_counts_from_the_next_block() {
             let mut board = Board::new();
             board.place(PROGRAM, &program);
             let mut cpu = cached(&[]);
-            let mut recompiler = Recompiler::new()?;
+            let mut recompiler = eager()?;
             recompiler.run(&mut cpu, &mut board, saved_at);
             if fresh {
-                recompiler = Recompiler::new()?;
+                recompiler = eager()?;
             }
             recompiler.run(&mut cpu, &mut board, saved_at + 400);
             Some((cpu.cycles, cpu.registers.gpr[10]))
         };
         assert_eq!(run(false), run(true), "saved at {saved_at}");
     }
+}
+
+#[test]
+fn turning_the_cache_off_counts_after_a_jump_from_uncached_code() {
+    // Go back and forth between uncached code and a cached routine, which
+    // already has a block by the time that the cache goes off.
+    const ROUTINE: u32 = PROGRAM + 0x100;
+    let program = [
+        0x2949_0032, // slti  r9,r10,50
+        0x3929_0001, // xori  r9,r9,1
+        0x0009_4ac0, // sll   r9,r9,11
+        0xad09_0000, // sw    r9,0(r8)
+        0x0160_0008, // jr    r11
+        0,
+    ];
+    let routine = [0x254a_ffff, 0x0180_0008, 0]; // addiu r10,r10,-1; jr r12
+    let mut turned_off = false;
+    for saved_at in (100..1500).step_by(7) {
+        let mut run = |fresh: bool| {
+            let mut board = Board::new();
+            board.place(PROGRAM, &program);
+            board.place(ROUTINE, &routine);
+            let mut cpu = cached(&[
+                (8, 0xfffe_0130),
+                (10, 60),
+                (11, 0x8000_0000 | ROUTINE),
+                (12, 0xa000_0000 | PROGRAM),
+            ]);
+            (cpu.pc, cpu.next) = (0xa000_0000 | PROGRAM, 0xa000_0004 | PROGRAM);
+            let mut recompiler = eager()?;
+            recompiler.run(&mut cpu, &mut board, saved_at);
+            if fresh {
+                recompiler = eager()?;
+            }
+            recompiler.run(&mut cpu, &mut board, saved_at + 400);
+            turned_off |= !cpu.cache_enabled();
+            Some((cpu.cycles, cpu.registers.gpr[10]))
+        };
+        assert_eq!(run(false), run(true), "saved at {saved_at}");
+    }
+    assert!(turned_off || eager().is_none());
 }
 
 #[test]

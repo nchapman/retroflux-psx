@@ -64,8 +64,14 @@ impl Memory {
         self.code.as_deref_mut()
     }
 
-    pub(crate) fn scratch_mut(&mut self) -> &mut [u8] {
-        &mut self.scratch
+    /// RAM, the scratchpad and what is compiled, all at once.
+    #[inline(always)]
+    pub(crate) fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+        (
+            self.ram.as_mut_slice(),
+            &mut self.scratch,
+            self.code.as_deref_mut(),
+        )
     }
 
     /// Exposed system RAM, without its bus mirrors.

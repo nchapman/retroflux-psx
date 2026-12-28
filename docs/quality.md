@@ -212,19 +212,16 @@ windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
 
 ## CPU recompiler
 
-The [recompiler crate](../recompiler/src/lib.rs) knows no PlayStation code.
-Its tests run random operations once as plain arithmetic and once as generated
-code, on whichever processor runs the tests:
+The recompiler itself is the SDK's `retroflux-recompiler`, which knows no
+PlayStation code and has its own tests for each kind of processor. Ours are:
 
 ```sh
-cargo test --release --locked -p retroflux-recompiler
-cargo test --release --locked -p retroflux-psx --lib cpu::recompiler
+cargo test --release --locked -p retroflux-psx --lib recompiler
 ```
 
-The second command runs random PlayStation programs through the interpreter
-and the recompiler. Registers, memory and device accesses must match exactly,
-and the cycle count closely. After a change to a file under `a64`, `x64` or
-`a32`, run both on that processor. A Linux container is enough.
+They run random PlayStation programs through the interpreter and the
+recompiler. Registers, memory and device accesses must match exactly, and the
+cycle count closely.
 
 `mise run verify` covers the interpreter only. The recompiler's timing
 differs, so its frames are not expected to match the frozen ones.

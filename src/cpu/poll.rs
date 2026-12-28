@@ -5,13 +5,21 @@
 //! makes progress exclusively through the ordinary instruction path.
 
 use super::memory::physical;
-use super::{Bus, CAUSE, Cpu, Load, SR};
+use super::{BatchBus, Bus, CAUSE, Cpu, Load, SR};
 
 #[derive(Clone, Copy)]
 pub(crate) struct PollWindow {
     pub scanlines: bool,
     pub gpu_status: bool,
     pub cd_bank: u8,
+    /// Devices follow loosely, and the CPU takes the time of generated code.
+    /// Then only the drive is known to stay as it is within a window.
+    pub loose: bool,
+}
+
+// What the drive says of its queues and its interrupt, in any bank.
+fn is_drive_status(op: u32, addr: u32) -> bool {
+    op == 36 && matches!(addr, 0x1f80_1800 | 0x1f80_1803)
 }
 
 // Only the integer pipeline can change in the accepted instruction subset.
@@ -30,11 +38,15 @@ impl Head {
     // Count the actual path, including delay slots and the optional counter
     // prefix. Only a repeated turn contributes to the folded instruction total.
     fn step(&mut self, cpu: &mut Cpu, bus: &mut impl Bus) {
+        self.count();
+        cpu.step(bus);
+    }
+
+    fn count(&mut self) {
         #[cfg(feature = "profile")]
         {
             self.instructions += 1;
         }
-        cpu.step(bus);
     }
 }
 
@@ -87,12 +99,11 @@ impl Cpu {
     // covers a load, comparison and back edge without charging every
     // instruction in a compute-heavy batch for the poll checks.
     #[inline(never)]
-    pub(crate) fn seek_poll<B: Bus>(
+    pub(crate) fn seek_poll<B: BatchBus>(
         &mut self,
         bus: &mut B,
         deadline: u64,
         window: PollWindow,
-        accessed: impl Fn(&B) -> bool,
     ) {
         // Long firmware waits may call into cached RAM and return to ROM.
         // The link register is only a search hint; prove every instruction.
@@ -108,7 +119,7 @@ impl Cpu {
                     return;
                 }
                 self.step(bus);
-                if accessed(bus) || self.cycles >= deadline {
+                if bus.accessed() || self.cycles >= deadline {
                     return;
                 }
             }
@@ -143,7 +154,47 @@ impl Cpu {
                 return;
             }
             self.step(bus);
-            if accessed(bus) || self.cycles >= deadline {
+            if bus.accessed() || self.cycles >= deadline {
+                return;
+            }
+        }
+    }
+
+    /// The same for generated code, which goes through most loops fast enough,
+    /// but not through waits for the drive: it has to ask each time. Libraries
+    /// of Sony that most programs contain select a bank, then read its flags.
+    #[inline(never)]
+    pub(crate) fn seek_drive_poll(
+        &mut self,
+        bus: &mut impl BatchBus,
+        deadline: u64,
+        window: PollWindow,
+    ) {
+        // A wait has set its registers long before, so look ahead for the read.
+        let ahead = (0..8).map(|n| self.pc.wrapping_add(4 * n)).find(|&pc| {
+            self.quick_word(bus, pc, window)
+                .is_some_and(|word| is_drive_status(word >> 26, self.operand_address(word)))
+        });
+        let Some(read) = ahead else {
+            return;
+        };
+        loop {
+            let pc = self.pc;
+            let word = self.quick_word(bus, pc, window);
+            // Wider stores could select a bank too, but no wait needs any.
+            let is_refused = |word: u32| word >> 26 > 40 || self.selects_another_bank(word, window);
+            if word.is_none_or(is_refused) {
+                return;
+            }
+            self.poll_step(bus, window);
+            if bus.accessed() || self.cycles >= deadline {
+                return;
+            }
+            if pc == read {
+                self.fixed_turn(bus, deadline, window);
+                return;
+            }
+            if self.pc != pc.wrapping_add(4) {
                 return;
             }
         }
@@ -196,6 +247,7 @@ impl Cpu {
     // and Beetle 0e58788 TIMER_Read and PS_CDC_Read for the narrow reads.
     fn stable_read(op: u32, addr: u32, window: PollWindow) -> bool {
         match (op, addr) {
+            _ if window.loose => false,
             (37, 0x1f80_1110) => window.scanlines,
             (35, 0x1f80_1814) => window.gpu_status,
             (35, 0x1f80_10a8) | (35 | 37, 0x1f80_1044 | 0x1f80_1074) | (36, 0x1f80_1803) => true,
@@ -214,7 +266,7 @@ impl Cpu {
     #[inline(never)]
     fn fixed_turn(
         &mut self,
-        bus: &mut impl Bus,
+        bus: &mut impl BatchBus,
         deadline: u64,
         window: PollWindow,
     ) -> Option<Probe> {
@@ -228,13 +280,7 @@ impl Cpu {
             // A cache miss normally mutates the instruction cache. In
             // uncached firmware it reads immutable ROM instead. Prefer
             // a matching cache slot just as fetch() does.
-            let word = if let Some(word) = self.cached_word(self.pc) {
-                word
-            } else if uncached_bios(self.pc) {
-                bus.read(physical(self.pc), 4)
-            } else {
-                return None;
-            };
+            let word = self.quick_word(bus, self.pc, window)?;
             let rs = (word >> 21 & 31) as usize;
             let addr = physical(self.registers.gpr[rs].wrapping_add(word as i16 as u32));
             match word >> 26 {
@@ -247,13 +293,13 @@ impl Cpu {
                         .is_some() => {}
                 // PS_CDC_Write at offset zero only selects a bank. Re-selecting
                 // the current bank still synchronizes, but changes no deadline.
-                40 if addr == 0x1f80_1800
-                    && self.registers.gpr[(word >> 16 & 31) as usize] as u8 & 3
-                        == window.cd_bank => {}
+                40 if addr == 0x1f80_1800 && !self.selects_another_bank(word, window) => {}
+                op if window.loose && is_drive_status(op, addr) => (),
                 op if Self::stable_read(op, addr, window) => {
                     // The only allowed device read ends the probe. Issue it normally
                     // (including synchronization) even if the read overshoots.
-                    start.step(self, bus);
+                    start.count();
+                    self.poll_step(bus, window);
                     if self.cycles >= deadline
                         || self.delay_taken.is_some()
                         || self.next != start.pc.wrapping_add(4)
@@ -274,7 +320,12 @@ impl Cpu {
                     && bus.read(addr, 4) == self.registers.gpr[(word >> 16 & 31) as usize] => {}
                 _ => return None,
             }
-            start.step(self, bus);
+            start.count();
+            self.poll_step(bus, window);
+            // With loose timing, nothing that a wait may do ends the window.
+            if window.loose && bus.accessed() {
+                return None;
+            }
             if self.pc == start.pc
                 && self.delay_taken.is_none()
                 && self.next == self.pc.wrapping_add(4)
@@ -285,6 +336,35 @@ impl Cpu {
             }
         }
         None
+    }
+
+    // An instruction that takes no time to fetch, or the same each time.
+    fn quick_word(&self, bus: &mut impl Bus, pc: u32, window: PollWindow) -> Option<u32> {
+        let held = if window.loose {
+            self.noted_word(bus, pc)
+        } else {
+            self.cached_word(pc)
+        };
+        held.or_else(|| uncached_bios(pc).then(|| bus.read(physical(pc), 4)))
+    }
+
+    fn poll_step(&mut self, bus: &mut impl BatchBus, window: PollWindow) {
+        if window.loose {
+            self.step_by_lines(bus);
+        } else {
+            self.step(bus);
+        }
+    }
+
+    fn operand_address(&self, word: u32) -> u32 {
+        let base = self.registers.gpr[(word >> 21 & 31) as usize];
+        physical(base.wrapping_add(word as i16 as u32))
+    }
+
+    fn selects_another_bank(&self, word: u32, window: PollWindow) -> bool {
+        word >> 26 == 40
+            && self.operand_address(word) == 0x1f80_1800
+            && self.registers.gpr[(word >> 16 & 31) as usize] as u8 & 3 != window.cd_bank
     }
 
     // Return the containing physical word for alias checks. Only full

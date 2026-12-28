@@ -611,12 +611,13 @@ fn status_poll_skips_reads_only_while_the_register_is_stable() {
             scanlines: false,
             gpu_status,
             cd_bank: 0,
+            loose: false,
         };
         let reads = |batch: bool| {
             let mut core = cpu.clone();
             let mut ram = bus.clone();
             if batch {
-                core.seek_poll(&mut ram, deadline, window, Memory::accessed);
+                core.seek_poll(&mut ram, deadline, window);
                 assert!(core.cycles() < deadline);
             }
             while core.cycles() < deadline {

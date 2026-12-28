@@ -346,15 +346,14 @@ impl System {
                 );
                 let deadline = before + u64::from(port.scheduled);
                 if let Some(recompiler) = &mut self.recompiler {
+                    if port.scheduled >= 256 {
+                        let window = port.poll_window();
+                        self.cpu.seek_drive_poll(&mut port, deadline, window);
+                    }
                     recompiler.run(&mut self.cpu, &mut port, deadline);
                 } else if port.scheduled >= 64 {
-                    let window = crate::cpu::PollWindow {
-                        scanlines: port.bus.timers.counts_scanlines(),
-                        gpu_status: port.bus.devices.gpu.status_stable_until_event(),
-                        cd_bank: port.bus.devices.cd.peek(0) & 3,
-                    };
-                    self.cpu
-                        .seek_poll(&mut port, deadline, window, |p| p.accessed);
+                    let window = port.poll_window();
+                    self.cpu.seek_poll(&mut port, deadline, window);
                 }
                 while self.cpu.cycles() < deadline && !port.accessed {
                     self.cpu.run_chunk(&mut port, deadline);
@@ -605,6 +604,16 @@ struct CpuPort<'a, const TRACKED: bool> {
 }
 
 impl<const TRACKED: bool> CpuPort<'_, TRACKED> {
+    fn poll_window(&self) -> crate::cpu::PollWindow {
+        let devices = &self.bus.devices;
+        crate::cpu::PollWindow {
+            scanlines: self.bus.timers.counts_scanlines(),
+            gpu_status: devices.gpu.status_stable_until_event(),
+            cd_bank: devices.cd.peek(0) & 3,
+            loose: devices.gpu.loose(),
+        }
+    }
+
     /// Whether loose timing allows to leave the devices where they are.
     fn is_passive(&self, cycle: u64) -> bool {
         self.bus.devices.gpu.loose()
@@ -621,14 +630,9 @@ impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
 }
 
 impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
-    fn ram(&mut self) -> &mut [u8] {
-        self.bus.devices.memory.ram_mut()
-    }
-    fn scratch(&mut self) -> &mut [u8] {
-        self.bus.devices.memory.scratch_mut()
-    }
-    fn code_map(&mut self) -> Option<&mut CodeMap> {
-        self.bus.devices.memory.code_map()
+    #[inline(always)]
+    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+        self.bus.devices.memory.parts()
     }
 }
 
@@ -859,6 +863,7 @@ impl SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+    use retroflux_state::{Reader, State, Writer};
 
     #[test]
     fn a_loose_window_spans_lines_that_a_timer_counts() {
@@ -1441,6 +1446,150 @@ mod tests {
         check_device_poll(&program, 0, true);
         program[6] = 0x2463_0001;
         check_device_poll(&program, 0, false);
+    }
+
+    #[test]
+    fn a_recompiler_skips_waits_for_the_drive_that_repeat_exactly() {
+        // As CdSync of Sony: select bank 1, read the interrupt flags, look
+        // again if there are none.
+        let wait = [0xa10a_1800, 0x9109_1803, 0, 0x3123_0007, 0x1060_fffb, 0];
+        let with = |changes: &[(usize, u32)]| {
+            let mut program = wait;
+            for &(at, word) in changes {
+                program[at] = word;
+            }
+            program
+        };
+        for (name, program, folds) in [
+            ("the wait", wait, true),
+            (
+                "the state of the queues",
+                with(&[(1, 0x9109_1800), (3, 0x3123_0000)]),
+                true,
+            ),
+            (
+                "a changing register",
+                with(&[(5, 0x2463_0001), (3, 0x258c_0001)]),
+                false,
+            ),
+            (
+                "a read that takes an answer",
+                with(&[(1, 0x9109_1801)]),
+                false,
+            ),
+            ("another bank meanwhile", with(&[(5, 0xa100_1800)]), false),
+            (
+                "code that takes turns in the cache",
+                with(&[(4, 0x0800_0400)]),
+                false,
+            ),
+            (
+                "a write to memory",
+                with(&[(3, 0xad0a_0200), (4, 0x1000_fffb)]),
+                false,
+            ),
+        ] {
+            check_drive_wait(name, &program, folds, |_| ());
+        }
+    }
+
+    #[test]
+    fn a_wait_that_follows_another_bank_is_not_skipped() {
+        // Select bank 0 with half a word, only once. Then loop: read the flags
+        // and the bank, and go back to bank 2, which has the same flags.
+        let program = [
+            0xa500_1800,
+            0x9103_1803,
+            0,
+            0x9109_1800,
+            0,
+            0xa10a_1800,
+            0x0800_0001,
+            0,
+        ];
+        check_drive_wait("half a word", &program, false, |machine| {
+            while machine.cpu.pc() != 0x8000_0018 || machine.bus.cpu_window() < 1000 {
+                machine.step().unwrap();
+            }
+            // Go back to the start, as if the last turn had seen bank 0.
+            machine.bus.devices.cd.write(0x1f80_1800, 2);
+            let mut cpu = machine.cpu.clone();
+            cpu.recall_cache(|address| machine.bus.devices.memory.read(address, 4));
+            let mut bytes = vec![0; Cpu::SIZE];
+            cpu.encode(&mut Writer::new(&mut bytes)).unwrap();
+            let queues = u32::from(machine.bus.devices.cd.peek(0) & !3);
+            let flags = u32::from(machine.bus.devices.cd.peek(3));
+            for (at, word) in [
+                (0, 0x8000_0000),
+                (4, 0x8000_0004),
+                (9 + 3 * 4, flags),
+                (9 + 9 * 4, queues),
+                (9 + 10 * 4, 2),
+            ] {
+                bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
+            }
+            machine.cpu = Cpu::decode(&mut Reader::new(&bytes)).unwrap();
+            machine.cpu.note_cache();
+        });
+    }
+
+    fn check_drive_wait(name: &str, program: &[u32], folds: bool, prepare: impl Fn(&mut System)) {
+        // Enable the instruction cache, then jump to RAM.
+        let boot = [
+            0x3c01_fffe,
+            0x3402_0800,
+            0xac22_0130,
+            0x240a_0001,
+            0x3c1f_8000,
+            0x03e0_0008,
+            0x3c08_1f80,
+        ];
+        let mut machine = System::from_memory(Memory::with_program(&boot));
+        for (i, &word) in program.iter().enumerate() {
+            machine.bus.devices.memory.write(i as u32 * 4, 4, word);
+        }
+        // Back to the start, but in the same line of the cache.
+        machine.bus.devices.memory.write(0x1000, 4, 0x0800_0000);
+        if !machine.recompile(true) {
+            return;
+        }
+        while machine.cpu.cycles() < 100_000 {
+            machine.execute(true).unwrap();
+        }
+        prepare(&mut machine);
+        // The CPU after a window, with what generated code knows of the cache.
+        let mut run = |go: &mut dyn FnMut(&mut Cpu, &mut CpuPort<'_, false>)| {
+            let mut cpu = machine.cpu.clone();
+            let now = cpu.cycles();
+            let scheduled = machine.bus.cpu_window();
+            let mut port = CpuPort::<false> {
+                bus: &mut machine.bus,
+                accessed: false,
+                scheduled,
+                now,
+                vertex: None,
+                result: Ok(()),
+            };
+            go(&mut cpu, &mut port);
+            cpu.recall_cache(|address| port.bus.devices.memory.read(address, 4));
+            let mut bytes = vec![0; Cpu::SIZE];
+            cpu.encode(&mut Writer::new(&mut bytes)).unwrap();
+            (cpu.poll_folded, cpu.cycles(), bytes)
+        };
+        let (folded, end, skipped) = run(&mut |cpu, port| {
+            cpu.poll_folded = false;
+            let deadline = port.now + u64::from(port.scheduled);
+            let window = port.poll_window();
+            cpu.seek_drive_poll(port, deadline, window);
+            assert!(cpu.cycles() < deadline);
+        });
+        let (_, _, stepped) = run(&mut |cpu, port| {
+            while cpu.cycles() < end {
+                cpu.step_by_lines(port);
+            }
+        });
+        assert_eq!(folded, folds, "{name}");
+        assert!(skipped == stepped, "{name}");
     }
 
     fn check_device_poll(program: &[u32], mode: u32, folds: bool) {

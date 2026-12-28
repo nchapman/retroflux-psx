@@ -246,6 +246,15 @@ impl Cpu {
         (slot.address == pc).then_some(slot.data)
     }
 
+    /// The same, by what generated code knows of the cache.
+    pub(super) fn noted_word(&self, bus: &mut impl Bus, pc: u32) -> Option<u32> {
+        let place = Place::of(pc);
+        let held = pc < 0xa000_0000
+            && self.cache_enabled()
+            && place.is_in(self.registers.lines[place.line]);
+        held.then(|| bus.read(physical(pc), 4))
+    }
+
     /// Before generated code runs, which only keeps note of the cache.
     pub(crate) fn note_cache(&mut self) {
         for (held, line) in self.registers.lines.iter_mut().zip(&self.cache.lines) {

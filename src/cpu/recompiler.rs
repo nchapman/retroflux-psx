@@ -39,7 +39,9 @@ use super::memory::{LoadTarget, Place, physical};
 use super::toolkit::alu::Duration;
 use super::{BatchBus, Cpu, LINES, Registers, SLOTS, SR};
 use record::Recorder;
-use retroflux_recompiler::{Clock, CodeMap, Compiler, Layout, Machine, Region, Stats};
+use retroflux_recompiler::{
+    At, Clock, CodeMap, Compiler, Layout, Machine, Next, Parts, Region, Stats,
+};
 
 const RAM: u8 = 0;
 const SCRATCH: u8 = 1;
@@ -52,10 +54,9 @@ const ALL_SLOTS: usize = size_of::<Registers>() / 4 - LINES;
 
 /// Memory that generated code may reach without the bus.
 pub(crate) trait Compiled: BatchBus {
-    fn ram(&mut self) -> &mut [u8];
-    fn scratch(&mut self) -> &mut [u8];
-    /// Present while recompiling.
-    fn code_map(&mut self) -> Option<&mut CodeMap>;
+    /// RAM, the scratchpad, and what is compiled, which is there while
+    /// recompiling.
+    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>);
 }
 
 /// Work that generated code hands back, packed into one number.
@@ -117,26 +118,17 @@ struct Session<'a, B> {
 }
 
 impl<B: Compiled> Machine for Session<'_, B> {
-    #[inline]
-    fn registers(&mut self) -> &mut [u32] {
-        bytemuck::cast_slice_mut(std::slice::from_mut(&mut self.cpu.registers))
-    }
-
-    #[inline]
-    fn region(&mut self, index: usize) -> &mut [u8] {
-        if index == usize::from(RAM) {
-            self.bus.ram()
-        } else {
-            self.bus.scratch()
+    #[inline(always)]
+    fn parts(&mut self) -> Parts<'_> {
+        let (ram, scratch, code_map) = self.bus.parts();
+        Parts {
+            registers: self.cpu.registers.words(),
+            regions: [ram, scratch],
+            code_map: code_map.expect("follows code while recompiling"),
         }
     }
 
-    #[inline]
-    fn code_map(&mut self) -> &mut CodeMap {
-        self.bus.code_map().expect("follows code while recompiling")
-    }
-
-    fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> u32 {
+    fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> Option<u32> {
         let now = clock.now();
         self.cpu.cycles = now;
         let target = if note & 0x80 != 0 {
@@ -153,21 +145,25 @@ impl<B: Compiled> Machine for Session<'_, B> {
         if self.bus.accessed() {
             clock.stop();
         }
-        value
+        Some(value)
     }
 
-    fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) {
-        self.cpu.cycles = clock.now();
+    fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) -> Option<()> {
         let address = address & !(width - 1);
+        if controls_transfers(address) {
+            return None;
+        }
+        self.cpu.cycles = clock.now();
         let cached = self.cpu.cache_enabled();
         self.cpu.write_data(self.bus, address, width, value);
         // Every block after this one takes as long as fetches do now.
         if self.bus.accessed() || self.cpu.cache_enabled() != cached {
             clock.stop();
         }
+        Some(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn call(&mut self, clock: &mut Clock<'_>, id: u32, arg: u32) -> u32 {
         // The recorder accounts for the time that these take, other than to
         // wait for what it cannot know.
@@ -209,8 +205,6 @@ impl<B: Compiled> Machine for Session<'_, B> {
 /// The CPU as generated code.
 pub(crate) struct Recompiler {
     compiler: Compiler,
-    // Blocks assume whether the geometry unit can be used.
-    geometry: bool,
 }
 
 impl Recompiler {
@@ -219,6 +213,9 @@ impl Recompiler {
         let compiler = Compiler::new(Layout {
             slots: ALL_SLOTS,
             lines: LINES,
+            shortest: 4,
+            // Events can be late by the rest of a block.
+            exact: false,
             regions: vec![
                 // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
                 // but no one mask selects just these three. It is the rarest,
@@ -237,10 +234,7 @@ impl Recompiler {
                 },
             ],
         })?;
-        Some(Self {
-            compiler,
-            geometry: false,
-        })
+        Some(Self { compiler })
     }
 
     pub(crate) fn clear(&mut self, map: &mut CodeMap) {
@@ -255,13 +249,6 @@ impl Recompiler {
     /// Run until `deadline`, or a device access that ends the window.
     pub(crate) fn run<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) {
         while cpu.cycles < deadline && !bus.accessed() {
-            let geometry = cpu.cop0[SR] & COP2_ENABLE != 0;
-            if geometry != self.geometry {
-                self.geometry = geometry;
-                if let Some(map) = bus.code_map() {
-                    self.compiler.clear(map);
-                }
-            }
             if !cpu.at_rest() || !self.enter(cpu, bus, deadline) {
                 cpu.step_by_lines(bus);
             }
@@ -270,26 +257,41 @@ impl Recompiler {
 
     // Returns false if the interpreter has to run the next instruction.
     fn enter<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) -> bool {
-        let (pc, now, geometry) = (cpu.pc, cpu.cycles, self.geometry);
+        let (pc, now) = (cpu.pc, cpu.cycles);
+        let geometry = cpu.cop0[SR] & COP2_ENABLE != 0;
+        // What blocks assume. With the instruction cache off there are none
+        // where it would be used, so uncached code cannot go straight to one.
+        let cached = cpu.cache_enabled();
+        let context = u32::from(geometry) | u32::from(cached) << 1;
+        let start = At { pc, context };
         let mut session = Session { cpu, bus };
         let left = self
             .compiler
-            .run(&mut session, pc, now, deadline, |session, builder| {
-                let registers = session.registers()[..ALL_SLOTS]
+            .run(&mut session, start, now, deadline, |session, builder| {
+                let registers = session.cpu.registers.words()[..ALL_SLOTS]
                     .try_into()
                     .expect("that many");
-                let fetch = |pc| fetch(session.bus, pc);
+                let fetch = |pc| fetch(session.bus, pc).filter(|_| cached || pc >= 0xa000_0000);
                 Recorder::new(builder, registers, fetch, geometry).record(pc);
             });
-        let Some(left) = left else {
+        if (left.pc, left.now) == (pc, now) {
             return false;
-        };
+        }
         cpu.pc = left.pc;
         cpu.next = left.pc.wrapping_add(4);
         cpu.cycles = left.now;
         cpu.stop_overlap();
-        !left.interpret
+        left.next == Next::Run
     }
+}
+
+// A transfer can overwrite the block that starts it. The interpreter would then
+// repeat the store, and the disc has no second copy of its data. So it does
+// these from the start.
+fn controls_transfers(address: u32) -> bool {
+    let address = physical(address);
+    (0x1f80_1080..0x1f80_1100).contains(&address)
+        && (address & 12 == 8 || address & !3 == 0x1f80_10f0)
 }
 
 // Instructions come from RAM or the BIOS. Reading either changes nothing.
@@ -297,6 +299,12 @@ fn fetch(bus: &mut impl Compiled, pc: u32) -> Option<u32> {
     let address = physical(pc);
     let plain = address < 0x80_0000 || (0x1fc0_0000..0x1fc8_0000).contains(&address);
     (plain && pc & 3 == 0).then(|| bus.read(address, 4))
+}
+
+impl Registers {
+    fn words(&mut self) -> &mut [u32] {
+        bytemuck::cast_slice_mut(std::slice::from_mut(self))
+    }
 }
 
 impl Cpu {
