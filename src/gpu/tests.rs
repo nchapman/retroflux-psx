@@ -636,6 +636,26 @@ fn restore_retains_texture_and_palette_hits_after_vram_changes() {
 }
 
 #[test]
+fn a_loose_machine_leaves_no_old_texture_behind() {
+    // The same texture sprite as above, whose texel changes in loose timing.
+    let mut gpu = ready();
+    gpu.canvas.vram[64] = 1;
+    gpu.canvas.vram[129] = 0x7c00;
+    gpu.canvas.vram[128] = 0x001f;
+    let sprite = [0x6d00_0000, 0, 0x80000];
+    send(&mut gpu, &[0xe407_ffff, 0xe100_0001]);
+    send(&mut gpu, &sprite);
+    let mut loose = Gpu::default();
+    loose.set_loose(true);
+    loose.adopt(restored(&gpu));
+    loose.canvas.vram[64] = 0;
+    let mut gpu = Gpu::default();
+    gpu.adopt(restored(&loose));
+    send(&mut gpu, &sprite);
+    assert_eq!(gpu.canvas.vram[0], 0x001f);
+}
+
+#[test]
 fn polygon_clipping_stops_each_half_before_wrapping_back_into_range() {
     // A +16 Y offset straddles the signed 11-bit wrap. The visible clip
     // ends at 511. Only rows approaching the clip cost two clocks each.
@@ -998,7 +1018,7 @@ fn draw_on_another_thread(settings: Settings) {
         drawn += u32::from(alone.frame().0.iter().any(|&pixel| pixel != 0));
         let pictures = gpus.each_mut().map(|gpu| {
             let shown = match gpu.picture() {
-                Picture::Pixels(shown, width, height) => (shown.to_vec(), width, height),
+                Picture::Pixels(shown, width, height, _) => (shown.to_vec(), width, height),
                 #[cfg(feature = "hardware")]
                 Picture::Hardware(_) => panic!("software draws here"),
             };
@@ -1007,4 +1027,112 @@ fn draw_on_another_thread(settings: Settings) {
         assert!(pictures[0] == pictures[1], "enhanced frame {frame}");
     }
     assert!(drawn > 10, "only {drawn} frames show anything");
+}
+
+#[test]
+fn loose_commands_do_the_same_in_a_run_as_word_by_word() {
+    let mut seed = 1u32;
+    let mut random = move || {
+        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+        seed.rotate_left(16)
+    };
+    const OPS: [u32; 20] = [
+        0x01, 0x02, 0x1f, 0x20, 0x26, 0x2c, 0x2e, 0x34, 0x38, 0x3c, 0x40, 0x48, 0x58, 0x60, 0x64,
+        0x7c, 0x80, 0xa0, 0xe1, 0xe5,
+    ];
+    let mut single = Gpu::default();
+    single.set_loose(true);
+    let mut run = single.clone();
+    for round in 0..300 {
+        let words: Vec<u32> = (0..random() % 90)
+            .map(|_| match random() % 8 {
+                0 | 1 => OPS[random() as usize % OPS.len()] << 24 | random() & 0xff_ffff,
+                2 => 0x5555_5555,
+                // Small, so that uploads end.
+                3 | 4 => random() & 0x000f_000f,
+                _ => random() & 0x00ff_00ff,
+            })
+            .collect();
+        send(&mut single, &words);
+        run.write_loosely(&words);
+        // A download holds up everything until it is read.
+        for gpu in [&mut single, &mut run] {
+            while gpu.read_ready() {
+                gpu.read(GP0);
+            }
+            gpu.advance(100);
+        }
+        assert!(snapshot(&single) == snapshot(&run), "round {round}");
+    }
+}
+
+#[test]
+fn a_loose_state_loads_however_much_drawing_is_owed() {
+    let mut gpu = Gpu::default();
+    gpu.set_loose(true);
+    // Copy all of VRAM, again and again.
+    let copies = [0x8000_0000, 0, 0, 0].repeat(5);
+
+    gpu.write_loosely(&copies);
+    let at_once = snapshot(&gpu);
+    for &word in &copies {
+        gpu.write(0x1f80_1810, word);
+    }
+
+    for bytes in [at_once, snapshot(&gpu)] {
+        assert!(retroflux_state::decode::<Gpu>(&bytes).is_ok());
+    }
+}
+
+#[test]
+fn a_loose_picture_is_the_same_without_a_copy() {
+    let mut copied = Gpu::default();
+    // 320 pixels, the lower half in another colour.
+    send(&mut copied, &[0x0200_ff00, 0, 0x100_0200, 0x0200_00ff]);
+    send(&mut copied, &[120 << 16, 0x100_0200]);
+    copied.write(GP1, 0x0800_0001);
+    copied.write(GP1, 0x0300_0000);
+    let mut in_place = copied.clone();
+    in_place.set_loose(true);
+    for gpu in [&mut copied, &mut in_place] {
+        gpu.advance(2 * at_line(263));
+    }
+    let (_, stride) = in_place.canvas.published(320);
+    assert!(stride > 320);
+    let (pixels, width, height) = in_place.frame();
+    assert_eq!(pixels.len(), width * height);
+    assert_eq!([pixels[0], pixels[pixels.len() - 1]], [0x00f800, 0xf80000]);
+    assert_eq!(in_place.frame(), copied.frame());
+    assert!(snapshot(&in_place) == snapshot(&copied));
+}
+
+#[test]
+fn loose_drawing_costs_half_where_it_skips_every_other_row() {
+    // Bounds, then a rectangle and triangles: plain, blended, textured, shaded.
+    const SHAPES: [&[u32]; 5] = [
+        &[0x6000_00ff, 0, 0x100_0100],
+        &[0x6200_00ff, 0, 0x100_0100],
+        &[0x2000_00ff, 0, 0x100, 0x100_0000],
+        &[0x2400_00ff, 0, 0, 0x100, 0, 0x100_0000, 0],
+        &[0x3000_00ff, 0, 0xff, 0x100, 0xff, 0x100_0000],
+    ];
+    for shape in SHAPES {
+        let cost = |loose: bool, mode: u32| {
+            let mut gpu = Gpu::default();
+            gpu.set_loose(loose);
+            gpu.write(GP1, 0x0800_0000 | mode);
+            gpu.advance(128);
+            send(&mut gpu, &[0xe300_0000, 0xe400_0000 | 511 << 10 | 1023]);
+            gpu.credit = 0;
+            send(&mut gpu, shape);
+            -gpu.credit
+        };
+        for mode in [1, 0x24] {
+            let (exact, loose) = (cost(false, mode), cost(true, mode));
+            assert!(
+                exact.abs_diff(loose) < exact.unsigned_abs() / 5,
+                "{shape:x?} in mode {mode:x}: {loose}, not {exact}"
+            );
+        }
+    }
 }

@@ -1,5 +1,8 @@
 //! Native SDK adapter for the NTSC-U PlayStation.
-#![cfg_attr(not(feature = "hardware"), forbid(unsafe_code))]
+#![cfg_attr(
+    not(any(feature = "hardware", target_arch = "aarch64")),
+    forbid(unsafe_code)
+)]
 
 pub mod bus;
 pub mod cd;
@@ -126,6 +129,8 @@ pub struct Core {
     system: System,
     av: AvInfo,
     disc_menu: disc_menu::Menu,
+    /// What to tell a player who wants the recompiler and cannot have it.
+    cpu_notice: Option<&'static str>,
     /// What the player knows of a picture that is less than they chose.
     told: Option<&'static str>,
 }
@@ -149,7 +154,6 @@ impl Core {
     }
 
     fn present(&mut self, frame: &mut FrameContext<'_>, interlaced: bool) -> Result<(), CoreError> {
-        frame.copy_save_ram_from(self.system.card())?;
         self.draw(frame)?;
         if self.configure(frame, interlaced)? {
             // The host may have replaced its GPU, and that may draw at
@@ -162,8 +166,8 @@ impl Core {
             return frame.render(&DISPLAY, self.system.gpu());
         }
         match self.system.picture() {
-            gpu::Picture::Pixels(pixels, width, height) => {
-                frame.present_xrgb8888(pixels, width.try_into()?, height.try_into()?, width)
+            gpu::Picture::Pixels(pixels, width, height, stride) => {
+                frame.present_xrgb8888(pixels, width.try_into()?, height.try_into()?, stride)
             }
             #[cfg(feature = "hardware")]
             gpu::Picture::Hardware(_) => Err("the picture is on a GPU that is gone".into()),
@@ -183,6 +187,9 @@ impl Core {
         if let Some(notice) = self.gpu_notice() {
             frame.message(notice, 300);
         }
+        if let Some(notice) = self.cpu_notice.take() {
+            frame.message(notice, 300);
+        }
         Ok(())
     }
 
@@ -192,9 +199,9 @@ impl Core {
         frame: &mut FrameContext<'_>,
         interlaced: bool,
     ) -> Result<bool, CoreError> {
-        let (_, _, native_height) = self.system.frame();
+        let native_height = self.system.gpu().frame_height();
         let (width, height) = match self.system.picture() {
-            gpu::Picture::Pixels(_, width, height) => (width, height),
+            gpu::Picture::Pixels(_, width, height, _) => (width, height),
             #[cfg(feature = "hardware")]
             gpu::Picture::Hardware(shot) => (shot.width, shot.height),
         };
@@ -236,6 +243,14 @@ impl Core {
     }
 }
 
+/// Returns what to tell a player who wants the recompiler and cannot have it.
+fn choose_cpu(system: &mut System, options: &[(&str, &str)]) -> Option<&'static str> {
+    let wanted = options.contains(&(CPU, "recompiler"));
+    // The option says already that geometry correction is without it.
+    let missing = system.recompile(wanted) != wanted && !system.follows_vertices();
+    missing.then_some("This device does not allow the recompiler: running slower without it")
+}
+
 /// Lend the frontend's renderer, whichever API it uses.
 #[cfg(feature = "hardware")]
 fn with_drawer<T>(
@@ -259,6 +274,7 @@ const GEOMETRY: &str = "retroflux_psx_geometry_correction";
 const DEINTERLACING: &str = "retroflux_psx_deinterlacing";
 #[cfg(feature = "hardware")]
 const RENDERER: &str = "retroflux_psx_renderer";
+const CPU: &str = "retroflux_psx_cpu";
 const DISC: &str = "retroflux_psx_disc";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
@@ -349,7 +365,7 @@ impl Emulator for Core {
         },
         CoreOption {
             key: GEOMETRY,
-            description: "Geometry correction (textures includes vertices, reload required)",
+            description: "Geometry correction (textures includes vertices, needs the slower interpreter, reload required)",
             default: "disabled",
             values: &["disabled", "vertices", "textures"],
         },
@@ -358,6 +374,12 @@ impl Emulator for Core {
             description: "Deinterlace enhanced pictures (reload required)",
             default: "enabled",
             values: &["enabled", "disabled"],
+        },
+        CoreOption {
+            key: CPU,
+            description: "CPU (interpreter = exact timing, much slower, reload required)",
+            default: "recompiler",
+            values: &["recompiler", "interpreter"],
         },
         CoreOption {
             key: DISC,
@@ -377,6 +399,7 @@ impl Emulator for Core {
         RENDERER,
         GEOMETRY,
         DEINTERLACING,
+        CPU,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -446,10 +469,12 @@ impl Emulator for Core {
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
         system.enhance(enhancements(options));
+        let cpu_notice = choose_cpu(&mut system, options);
         Ok(Self {
             system,
             av: mode(320, 240, 2560, true),
             disc_menu,
+            cpu_notice,
             told: None,
         })
     }
@@ -502,7 +527,12 @@ impl Emulator for Core {
         // Beetle publishes the previous input buffer before latching the
         // controllers and running the CPU (libretro.c: retro_run).
         controller::feedback(&self.system, frame);
+        let card_changes = self.system.card_changes();
         self.system.run_pads(pads)?;
+        // Otherwise the frontend's copy is still the same.
+        if self.system.card_changes() != card_changes {
+            frame.copy_save_ram_from(self.system.card())?;
+        }
         // Consume the completed batch even if the host rejects the display.
         let video = self.present(frame, interlaced);
         #[cfg(feature = "profile")]

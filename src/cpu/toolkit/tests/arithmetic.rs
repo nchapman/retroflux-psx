@@ -13,9 +13,9 @@ fn signed_traps_and_wrapping_results_agree_with_wide_arithmetic() {
             load,
             ..Cpu::default()
         };
-        cpu.gpr[1] = lhs as u32;
-        cpu.gpr[2] = rhs as u32;
-        cpu.gpr[3] = 0xdead_beef;
+        cpu.registers.gpr[1] = lhs as u32;
+        cpu.registers.gpr[2] = rhs as u32;
+        cpu.registers.gpr[3] = 0xdead_beef;
         for (word, wide, trapping) in [
             (0x0022_1820, sum, true),
             (0x0022_1821, sum, false),
@@ -60,8 +60,8 @@ fn comparisons_sign_extend_before_choosing_signed_or_unsigned_order() {
         (0xffff_ffff, 0, 0),
     ] {
         let mut cpu = Cpu::default();
-        cpu.gpr[1] = lhs;
-        cpu.gpr[2] = 0xffff_8000;
+        cpu.registers.gpr[1] = lhs;
+        cpu.registers.gpr[2] = 0xffff_8000;
         for (word, expected) in [
             (0x0022_182a, signed),
             (0x0022_182b, unsigned),
@@ -85,8 +85,8 @@ fn shifts_use_five_bits_and_only_arithmetic_right_extends_the_sign() {
             let variable = 0x0022_1884 | function; // ignored shamt = 2
             for word in [fixed, variable] {
                 let mut cpu = Cpu::default();
-                cpu.gpr[1] = count;
-                cpu.gpr[2] = 0x8000_0001;
+                cpu.registers.gpr[1] = count;
+                cpu.registers.gpr[2] = 0x8000_0001;
                 cpu.overlap[1] = 3;
                 let cpu = step(cpu, word);
                 assert_eq!(cpu.reg(3), expected, "{word:08x}");
@@ -115,8 +115,8 @@ fn hilo_uses_latched_sources_and_forwards_only_one_cycle_early() {
             load: Some(pending(1)),
             ..Cpu::default()
         };
-        cpu.gpr[1] = lhs as u32;
-        cpu.gpr[2] = rhs as u32;
+        cpu.registers.gpr[1] = lhs as u32;
+        cpu.registers.gpr[2] = rhs as u32;
         let cpu = step(cpu, 0x0022_0000 | function);
         assert_eq!(cpu.reg(1), 0xfeed_face);
         assert_eq!(cpu.cycles(), 5);

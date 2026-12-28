@@ -210,6 +210,24 @@ a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
 cycle count, general registers and data word. Hashing is outside the timed
 windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
 
+## CPU recompiler
+
+The recompiler itself is the SDK's `retroflux-recompiler`, which knows no
+PlayStation code and has its own tests for each kind of processor. Ours are:
+
+```sh
+cargo test --release --locked -p retroflux-psx --lib recompiler
+```
+
+They run random PlayStation programs through the interpreter and the
+recompiler. Registers, memory and device accesses must match exactly, and the
+cycle count closely.
+
+`mise run verify` sets `retroflux_psx_cpu=interpreter`, though the recompiler is
+the default. The recompiler's timing differs, so its frames are not expected
+to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
+release builds are fast in either.
+
 ## Checking CPU code generation
 
 Run `cargo rustc --offline --locked --release --lib -- --emit=asm` and inspect

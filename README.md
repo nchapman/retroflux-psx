@@ -81,7 +81,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/cbe4798818cacd29759f2a258a51afa369d57eba).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/a32ef8f4a615c1f338e12798fd11781f8f8771fa).
 These steps need no BIOS, disc or reference core:
 
 ```sh
@@ -116,6 +116,13 @@ The [CPU](src/cpu.rs) uses checked instruction maps after the timed fetch
 and interrupt check. The machine owns pending loads, branch delay slots,
 coprocessor access, memory timing and exception retirement. Frame execution
 does not require recording or a compiler.
+
+By default, the core recompiles guest code into ARM64, x86-64 or 32-bit ARM
+code, which is much faster than interpreting it. The recompiler's
+[timing is less exact](src/cpu/recompiler.rs), so frames can differ. Set the
+`retroflux_psx_cpu` option to `interpreter` for exact timing: that is the only
+mode we compare with Beetle. Geometry correction, and hosts that forbid
+generated code such as iOS, always use the interpreter.
 
 Run `mise run test:cpu` for the release CPU tests or the [standalone CPU
 benchmark](docs/quality.md#standalone-cpu-benchmark) for interpreter

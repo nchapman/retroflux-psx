@@ -8,6 +8,49 @@ permissions:
   contents: read
 
 jobs:
+  # The SDK tests the recompiler crate itself, on these and on 32-bit ARM. The
+  # Linux job below covers x86-64 there.
+  recompiler-systems:
+    name: Recompiler on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [macos-15, windows-2025]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: '2026.10.11'
+          cache: false
+
+      - run: mise exec -- cargo test --release --locked -p retroflux-psx --lib recompiler
+
+  recompiler-arm64:
+    name: Recompiler on ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux audio and input dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libudev-dev
+
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: '2026.10.11'
+          cache: false
+
+      - run: mise exec -- cargo test --release --locked -p retroflux-psx --lib recompiler
+
   linux:
     name: ROM-free Linux checks
     runs-on: ubuntu-24.04

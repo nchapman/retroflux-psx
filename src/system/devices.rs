@@ -110,11 +110,32 @@ impl DmaBus for Devices {
     fn gpu_can_write(&self) -> bool {
         self.gpu.dma_ready()
     }
+    fn loose(&self) -> bool {
+        self.gpu.loose()
+    }
+    fn gpu_busy_clocks(&self) -> u32 {
+        self.gpu.busy_clocks()
+    }
     fn gpu_write(&mut self, address: u32, value: u32) {
         if let Some(tracker) = &self.tracker {
             self.gpu.tag(tracker.memory(address & 0x7f_ffff));
         }
         self.gpu.write(0x1f80_1810, value)
+    }
+    fn gpu_write_run(&mut self, address: u32, count: u32) -> u32 {
+        if self.tracker.is_some() {
+            return 0;
+        }
+        let mut words = [0; 64];
+        // Up to where RAM repeats.
+        let from = address as usize % self.memory.ram().len();
+        let (ram, _) = self.memory.ram()[from..].as_chunks::<4>();
+        let sent = ram.len().min(words.len()).min(count as usize);
+        for (word, bytes) in words.iter_mut().zip(&ram[..sent]) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        self.gpu.write_loosely(&words[..sent]);
+        sent as u32
     }
     fn gpu_read(&mut self) -> u32 {
         self.gpu.read(0x1f80_1810)

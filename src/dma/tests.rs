@@ -15,6 +15,10 @@ struct Bus {
     mdec: Vec<u32>,
     spu: Vec<u32>,
     cd: u32,
+    loose: bool,
+    gpu_busy: u32,
+    /// Longest run of words that the GPU takes at once.
+    gpu_run: u32,
 }
 
 impl DmaBus for Bus {
@@ -39,8 +43,22 @@ impl DmaBus for Bus {
     fn gpu_can_write(&self) -> bool {
         self.gpu.len() < self.gpu_capacity
     }
+    fn loose(&self) -> bool {
+        self.loose
+    }
+    fn gpu_busy_clocks(&self) -> u32 {
+        self.gpu_busy
+    }
     fn gpu_write(&mut self, address: u32, value: u32) {
         self.gpu.push((address, value));
+    }
+    fn gpu_write_run(&mut self, address: u32, count: u32) -> u32 {
+        let count = count.min(self.gpu_run);
+        for i in 0..count {
+            let address = address + 4 * i;
+            self.gpu_write(address, self.ram[&address]);
+        }
+        count
     }
     fn gpu_read(&mut self) -> u32 {
         0xfeed
@@ -353,4 +371,122 @@ fn profile_separates_stalled_updates_headers_and_payloads() {
     assert_eq!(counts[Counter::DmaUpdates as usize].1, 2);
     assert_eq!(counts[Counter::DmaListHeaders as usize].1, 2);
     assert_eq!(counts[Counter::DmaGpuWords as usize].1, 2);
+}
+
+fn loose_bus() -> Bus {
+    Bus {
+        gpu_capacity: usize::MAX,
+        loose: true,
+        ..Bus::default()
+    }
+}
+
+#[test]
+fn a_loose_list_is_sent_at_once_but_ends_when_its_time_has_passed() {
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    for node in 0..20 {
+        let next = if node == 19 { ADDRESS } else { node * 8 + 8 };
+        bus.ram
+            .extend([(node * 8, 1 << 24 | next), (node * 8 + 4, node)]);
+    }
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+    assert_eq!(bus.gpu.len(), 20);
+    assert!(!dma.cpu_halted(&bus));
+    // Twenty headers and words take 320 clocks, 64 of them up front.
+    assert_eq!(dma.quiet_clocks(0, false, &bus), 384);
+    dma.advance(256, &mut bus);
+    assert!(dma.gpu_busy());
+    dma.advance(128, &mut bus);
+    assert!(!dma.gpu_busy());
+    assert_eq!(dma.quiet_clocks(0, false, &bus), u32::MAX);
+}
+
+#[test]
+fn runs_of_words_leave_a_loose_transfer_where_single_words_do() {
+    let send = |gpu_run, mode, block| {
+        let mut dma = Dma::default();
+        let mut bus = Bus {
+            gpu_run,
+            ..loose_bus()
+        };
+        bus.ram.extend((0..64).map(|i| (4 * i, i)));
+        bus.ram
+            .extend([(0, 9 << 24 | 0x80), (0x80, 20 << 24 | ADDRESS)]);
+        dma.write(DPCR, 0x800);
+        start(&mut dma, &mut bus, GPU, 0, block, mode | FROM_RAM);
+        let quiet = dma.quiet_clocks(0, false, &bus);
+        dma.advance(quiet, &mut bus);
+        (dma, bus.gpu, quiet)
+    };
+    for (mode, block) in [(LIST, 0), (BLOCK, 0x2_0010), (0, 40)] {
+        let words = send(0, mode, block);
+        for run in [1, 7, 64] {
+            assert_eq!(send(run, mode, block), words, "{mode:x} by {run}");
+        }
+    }
+}
+
+#[test]
+fn a_loose_list_waits_for_the_drawing_that_it_asked_for() {
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    bus.ram.extend([(0, 1 << 24 | ADDRESS), (4, 7)]);
+    bus.gpu_busy = AHEAD;
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+    assert!(bus.gpu.is_empty());
+    assert_eq!(dma.quiet_clocks(0, false, &bus), AHEAD);
+    bus.gpu_busy = 0;
+    dma.advance(AHEAD, &mut bus);
+    assert_eq!(bus.gpu, [(4, 7)]);
+}
+
+#[test]
+fn only_loose_transfers_that_hold_the_bus_halt_the_cpu() {
+    for (index, mode, halts) in [
+        (GPU, BLOCK | FROM_RAM, true),
+        (OTC, TRIGGER, true),
+        (SPU, BLOCK | FROM_RAM, false),
+    ] {
+        let mut dma = Dma::default();
+        let mut bus = loose_bus();
+        bus.ram.extend((0..256).map(|i| (4 * i, i)));
+        dma.write(DPCR, 0x0888_8888);
+        start(&mut dma, &mut bus, index, 0x100, 0x1_0080, mode);
+        assert_eq!(dma.cpu_halted(&bus), halts, "channel {index}");
+        dma.advance(0x80 * 48, &mut bus);
+        assert!(!dma.cpu_halted(&bus), "channel {index}");
+    }
+}
+
+#[test]
+fn a_loose_sound_transfer_goes_on_after_each_block() {
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    bus.ram.extend((0..32).map(|i| (4 * i, i)));
+    dma.write(DPCR, 0x8_0000);
+    start(&mut dma, &mut bus, SPU, 0, 0x2_0010, BLOCK | FROM_RAM);
+    assert_eq!(bus.spu.len(), 16);
+    let quiet = dma.quiet_clocks(0, false, &bus);
+    assert!(quiet >= 16 * 48 - 64);
+    dma.advance(quiet, &mut bus);
+    assert_eq!(bus.spu.len(), 32);
+}
+
+#[test]
+fn a_loose_transfer_that_waits_for_drawing_leaves_the_cpu_running() {
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    bus.ram.extend((0..256).map(|i| (4 * i, i)));
+    bus.gpu_busy = AHEAD;
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0x1_0010, BLOCK | FROM_RAM);
+    assert!(bus.gpu.is_empty());
+    assert!(!dma.cpu_halted(&bus));
+    assert_eq!(dma.cycle_steal(&bus), 0);
+    bus.gpu_busy = 0;
+    dma.advance(AHEAD, &mut bus);
+    assert_eq!(bus.gpu.len(), 16);
 }

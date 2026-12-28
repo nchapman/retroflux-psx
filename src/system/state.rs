@@ -49,7 +49,13 @@ impl System {
         w.bytes(d.memory.firmware_id().as_bytes())?;
         w.bytes(&self.disc_id())?;
         d.memory.snapshot().encode(&mut w)?;
-        w.write(&self.cpu)?;
+        if self.recompiler.is_some() {
+            let mut cpu = self.cpu.clone();
+            cpu.recall_cache(|address| d.memory.read(address, 4));
+            w.write(&cpu)?;
+        } else {
+            w.write(&self.cpu)?;
+        }
         w.write(&bus.interrupts)?;
         w.write(&bus.timers)?;
         w.write(&bus.dma)?;
@@ -144,6 +150,7 @@ impl System {
         // through the live control path would restart spin-up and raise an IRQ.
         bus.selected = selected;
         bus.devices.cd = cd;
+        self.restart_recompiler();
         Ok(())
     }
 }
@@ -186,6 +193,7 @@ mod tests {
             system.bus.discs.push(disc);
             let mut core = Core {
                 disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+                cpu_notice: None,
                 told: None,
                 system,
                 av: mode(320, 240, 2560, true),
@@ -215,6 +223,7 @@ mod tests {
                 .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
             Core {
                 disc_menu: crate::disc_menu::Menu::boot(&mut system, "1").unwrap(),
+                cpu_notice: None,
                 told: None,
                 system,
                 av: mode(320, 240, 2560, true),

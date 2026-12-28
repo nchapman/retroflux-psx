@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-use super::{CAUSE, Cache, Cpu, Gte, Load, SR};
+use super::{CAUSE, Cache, Cpu, Gte, HI, LO, Load, Registers, SLOTS, SR};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 // Register zero is a real delayed-load destination, including for timing.
@@ -18,10 +18,12 @@ impl State for Cpu {
         w.write(&self.pc)?;
         w.write(&self.next)?;
         w.write(&self.delay_taken.map_or(0, |taken| 1 + u8::from(taken)))?;
-        w.write(&self.gpr)?;
+        for register in &self.registers.gpr[..32] {
+            w.write(register)?;
+        }
         w.write(&self.cop0)?;
-        w.write(&self.hi)?;
-        w.write(&self.lo)?;
+        w.write(&self.registers.gpr[HI])?;
+        w.write(&self.registers.gpr[LO])?;
         w.write(&self.cycles)?;
         w.write(&self.muldiv_done)?;
         w.write(&self.gte_done)?;
@@ -31,13 +33,13 @@ impl State for Cpu {
         w.write(&self.load.map_or(0, |ld| ld.latency))?;
         w.write(&self.overlap)?;
         w.write(&(self.active as u8))?;
-        w.write(&self.gte)?;
+        w.write(&self.registers.gte)?;
         w.write(&self.cache)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let offset = r.position();
-        let cpu = Self {
+        let mut cpu = Self {
             pc: r.read()?,
             next: r.read()?,
             delay_taken: match r.read::<u8>()? {
@@ -54,10 +56,16 @@ impl State for Cpu {
                     ));
                 }
             },
-            gpr: r.read()?,
+            registers: Registers {
+                gpr: read_registers(r)?,
+                ..Registers::default()
+            },
             cop0: r.read()?,
-            hi: r.read()?,
-            lo: r.read()?,
+            ..Self::default()
+        };
+        cpu.registers.gpr[HI] = r.read()?;
+        cpu.registers.gpr[LO] = r.read()?;
+        cpu = Self {
             cycles: r.read()?,
             muldiv_done: r.read()?,
             gte_done: r.read()?,
@@ -65,14 +73,21 @@ impl State for Cpu {
             load: read_load(r)?,
             overlap: r.read()?,
             active: usize::from(r.read::<u8>()?),
-            gte: r.read()?,
-            cache: r.read()?,
-            #[cfg(test)]
-            poll_folded: false,
+            ..cpu
         };
+        cpu.registers.gte = r.read()?;
+        cpu.cache = r.read()?;
         cpu.validate(offset)?;
         Ok(cpu)
     }
+}
+
+fn read_registers(r: &mut Reader<'_>) -> Result<[u32; SLOTS]> {
+    let mut gpr = [0; SLOTS];
+    for register in &mut gpr[..32] {
+        *register = r.read()?;
+    }
+    Ok(gpr)
 }
 
 fn read_load(r: &mut Reader<'_>) -> Result<Option<Load>> {
@@ -103,7 +118,7 @@ impl Cpu {
         }
         // CAUSE.BT is only set alongside the branch-delay exception bit.
         let cause = self.cop0[CAUSE];
-        if self.gpr[0] != 0
+        if self.registers.gpr[0] != 0
             || self.cop0[15] != 2
             || [0, 1, 2, 4, 10].iter().any(|&i| self.cop0[i] != 0)
             || self.cop0[7] & !0xff80_003f != 0
@@ -231,15 +246,18 @@ mod tests {
             ..Cpu::default()
         };
         cpu.cop0[SR] |= 1 << 30;
-        cpu.gpr[1] = 17;
-        cpu.gpr[2] = 3;
-        cpu.gte.write_data(30, 1);
+        cpu.registers.gpr[1] = 17;
+        cpu.registers.gpr[2] = 3;
+        cpu.registers.gte.write_data(30, 1);
         let mut ram = Ram([0x0022_001a, 0x4a00_0016, 0x0020_0008, 0x4803_f800]); // div; ncdt; jr; mfc2
         for _ in 0..3 {
             cpu.step(&mut ram);
         }
         let mut restored: Cpu = decode(&save(&cpu)).unwrap();
-        assert_eq!((restored.lo, restored.hi), (5, 2));
+        assert_eq!(
+            (restored.registers.gpr[LO], restored.registers.gpr[HI]),
+            (5, 2)
+        );
         assert!(restored.muldiv_done > restored.cycles && restored.gte_done > restored.cycles);
         for _ in 0..2 {
             cpu.step(&mut ram);

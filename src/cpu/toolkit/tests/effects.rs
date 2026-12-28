@@ -18,8 +18,8 @@ fn branches_use_live_operands_before_load_writeback() {
                     load,
                     ..Cpu::default()
                 };
-                cpu.gpr[1] = 1;
-                cpu.gpr[2] = u32::from(equal);
+                cpu.registers.gpr[1] = 1;
+                cpu.registers.gpr[2] = u32::from(equal);
                 cpu.overlap.fill(3);
                 let base = cpu.next;
                 let cpu = step(cpu, word);
@@ -45,7 +45,7 @@ fn blez_and_bgtz_ignore_rt_and_preserve_the_decision_on_a_slot_fault() {
                 load: Some(pending(1)),
                 ..Cpu::default()
             };
-            cpu.gpr[1] = value as u32;
+            cpu.registers.gpr[1] = value as u32;
             cpu.overlap[31] = 3;
             cpu.cop0[SR] |= 0x39;
             let slot = step(cpu, word);
@@ -91,8 +91,8 @@ fn memory_latches_address_and_data_before_load_writeback() {
                     load,
                     ..Cpu::default()
                 };
-                cpu.gpr[1] = address + 4;
-                cpu.gpr[2] = !address;
+                cpu.registers.gpr[1] = address + 4;
+                cpu.registers.gpr[2] = !address;
                 cpu.overlap.fill(3);
                 cpu.set_dma_cycle_steal(7);
                 let mut bus = Probe::new(word);

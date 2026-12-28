@@ -1,6 +1,7 @@
 //! Stock PSX DMA, ported from Mednafen / Beetle PSX `mednafen/psx/dma.c`
 //! (libretro/beetle-psx-libretro 0e58788ab10521f18a96c5b0a956589044a7c6c1,
-//! GPL-2.0-or-later). No patch-memory lanes, PGXP or dynarec hooks.
+//! GPL-2.0-or-later). No patch-memory lanes or PGXP hooks. With
+//! loose timing transfers run ahead.
 //!
 //! The machine advances the GPU and MDEC first, then calls [`Dma::advance`]
 //! at each DMA event and immediately before DMA register writes. After each
@@ -16,6 +17,9 @@ const BASE: u32 = 0x1f80_1080;
 const EVENT_CLOCKS: u32 = 128;
 // Beetle allows a bounded burst to retire an in-flight block at a CHCR rewrite.
 const DRAIN_CLOCKS: u32 = 128 * 16;
+/// How far loose timing may run ahead of the clock, in the bus's time and in
+/// the GPU's. A list must not get far ahead of a program that changes it.
+const AHEAD: u32 = 4096;
 const IRQ_MASK: u32 = 0x00ff_803f;
 const OTC_MASK: u32 = 0x5100_0000;
 const CHANNEL_MASK: u32 = 0x7177_0703;
@@ -53,8 +57,21 @@ pub trait DmaBus {
     fn mdec_read(&mut self) -> (u32, u32);
     /// Whether the GPU can accept another block or list node.
     fn gpu_can_write(&self) -> bool;
+    /// Whether to move many words at once and account for the time after.
+    fn loose(&self) -> bool {
+        false
+    }
+    /// Clocks until the GPU would be done with what it has.
+    fn gpu_busy_clocks(&self) -> u32 {
+        0
+    }
     /// Submit GP0 data with its original 24-bit source address.
     fn gpu_write(&mut self, address: u32, value: u32);
+    /// Submit up to `count` consecutive words from RAM at once, with loose
+    /// timing. Returns how many that was.
+    fn gpu_write_run(&mut self, _address: u32, _count: u32) -> u32 {
+        0
+    }
     /// Read GPU transfer data.
     fn gpu_read(&mut self) -> u32;
     /// Consume a word from the CD data FIFO.
@@ -223,6 +240,53 @@ impl Dma {
             && !bus.gpu_can_write()
     }
 
+    /// With loose timing, clocks since the last service until a transfer can
+    /// go on by itself. `elapsed` of them have passed.
+    ///
+    /// While the picture decoder is `decoding`, its own transfers always do.
+    /// Then only the interrupt at the end of one counts.
+    pub(crate) fn quiet_clocks(&self, elapsed: u32, decoding: bool, bus: &impl DmaBus) -> u32 {
+        let mut quiet = u32::MAX;
+        let mut pending = self.scheduled;
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let channel = &self.channels[index];
+            let t = &channel.transfer;
+            if channel.kick || channel.drain.is_some() {
+                return 0;
+            }
+            if decoding && matches!(index, MDEC_IN | MDEC_OUT) {
+                if t.busy() && self.interrupts_after(index) {
+                    quiet = quiet.min(t.decoding_clocks());
+                }
+                continue;
+            }
+            let mut wait = 1 + t.clocks.unsigned_abs() as u32;
+            if index == GPU && t.remaining == 0 && t.control & FROM_RAM != 0 && !t.list_done() {
+                wait = wait.max(elapsed + bus.gpu_busy_clocks());
+            }
+            if t.busy() && t.remaining == 0 && !t.list_done() {
+                let enabled = self.control & (8 << (4 * index)) != 0;
+                // Only a register or another device can change this.
+                if !enabled || !t.ready(index, bus) {
+                    continue;
+                }
+            }
+            quiet = quiet.min(wait);
+        }
+        if quiet == u32::MAX {
+            return quiet;
+        }
+        // Services stay on their grid.
+        let first = self.next_event_in();
+        first + quiet.saturating_sub(first).next_multiple_of(EVENT_CLOCKS) - elapsed
+    }
+
+    fn interrupts_after(&self, index: usize) -> bool {
+        self.irq_control & MASTER_IRQ != 0 && self.irq_control & (1 << (16 + index)) != 0
+    }
+
     pub(crate) fn idle(&self) -> bool {
         self.scheduled == 0
             || self
@@ -248,18 +312,30 @@ impl Dma {
         if self.scheduled == 0 {
             return false;
         }
+        // Loosely timed transfers have moved their words before the CPU waits.
+        if bus.loose()
+            && (0..)
+                .zip(&self.channels)
+                .any(|(index, c)| c.transfer.owes_halt(index))
+        {
+            return true;
+        }
         let gpu = &self.channels[GPU].transfer;
         self.channels
             .iter()
             .any(|c| c.transfer.control & (START | 0x700) == START && c.transfer.remaining != 0)
             || (gpu.control & (START | 0x701) == START | BLOCK | FROM_RAM
-                && (gpu.remaining != 0 || (self.control & 0x800 != 0 && bus.gpu_can_write())))
+                && (gpu.remaining != 0
+                    || (self.control & 0x800 != 0
+                        && bus.gpu_can_write()
+                        // Commands that would fill the FIFO have left it.
+                        && !(bus.loose() && bus.gpu_busy_clocks() >= AHEAD))))
     }
 
     /// Additional CPU read cycles while a GPU read block can run.
     pub fn cycle_steal(&self, bus: &impl DmaBus) -> u32 {
         let gpu = &self.channels[GPU].transfer;
-        if gpu.control & (START | 0x700) == START | BLOCK
+        if gpu.control & (START | 0x701) == START | BLOCK
             && self.control & 0x800 != 0
             && !self.cpu_halted(bus)
             && gpu.ready(GPU, bus)
@@ -311,6 +387,51 @@ impl Transfer {
         self.control & START != 0 || self.remaining != 0
     }
 
+    /// A list whose last node was sent, if its end is still to be signalled.
+    fn list_done(&self) -> bool {
+        self.control & (START | LIST) == START | LIST && self.remaining == 0 && self.base == ADDRESS
+    }
+
+    /// The least that the picture decoder takes for the rest of this. Only an
+    /// input that is mostly padding could end sooner.
+    fn decoding_clocks(&self) -> u32 {
+        // What both of its buffers can hold is there already.
+        const READY: u32 = 32 + BLOCK_WORDS;
+        // Of the largest pixels.
+        const BLOCK_WORDS: u32 = 48;
+        const BLOCK_CLOCKS: u32 = 512;
+        let (size, blocks) = (self.block & 0xffff, self.block >> 16);
+        let later = if self.control & BLOCK != 0 {
+            size * blocks
+        } else {
+            0
+        };
+        let words = later + u32::from(self.remaining);
+        words.saturating_sub(READY) / BLOCK_WORDS * BLOCK_CLOCKS
+    }
+
+    /// Whether this kept the bus from the CPU for clocks that have yet to pass.
+    fn owes_halt(&self, index: usize) -> bool {
+        self.clocks < 0
+            && (self.control & 0x700 == 0
+                || (index == GPU && self.control & 0x701 == BLOCK | FROM_RAM))
+    }
+
+    /// Whether loose timing goes on with this transfer.
+    fn runs_ahead(&self, index: usize, bus: &impl DmaBus) -> bool {
+        match index {
+            // The decoder sets the pace.
+            MDEC_IN | MDEC_OUT => self.clocks > 0,
+            _ if self.list_done() => self.clocks > 0,
+            // Nothing waits for these, so they must not end long before time.
+            CD | SPU if self.control & 0x700 != 0 => self.remaining != 0 || self.clocks > 0,
+            _ => {
+                self.clocks > -i64::from(AHEAD)
+                    && (self.remaining != 0 || index != GPU || bus.gpu_busy_clocks() < AHEAD)
+            }
+        }
+    }
+
     fn ready(&self, index: usize, bus: &impl DmaBus) -> bool {
         match index {
             MDEC_IN => bus.mdec_can_write(),
@@ -325,9 +446,21 @@ impl Transfer {
     fn run(&mut self, index: usize, enabled: bool, clocks: u32, bus: &mut impl DmaBus) -> Outcome {
         self.clocks += i64::from(clocks);
         let mut outcome = Outcome::Pending;
-        while self.clocks > 0 && self.busy() {
+        let loose = bus.loose();
+        while self.busy()
+            && if loose {
+                self.runs_ahead(index, bus)
+            } else {
+                self.clocks > 0
+            }
+        {
             // Request lines gate a whole packet, not each payload word.
             let reload = self.remaining == 0;
+            // The end is due once the time for the words has passed.
+            if loose && enabled && self.list_done() {
+                outcome = Outcome::Complete;
+                break;
+            }
             if reload && (!enabled || !self.ready(index, bus)) {
                 break;
             }
@@ -360,7 +493,7 @@ impl Transfer {
                 self.remaining = (word >> 24) as u16;
                 self.base = word & ADDRESS;
                 self.clocks -= if self.remaining == 0 { 10 } else { 15 };
-            } else {
+            } else if !(loose && index == GPU && self.send_run(bus)) {
                 self.payload(index, bus);
             }
             if self.control & CHOP != 0 {
@@ -368,7 +501,11 @@ impl Transfer {
                 self.block = (self.block & 0xffff_0000) | u32::from(self.remaining);
             }
             // Signal completion even if the last word exhausted the budget.
-            if self.remaining == 0 && self.control & START != 0 && self.at_end() {
+            if self.remaining == 0
+                && self.control & START != 0
+                && !(loose && self.list_done())
+                && self.at_end()
+            {
                 outcome = Outcome::Complete;
                 break;
             }
@@ -390,6 +527,20 @@ impl Transfer {
         } else {
             true
         }
+    }
+
+    // Move many words from RAM to the GPU, if possible.
+    fn send_run(&mut self, bus: &mut impl DmaBus) -> bool {
+        if self.control & (FROM_RAM | CHOP | 2) != FROM_RAM {
+            return false;
+        }
+        let sent = bus.gpu_write_run(self.cursor & RAM_MASK & !3, self.remaining.into());
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaGpuWords, sent.into());
+        self.clocks -= i64::from(sent);
+        self.cursor = (self.cursor + 4 * sent) & ADDRESS;
+        self.remaining -= sent as u16;
+        sent != 0
     }
 
     fn payload(&mut self, index: usize, bus: &mut impl DmaBus) {

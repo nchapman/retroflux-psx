@@ -4,6 +4,7 @@
 pub const BIOS_NAME: &str = "scph5501.bin";
 
 mod state;
+use retroflux_recompiler::CodeMap;
 pub(crate) use state::MemoryState;
 const BIOS_LEN: usize = 512 * 1024;
 const BIOS_DIGEST: &str = "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805";
@@ -15,6 +16,8 @@ pub struct Memory {
     ram: Box<[u8; RAM_LEN]>,
     scratch: [u8; 1024],
     control: [u32; 8],
+    // Present while the CPU recompiles, so that it learns of new code.
+    code: Option<Box<CodeMap>>,
 }
 
 impl Memory {
@@ -48,7 +51,27 @@ impl Memory {
             ram: vec![0; RAM_LEN].into_boxed_slice().try_into().unwrap(),
             scratch: [0; 1024],
             control: [0; 8],
+            code: None,
         }
+    }
+
+    /// Start or stop following writes to compiled code.
+    pub(crate) fn follow_code(&mut self, on: bool) {
+        self.code = on.then(|| Box::new(CodeMap::new(RAM_LEN)));
+    }
+
+    pub(crate) fn code_map(&mut self) -> Option<&mut CodeMap> {
+        self.code.as_deref_mut()
+    }
+
+    /// RAM, the scratchpad and what is compiled, all at once.
+    #[inline(always)]
+    pub(crate) fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+        (
+            self.ram.as_mut_slice(),
+            &mut self.scratch,
+            self.code.as_deref_mut(),
+        )
     }
 
     /// Exposed system RAM, without its bus mirrors.
@@ -67,7 +90,8 @@ impl Memory {
             .map(u32::from_le_bytes)
     }
 
-    /// Writable mapping of the same RAM accessed by the CPU and DMA.
+    /// The same RAM that the CPU and DMA access. Compiled code does not notice.
+    #[cfg(test)]
     pub fn ram_mut(&mut self) -> &mut [u8] {
         self.ram.as_mut_slice()
     }
@@ -123,7 +147,10 @@ impl Memory {
             0..=0x007f_ffff => {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::BusRamWrites, 1);
-                store(self.ram.as_mut_slice(), address, width, value)
+                store(self.ram.as_mut_slice(), address, width, value);
+                if let Some(map) = &mut self.code {
+                    map.wrote(address & (RAM_LEN as u32 - 1));
+                }
             }
             0x1f80_0000..=0x1f80_03ff => {
                 #[cfg(feature = "profile")]

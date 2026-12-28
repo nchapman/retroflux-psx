@@ -124,6 +124,15 @@ impl Timer {
         }
     }
 
+    fn ticks_to_match(&self) -> u32 {
+        let end = if self.mode & (RESET_AT_TARGET | TARGET_IRQ) != 0 && self.count < self.target {
+            self.target
+        } else {
+            WRAP
+        };
+        end - self.count
+    }
+
     fn deadline(&self, index: usize) -> Option<u32> {
         if self.mode & (TARGET_IRQ | OVERFLOW_IRQ) == 0 {
             return None;
@@ -137,12 +146,7 @@ impl Timer {
         {
             return None;
         }
-        let end = if self.mode & (RESET_AT_TARGET | TARGET_IRQ) != 0 && self.count < self.target {
-            self.target
-        } else {
-            WRAP
-        };
-        let ticks = end - self.count;
+        let ticks = self.ticks_to_match();
         Some(if index == 2 && self.mode & DIVIDE_BY_8 != 0 {
             ticks * 8 - self.phase
         } else {
@@ -162,6 +166,13 @@ pub struct Timers {
 impl Timers {
     pub(crate) fn scanline_count(&self) -> Option<u32> {
         self.counts_scanlines().then_some(self.channels[1].count)
+    }
+
+    /// Whether the end of a scan line does more than count, and so has to
+    /// arrive on time.
+    pub(crate) fn follows_lines(&self) -> bool {
+        self.counts_scanlines() && self.channels[1].mode & (TARGET_IRQ | OVERFLOW_IRQ) != 0
+            || self.channels[0].mode & (GPU_CLOCK | 1) != 0
     }
 
     pub(crate) fn counts_scanlines(&self) -> bool {
@@ -191,6 +202,22 @@ impl Timers {
             .fold(u32::MAX, u32::min)
     }
 
+    /// Clocks in which a counter of dots cannot reach its interrupt yet. Exact
+    /// timing has no use for this: it delivers dots after each instruction.
+    pub(crate) fn dot_deadline(&self) -> u32 {
+        // The widest picture has a dot every 2.5 clocks.
+        const FASTEST: u32 = 2;
+        let timer = &self.channels[0];
+        if self.dot_clock_active()
+            && timer.mode & (TARGET_IRQ | OVERFLOW_IRQ) != 0
+            && timer.gate == Gate::Running
+        {
+            timer.ticks_to_match() * FASTEST
+        } else {
+            u32::MAX
+        }
+    }
+
     // Even with IRQs disabled an overflow and target match must not
     // be combined across a wrap when coalescing service intervals.
     pub(crate) fn quiet_limit(&self) -> u32 {
@@ -199,6 +226,28 @@ impl Timers {
             .map(|t| WRAP - t.count)
             .min()
             .unwrap_or(WRAP)
+    }
+
+    /// The same for loose timing, in clocks that cannot pass a wrap by more
+    /// than one tick. Exact timing would stop more often than it has to.
+    pub(crate) fn loose_limit(&self) -> u32 {
+        // Every scan line is longer than this.
+        const LINE: u32 = 2000;
+        let clocks = |(index, timer): (usize, &Timer)| {
+            let ticks = WRAP - timer.count;
+            match index {
+                _ if timer.gate != Gate::Running => u32::MAX,
+                1 if timer.mode & GPU_CLOCK != 0 => ticks * LINE,
+                2 if timer.mode & 1 != 0 => u32::MAX,
+                2 if timer.mode & DIVIDE_BY_8 != 0 => ticks * 8 - timer.phase,
+                _ => ticks,
+            }
+        };
+        self.channels
+            .iter()
+            .enumerate()
+            .map(clocks)
+            .fold(u32::MAX, u32::min)
     }
 
     /// Drain pulses as I_STAT bits 4..=6. OR into the interrupt latch before acknowledgement.
@@ -233,10 +282,10 @@ impl Timers {
         self.hretrace = active;
     }
 
-    /// Supply one horizontal retrace tick to timer 1.
-    pub fn clock_hretrace(&mut self) {
-        if self.channels[1].mode & GPU_CLOCK != 0 {
-            self.channels[1].clock(1, 1);
+    /// Supply horizontal retraces to timer 1.
+    pub fn clock_hretrace(&mut self, count: u32) {
+        if count != 0 && self.channels[1].mode & GPU_CLOCK != 0 {
+            self.channels[1].clock(1, count);
         }
     }
 
@@ -446,13 +495,13 @@ mod tests {
         t.advance(50);
         t.add_dot_clocks(17);
         t.set_hretrace(true);
-        t.clock_hretrace();
+        t.clock_hretrace(1);
         assert_eq!(t.read(T0), 17);
         assert_eq!(t.read(T1), 1);
         t.set_hretrace(false);
         assert_eq!(t.read(T0), 0);
         t.set_vblank(true);
-        t.clock_hretrace();
+        t.clock_hretrace(1);
         assert_eq!(t.read(T1), 1);
     }
 

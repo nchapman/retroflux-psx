@@ -7,7 +7,7 @@ mod discs;
 mod link;
 mod state;
 use crate::bus::{Interrupts, Memory, mask};
-use crate::cpu::{Bus, Cpu};
+use crate::cpu::{Bus, Compiled, Cpu, Recompiler};
 use crate::dma::Dma;
 use crate::frontio::{FrontIo, Socket2};
 use crate::gpu::{Geometry, Settings};
@@ -17,11 +17,18 @@ use crate::media::DiscImage;
 use crate::precision::{Move, Tag, Tracker};
 use crate::timers::Timers;
 use devices::Devices;
+use retroflux_recompiler::CodeMap;
+use std::borrow::Cow;
 use std::io;
+
+/// The longest that loose timing goes on beside the picture decoder.
+const DECODER_WINDOW: u32 = 2048;
 
 /// All mutable console state belongs to one instance.
 pub struct System {
     cpu: Cpu,
+    // Derived from RAM. Never part of a state.
+    recompiler: Option<Recompiler>,
     bus: SystemBus,
     // Only standalone run_frame callers retain audio for later inspection.
     // The SDK borrows the SPU batch directly and never allocates this buffer.
@@ -60,6 +67,7 @@ impl System {
         timers.set_vblank(true);
         Self {
             cpu: Cpu::default(),
+            recompiler: None,
             bus: SystemBus {
                 devices: Devices::new(memory),
                 interrupts: Interrupts::default(),
@@ -100,6 +108,38 @@ impl System {
         Ok(system)
     }
 
+    /// Run the CPU as generated code, where the host allows it. That is much
+    /// faster. Returns whether it is on. Geometry correction needs the
+    /// interpreter and turns it off.
+    pub fn recompile(&mut self, on: bool) -> bool {
+        if self.recompiler.is_some() {
+            let memory = &self.bus.devices.memory;
+            self.cpu.recall_cache(|address| memory.read(address, 4));
+        }
+        self.recompiler = (on && !self.follows_vertices())
+            .then(Recompiler::new)
+            .flatten();
+        let on = self.recompiler.is_some();
+        self.bus.devices.memory.follow_code(on);
+        self.bus.devices.gpu.set_loose(on);
+        self.cpu.note_cache();
+        on
+    }
+
+    pub(crate) fn follows_vertices(&self) -> bool {
+        self.bus.devices.tracker.is_some()
+    }
+
+    // Guest memory was replaced behind the recompiler's back.
+    fn restart_recompiler(&mut self) {
+        if let (Some(recompiler), Some(map)) =
+            (&mut self.recompiler, self.bus.devices.memory.code_map())
+        {
+            recompiler.clear(map);
+            self.cpu.note_cache();
+        }
+    }
+
     /// Reset guest hardware without replacing media, RAM mappings or card bytes.
     pub fn reset(&mut self) {
         self.cpu = Cpu::default();
@@ -121,6 +161,7 @@ impl System {
         bus.timers.set_vblank(true);
         bus.dma = Default::default();
         bus.dma_elapsed = 0;
+        self.restart_recompiler();
     }
 
     #[cfg(feature = "diagnostics")]
@@ -140,17 +181,25 @@ impl System {
     pub fn card(&self) -> &[u8] {
         self.bus.serial.card()
     }
+    /// How often a program has written to a card.
+    pub(crate) fn card_changes(&self) -> u64 {
+        self.bus.serial.card_changes()
+    }
     /// Import a host card before the next serial transfer.
     pub fn card_mut(&mut self) -> &mut [u8] {
         self.bus.serial.card_mut()
     }
     /// Last completed display and its dimensions.
-    pub fn frame(&self) -> (&[u32], usize, usize) {
+    pub fn frame(&self) -> (Cow<'_, [u32]>, usize, usize) {
         self.bus.devices.gpu.frame()
     }
     /// Draw an additional, enhanced picture. The console itself, including
-    /// its RAM and save states, does not change.
+    /// its RAM and save states, does not change. But generated code does not
+    /// follow vertices, so correcting geometry turns the recompiler off.
     pub(crate) fn enhance(&mut self, settings: Settings) {
+        if settings.geometry != Geometry::Console && self.recompiler.is_some() {
+            self.recompile(false);
+        }
         let devices = &mut self.bus.devices;
         devices.tracker = (settings.geometry != Geometry::Console).then(Tracker::default);
         devices.gpu.enhance_picture(settings);
@@ -265,9 +314,17 @@ impl System {
             result: Ok(()),
         };
         if port.bus.dma.cpu_halted(&port.bus.devices) {
-            let until_event = port.bus.next_event();
+            let until_event = if port.bus.devices.gpu.loose() {
+                port.bus.cpu_window()
+            } else {
+                port.bus.next_event()
+            };
             port.scheduled = until_event;
-            self.cpu.halt_fetch(&mut port, until_event);
+            if self.recompiler.is_some() {
+                self.cpu.stall(until_event);
+            } else {
+                self.cpu.halt_fetch(&mut port, until_event);
+            }
             #[cfg(feature = "profile")]
             crate::profile::add(
                 crate::profile::Counter::SystemDmaHaltCycles,
@@ -279,7 +336,12 @@ impl System {
             self.cpu.set_irq(port.bus.interrupts.pending());
             // Writes and consuming reads can change the next deadline or IRQ level.
             // Only the poll proof may cross an unchanged CD bank selection.
-            if batch && !port.bus.timers.dot_clock_active() {
+            // Generated code writes past a watch.
+            #[cfg(feature = "diagnostics")]
+            let batch = batch && (self.recompiler.is_none() || port.bus.devices.watch.is_none());
+            // Dots arrive at the end of a window, which only loose timing allows.
+            let loose = port.bus.devices.gpu.loose();
+            if batch && (loose || !port.bus.timers.dot_clock_active()) {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemBatches, 1);
                 port.scheduled = port.bus.cpu_window();
@@ -289,17 +351,20 @@ impl System {
                     u64::from(port.scheduled),
                 );
                 let deadline = before + u64::from(port.scheduled);
-                if port.scheduled >= 64 {
-                    let window = crate::cpu::PollWindow {
-                        scanlines: port.bus.timers.counts_scanlines(),
-                        gpu_status: port.bus.devices.gpu.status_stable_until_event(),
-                        cd_bank: port.bus.devices.cd.peek(0) & 3,
-                    };
-                    self.cpu
-                        .seek_poll(&mut port, deadline, window, |p| p.accessed);
-                }
-                while self.cpu.cycles() < deadline && !port.accessed {
-                    self.cpu.run_chunk(&mut port, deadline);
+                if let Some(recompiler) = &mut self.recompiler {
+                    if port.scheduled >= 256 {
+                        let window = port.poll_window();
+                        self.cpu.seek_drive_poll(&mut port, deadline, window);
+                    }
+                    recompiler.run(&mut self.cpu, &mut port, deadline);
+                } else {
+                    if port.scheduled >= 64 {
+                        let window = port.poll_window();
+                        self.cpu.seek_poll(&mut port, deadline, window);
+                    }
+                    while self.cpu.cycles() < deadline && !port.accessed {
+                        self.cpu.run_chunk(&mut port, deadline);
+                    }
                 }
                 #[cfg(feature = "profile")]
                 {
@@ -314,7 +379,11 @@ impl System {
             } else {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::SystemSingleSteps, 1);
-                self.cpu.step(&mut port);
+                if self.recompiler.is_some() {
+                    self.cpu.step_by_lines(&mut port);
+                } else {
+                    self.cpu.step(&mut port);
+                }
             }
         }
         port.result?;
@@ -352,6 +421,9 @@ impl SystemBus {
     // and carry handling on a single large increment is order-sensitive.
     fn cpu_window(&self) -> u32 {
         let d = &self.devices;
+        if d.gpu.loose() {
+            return self.loose_window();
+        }
         let quiet = d.gpu.quiet_clocks();
         if quiet >= 128 && (self.dma.idle() || self.dma.waiting_for_gpu(d)) && d.mdec.is_blocked() {
             // Preserve real timer edges, not the periodic service cap. With
@@ -374,6 +446,45 @@ impl SystemBus {
             }
         }
         self.next_event()
+    }
+
+    // Generated code is slow to enter and leave, so only stop it for what a
+    // program could notice. Drawing and transfers have run ahead already.
+    fn loose_window(&self) -> u32 {
+        let d = &self.devices;
+        let decoding = self.decodes_loosely();
+        let window = if !decoding {
+            self.dma.quiet_clocks(self.dma_elapsed, false, d)
+        } else if self.dma.cpu_halted(d) {
+            // The CPU goes on as soon as the transfer lets it.
+            0
+        } else {
+            self.dma
+                .quiet_clocks(self.dma_elapsed, true, d)
+                .min(DECODER_WINDOW)
+        };
+        let window = window
+            .min(self.timers.irq_deadline())
+            .min(self.timers.dot_deadline())
+            // A counter must not wrap and reach its target in one step.
+            .min(self.timers.loose_limit() - 1)
+            .min(self.serial_deadline())
+            .min(if self.timers.follows_lines() {
+                d.gpu.scan_deadline()
+            } else {
+                d.gpu.picture_deadline()
+            })
+            .min(d.cd.next_event().unwrap_or(u32::MAX))
+            .min(if d.spu.irq_enabled() {
+                d.spu.cycles_until_sample()
+            } else {
+                u32::MAX
+            });
+        if window == 0 {
+            self.next_event()
+        } else {
+            window
+        }
     }
 
     fn next_event(&self) -> u32 {
@@ -419,7 +530,12 @@ impl SystemBus {
         let dots = self.devices.gpu.dot_clocks();
         let blank = self.devices.gpu.hblank();
         let mut gpu_step = step;
-        if self.dma_elapsed + step > self.dma.next_event_in() {
+        let decodes = self.decodes_loosely();
+        if decodes {
+            self.devices.gpu.advance(u64::from(step));
+            gpu_step = 0;
+            self.run_decoder(step);
+        } else if self.dma_elapsed + step > self.dma.next_event_in() {
             // Even stalled DMA services GPU credits. Only the last service
             // matters while the FIFO cannot progress; retain its exact phase.
             #[cfg(feature = "profile")]
@@ -435,20 +551,26 @@ impl SystemBus {
         d.gpu.advance(u64::from(gpu_step));
         self.timers
             .add_dot_clocks((d.gpu.dot_clocks() - dots) as u32);
-        if blank != d.gpu.hblank() {
-            self.timers.set_hretrace(!blank);
-            if !blank {
-                self.timers.clock_hretrace();
-            } else {
-                self.timers.set_vblank(d.gpu.vblank());
-                self.interrupts.set(1, d.gpu.vblank());
-            }
+        let retraces = d.gpu.take_retraces();
+        // With loose timing, whole lines may have passed.
+        if blank != d.gpu.hblank() || retraces != 0 {
+            self.timers.set_hretrace(d.gpu.hblank());
+            self.timers.clock_hretrace(retraces);
+            self.timers.set_vblank(d.gpu.vblank());
+            self.interrupts.set(1, d.gpu.vblank());
         }
+        // On the same clock the drive comes first. But a new sector must find
+        // that the last one has been played, and with loose timing many samples
+        // can be due before it.
+        let before = if d.gpu.loose() { step - 1 } else { 0 };
+        d.spu.advance_with_cd(before, || d.cd.audio_sample());
         if let Some(disc) = self.discs.get_mut(usize::from(self.selected)) {
             d.cd.advance_step(step, disc)?;
         }
-        d.spu.advance_with_cd(step, || d.cd.audio_sample());
-        d.mdec.advance(step);
+        d.spu.advance_with_cd(step - before, || d.cd.audio_sample());
+        if !decodes {
+            d.mdec.advance(step);
+        }
         self.dma_elapsed += gpu_step;
         if self.dma_elapsed == self.dma.next_event_in() {
             self.service_dma();
@@ -457,6 +579,22 @@ impl SystemBus {
         self.link.advance(step);
         self.sample_lines();
         Ok(())
+    }
+
+    fn decodes_loosely(&self) -> bool {
+        self.devices.gpu.loose() && !self.devices.mdec.is_blocked()
+    }
+
+    // The decoder and its transfers wait for each other every few words, but
+    // nothing else has to stop for that.
+    fn run_decoder(&mut self, mut clocks: u32) {
+        self.service_dma();
+        while clocks != 0 {
+            let step = clocks.min(self.dma.next_event_in());
+            clocks -= step;
+            self.devices.mdec.advance(step);
+            self.dma.advance(step, &mut self.devices);
+        }
     }
 
     fn service_dma(&mut self) {
@@ -479,9 +617,36 @@ struct CpuPort<'a, const TRACKED: bool> {
     result: io::Result<()>,
 }
 
+impl<const TRACKED: bool> CpuPort<'_, TRACKED> {
+    fn poll_window(&self) -> crate::cpu::PollWindow {
+        let devices = &self.bus.devices;
+        crate::cpu::PollWindow {
+            scanlines: self.bus.timers.counts_scanlines(),
+            gpu_status: devices.gpu.status_stable_until_event(),
+            cd_bank: devices.cd.peek(0) & 3,
+            loose: devices.gpu.loose(),
+        }
+    }
+
+    /// Whether loose timing allows to leave the devices where they are.
+    fn is_passive(&self, cycle: u64) -> bool {
+        self.bus.devices.gpu.loose()
+            && !self.accessed
+            && self.result.is_ok()
+            && cycle - self.now < u64::from(self.scheduled)
+    }
+}
+
 impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
     fn accessed(&self) -> bool {
         self.accessed
+    }
+}
+
+impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
+    #[inline(always)]
+    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+        self.bus.devices.memory.parts()
     }
 }
 
@@ -531,12 +696,26 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
                     }
                     return self.bus.interrupts.read(address) & mask(width);
                 }
-                0x1f80_1080..=0x1f80_10ff => return self.bus.dma.read(address) & mask(width),
-                0x1f80_1814..=0x1f80_1817 if self.bus.devices.gpu.status_stable_until_event() => {
+                // The picture decoder keeps its transfers going in between.
+                0x1f80_1080..=0x1f80_10ff if !self.bus.decodes_loosely() => {
+                    return self.bus.dma.read(address) & mask(width);
+                }
+                0x1f80_1814..=0x1f80_1817
+                    if self.bus.devices.gpu.status_stable_until_event()
+                        && elapsed < self.bus.devices.gpu.scan_deadline() =>
+                {
                     return self.bus.devices.gpu.read(address) & mask(width);
                 }
+                // Whether the drive has answered. Only its own events, which
+                // end the window, change that.
+                0x1f80_1800 | 0x1f80_1803 if self.is_passive(cycle) => {
+                    return self.bus.read(address, width);
+                }
                 // Timer reads include an additional cycle before the sample.
-                0x1f80_1110..=0x1f80_1113 if elapsed + 1 < self.scheduled => {
+                0x1f80_1110..=0x1f80_1113
+                    if elapsed + 1 < self.scheduled
+                        && elapsed + 1 < self.bus.devices.gpu.scan_deadline() =>
+                {
                     if let Some(count) = self.bus.timers.scanline_count() {
                         return (count >> (8 * (address & 3))) & mask(width);
                     }
@@ -546,6 +725,17 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         }
         self.synchronize(cycle);
         self.read(address, width)
+    }
+
+    // Which bank of the drive's registers to look at changes nothing else.
+    // Programs select one before each look while they wait for an answer.
+    #[inline]
+    fn write_quietly(&mut self, cycle: u64, address: u32, value: u32) -> bool {
+        let quiet = address == 0x1f80_1800 && self.is_passive(cycle);
+        if quiet {
+            self.bus.devices.cd.write(address, value as u8);
+        }
+        quiet
     }
 
     #[inline(never)]
@@ -600,6 +790,16 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         if self.accessed
             && self.scheduled != 0
             && matches!(address, 0x1f80_1080..=0x1f80_10ff | 0x1f80_1814..=0x1f80_1817)
+        {
+            self.accessed = false;
+            return self.bus.read(address, width);
+        }
+        // Reading a counter changes no deadline. With loose timing the clock
+        // that TIMER_Read adds is not worth stopping for.
+        if self.accessed
+            && self.scheduled != 0
+            && (0x1f80_1100..=0x1f80_113f).contains(&address)
+            && self.bus.devices.gpu.loose()
         {
             self.accessed = false;
             return self.bus.read(address, width);
@@ -677,6 +877,335 @@ impl SystemBus {
 mod tests {
     use super::*;
     use crate::bus::BIOS_NAME;
+    use retroflux_state::{Reader, State, Writer};
+
+    #[test]
+    fn a_loose_window_spans_lines_that_a_timer_counts() {
+        const LINES: u32 = 0x1f80_1110;
+        let count = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.write(LINES + 4, 4, 0x100);
+            let window = bus.cpu_window();
+            if loose {
+                bus.advance_step(20_000).unwrap();
+            } else {
+                bus.advance(20_000).unwrap();
+            }
+            (window, bus.read(LINES, 4))
+        };
+        let (window, lines) = count(true);
+        assert!(window > 20_000, "stopped after {window}");
+        assert_eq!(lines, count(false).1);
+        assert!(lines > 8);
+    }
+
+    #[test]
+    fn a_loose_window_ends_with_a_line_whose_count_interrupts() {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let bus = &mut machine.bus;
+        bus.devices.gpu.set_loose(true);
+        bus.write(0x1f80_1118, 4, 5);
+        bus.write(0x1f80_1114, 4, 0x110);
+        assert!(bus.cpu_window() <= bus.devices.gpu.scan_deadline());
+    }
+
+    #[test]
+    fn a_loose_window_does_not_shrink_before_a_slow_counter_wraps() {
+        const MODE: u32 = 4;
+        // By scan line, and every eighth clock.
+        for (counter, mode, ticks) in [(0x1f80_1110, 0x100, 3), (0x1f80_1120, 0x200, 200)] {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(true);
+            bus.write(counter + MODE, 4, mode);
+            bus.write(counter, 4, 0x1_0000 - ticks);
+            let (mut windows, mut clocks) = (0, 0);
+            while clocks < 10_000 {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                windows += 1;
+            }
+            assert!(windows < 20, "{windows} windows for {counter:x}");
+            assert!(bus.timers.read(counter) < 0x8000);
+            assert_ne!(bus.timers.read(counter + MODE) & 0x1000, 0);
+        }
+    }
+
+    #[test]
+    fn loose_timing_decodes_a_picture_without_stopping_everything_else() {
+        const OUTPUT: usize = 0x1_0000;
+        let decode = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.advance(1000).unwrap();
+            for i in 0..128 {
+                // One grey block in each word.
+                bus.devices.memory.write(4 * i, 4, 0xfe00_0000 | i);
+            }
+            for (address, value) in [
+                (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+                (0x1f80_1820, 0x3000_0080), // decode 128 words to 8 bits each
+                (0x1f80_10f0, 0x88),
+                (0x1f80_10f4, 1 << 23 | 1 << 17),
+                (0x1f80_1080, 0),
+                (0x1f80_1084, 4 << 16 | 32),
+                (0x1f80_1088, 0x0100_0201),
+                (0x1f80_1090, OUTPUT as u32),
+                (0x1f80_1094, 64 << 16 | 32),
+                (0x1f80_1098, 0x0100_0200),
+            ] {
+                bus.write(address, 4, value);
+            }
+            let (mut clocks, mut windows) = (0, 0);
+            while !bus.dma.irq() {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                windows += 1;
+                assert!(clocks < 1_000_000, "never decoded");
+            }
+            let picture = machine.ram()[OUTPUT..OUTPUT + 0x2000].to_vec();
+            (picture, clocks, windows)
+        };
+        let (exact, loose) = (decode(false), decode(true));
+        assert!(exact.0.contains(&0x80));
+        assert!(loose.0 == exact.0);
+        let late = loose.1.abs_diff(exact.1);
+        assert!(late <= 256, "{late} clocks off, of {}", exact.1);
+        assert!(
+            loose.2 * 8 < exact.2,
+            "{} windows, not {}",
+            loose.2,
+            exact.2
+        );
+    }
+
+    // Decode a picture, and send some words to the sound unit meanwhile.
+    fn decoding_beside_sound(loose: bool, words: u32) -> System {
+        let mut machine = System::from_memory(Memory::with_program(&[]));
+        let bus = &mut machine.bus;
+        bus.devices.gpu.set_loose(loose);
+        bus.advance(1000).unwrap();
+        for i in 0..128 {
+            bus.devices.memory.write(4 * i, 4, 0xfe00_0000 | i);
+        }
+        for (address, value) in [
+            (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+            (0x1f80_1820, 0x3000_0080), // decode 128 words
+            (0x1f80_10f0, 0x8_0088),
+            (0x1f80_10f4, 1 << 23 | 1 << 20),
+            (0x1f80_1080, 0),
+            (0x1f80_1084, 4 << 16 | 32),
+            (0x1f80_1088, 0x0100_0201),
+            (0x1f80_1090, 0x1_0000),
+            (0x1f80_1094, 64 << 16 | 32),
+            (0x1f80_1098, 0x0100_0200),
+            (0x1f80_10c0, 0x2_0000),
+            (0x1f80_10c4, 4 << 16 | words),
+            (0x1f80_10c8, 0x0100_0201),
+        ] {
+            bus.write(address, 4, value);
+        }
+        assert!(!bus.devices.mdec.is_blocked());
+        machine
+    }
+
+    #[test]
+    fn another_transfer_interrupts_in_time_while_a_picture_is_being_decoded() {
+        for words in [1, 8, 16] {
+            let end = |loose: bool| {
+                let mut machine = decoding_beside_sound(loose, words);
+                let bus = &mut machine.bus;
+                let mut clocks = 0;
+                while !bus.dma.irq() {
+                    let window = bus.cpu_window();
+                    bus.advance_step(window).unwrap();
+                    clocks += window;
+                    assert!(clocks < 1_000_000, "never finished");
+                }
+                clocks
+            };
+            let (exact, loose) = (end(false), end(true));
+            // The words of the last block arrive together.
+            let early = 48 * words;
+            assert!(
+                loose <= exact + 128 && loose + early + 128 >= exact,
+                "{loose}, not {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_sees_transfers_go_on_while_a_picture_is_being_decoded() {
+        let mut machine = decoding_beside_sound(true, 1);
+        let bus = &mut machine.bus;
+        let scheduled = bus.cpu_window();
+        let mut port = CpuPort::<false> {
+            bus,
+            now: 0,
+            accessed: false,
+            scheduled: scheduled.max(2000),
+            vertex: None,
+            result: Ok(()),
+        };
+        let left = |port: &mut CpuPort<'_, false>, now| port.read_device(now, 0x1f80_1094, 4) >> 16;
+        let before = left(&mut port, 10);
+        assert!(left(&mut port, 1900) < before, "still {before} blocks");
+    }
+
+    #[test]
+    fn a_transfer_stops_the_cpu_no_longer_because_a_picture_is_being_decoded() {
+        let halted = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&[]));
+            let bus = &mut machine.bus;
+            bus.devices.gpu.set_loose(loose);
+            bus.advance(1000).unwrap();
+            for (address, value) in [
+                (0x1f80_1824, 0xe000_0000), // reset, with both transfers on
+                (0x1f80_1820, 0x3000_0080), // decode 128 words
+                (0x1f80_1820, 0xfe00_0000),
+                (0x1f80_10f0, 0x0800_0000),
+                (0x1f80_10e0, 0x1_0ffc),
+                (0x1f80_10e4, 1024), // clear a list of this many entries
+                (0x1f80_10e8, 0x1100_0002),
+            ] {
+                bus.write(address, 4, value);
+            }
+            assert!(!bus.devices.mdec.is_blocked());
+            let mut clocks = 0;
+            while bus.dma.cpu_halted(&bus.devices) {
+                let window = bus.cpu_window();
+                bus.advance_step(window).unwrap();
+                clocks += window;
+                assert!(clocks < 100_000, "never finished");
+            }
+            clocks
+        };
+        let (exact, loose) = (halted(false), halted(true));
+        assert!(exact > 900, "{exact}");
+        assert!(loose.abs_diff(exact) <= 128, "{loose} clocks, not {exact}");
+    }
+
+    #[test]
+    fn a_loose_program_can_wait_for_the_drive_without_stopping() {
+        let program = [
+            0x3c08_1f80, // lui  t0,0x1f80
+            0x3409_0001, // ori  t1,zero,1
+            0xa100_1800, // sb   zero,0x1800(t0)
+            0xa109_1801, // sb   t1,0x1801(t0)     get status
+            0xa109_1800, // wait: sb t1,0x1800(t0)
+            0x910a_1803, // lbu  t2,0x1803(t0)
+            0x0000_0000, // nop
+            0x314a_0007, // andi t2,t2,7
+            0x1140_fffb, // beq  t2,zero,wait
+            0x0000_0000, // nop
+            0xac0a_0100, // sw   t2,0x100(zero)
+            0xad00_1074, // sw   zero,0x1074(t0)   stop here
+            0x1000_ffff, // b    .
+            0x0000_0000,
+        ];
+        let answer = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&program));
+            machine.bus.discs = std::mem::take(&mut discs::make([1]).bus.discs);
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            let mut runs = 0;
+            while machine.ram()[0x100] == 0 {
+                machine.execute(true).unwrap();
+                runs += 1;
+                assert!(machine.cpu.cycles() < 40_000_000, "no answer");
+            }
+            Some((machine.ram()[0x100], machine.cpu.cycles(), runs))
+        };
+        let exact = answer(false).unwrap();
+        let Some(loose) = answer(true) else { return };
+        assert_eq!(loose.0, exact.0);
+        assert!(loose.1.abs_diff(exact.1) < 1000, "{loose:?}, not {exact:?}");
+        assert!(loose.2 < 40, "stopped {} times", loose.2);
+    }
+
+    // Counts at 0x100 how often it went around, from the instruction cache.
+    fn cached_loop() -> System {
+        let program = [
+            0x3c01_fffe, // lui r1,0xfffe
+            0x3402_0804, // li  r2,0x804
+            0xac22_0130, // sw  r2,0x130(r1) (cache on)
+            0x3c03_8000, // lui r3,0x8000
+            0x3463_1000, // ori r3,r3,0x1000
+            0x0060_0008, // jr  r3
+            0,
+        ];
+        let mut machine = System::from_memory(Memory::with_program(&program));
+        let body = [0x2508_0001, 0xac08_0100] // addiu r8,r8,1; sw r8,0x100(zero)
+            .into_iter()
+            .chain([0x2529_0001; 80])
+            .chain([0x0800_0400, 0]); // j 0x1000
+        for (at, word) in (0x1000..).step_by(4).zip(body) {
+            machine.bus.devices.memory.write(at, 4, word);
+        }
+        machine
+    }
+
+    #[test]
+    fn a_saved_state_keeps_what_the_instruction_cache_holds() {
+        let count = |machine: &System| machine.bus.devices.memory.read(0x100, 4);
+        let mut machine = cached_loop();
+        if !machine.recompile(true) {
+            return;
+        }
+        while count(&machine) < 5 {
+            machine.execute(true).unwrap();
+        }
+        let mut state = vec![0; System::STATE_BYTES];
+        machine.serialize(&mut state).unwrap();
+        let loaded = |recompile| {
+            let mut machine = cached_loop();
+            machine.recompile(recompile);
+            machine.unserialize(&state).unwrap();
+            machine
+        };
+
+        // In the same mode, nothing at all may differ.
+        let go_on = |machine: &mut System| {
+            for _ in 0..20 {
+                machine.execute(true).unwrap();
+            }
+            (machine.cpu.cycles(), machine.cpu.pc(), count(machine))
+        };
+        let mut other = loaded(true);
+        assert_eq!(go_on(&mut machine), go_on(&mut other));
+
+        // Once around takes the interpreter as long as when it had run all
+        // along, whether the state or the mode changed.
+        machine.recompile(false);
+        let mut always = cached_loop();
+        while count(&always) < 5 {
+            always.step().unwrap();
+        }
+        let around = |machine: &mut System| {
+            let at = |machine: &mut System| {
+                let before = count(machine);
+                while count(machine) == before {
+                    machine.step().unwrap();
+                }
+                machine.cpu.cycles()
+            };
+            let start = machine.cpu.cycles();
+            let (first, second) = (at(machine), at(machine));
+            (first - start, second - first)
+        };
+        let (_, usual) = around(&mut always);
+        for mut machine in [loaded(false), machine] {
+            let (first, second) = around(&mut machine);
+            assert!(first <= usual + 2, "{first} cycles, usually {usual}");
+            assert_eq!(second, usual);
+        }
+    }
 
     #[test]
     fn disconnected_link_retains_control_and_shifts_without_a_peer() {
@@ -705,6 +1234,176 @@ mod tests {
             assert_eq!(bus.read(data + 4, 2), 5);
             machine.unserialize(&bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn a_stream_from_the_disc_has_no_gaps() {
+        // Sound in every fourth sector lasts just until the next.
+        let bcd = |n: u8| (n / 10) << 4 | (n % 10);
+        let sectors: Vec<_> = (0..200_u8)
+            .map(|n| {
+                let mut bytes = discs::sector();
+                // The address, which the drive checks. The disc starts at 2 s.
+                bytes[13..15].copy_from_slice(&[bcd(2 + n / 75), bcd(n % 75)]);
+                bytes[16..20].copy_from_slice(&[1, u8::from(n % 4 == 0), 0x64, 1]);
+                for group in bytes[24..2328].as_chunks_mut::<128>().0 {
+                    group[16..].fill(0x11);
+                }
+                bytes
+            })
+            .collect();
+        let play = |loose: bool| {
+            let mut machine = discs::with_sectors([(1, sectors.clone())]);
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            for (register, value) in [(0x80, 0x3fff), (0x82, 0x3fff), (0xb0, 0x7fff)] {
+                machine.bus.write(0x1f80_1d00 + register, 2, value);
+            }
+            machine.bus.write(0x1f80_1db2, 2, 0x7fff);
+            machine.bus.write(0x1f80_1daa, 2, 0xc001);
+            // Choose sound from file 1, channel 1, then read.
+            for (command, arguments) in [(13, &[1, 1][..]), (14, &[0x48]), (0x1b, &[])] {
+                let drive = 0x1f80_1800;
+                machine.bus.write(drive, 1, 0);
+                for &argument in arguments {
+                    machine.bus.write(drive + 2, 1, argument);
+                }
+                machine.bus.write(drive + 1, 1, command);
+                machine.bus.write(drive, 1, 1);
+                for _ in 0..200 {
+                    if machine.bus.read(drive + 3, 1) & 7 != 0 {
+                        break;
+                    }
+                    machine.run_frame(0).unwrap();
+                }
+                assert_eq!(machine.bus.read(drive + 3, 1) & 7, 3);
+                machine.bus.write(drive + 3, 1, 0x1f);
+            }
+            // Listen from the start of the stream.
+            let mut sound: Vec<i16> = Vec::new();
+            for _ in 0..120 {
+                machine.run_frame(0).unwrap();
+                let left = machine.audio().iter().map(|pair| pair[0]);
+                let quiet = sound.is_empty();
+                sound.extend(left.skip_while(|&sample| quiet && sample == 0));
+            }
+            assert!(sound.len() > 40_000);
+            Some(sound.iter().filter(|&&sample| sample == 0).count())
+        };
+        let exact = play(false).unwrap();
+        assert!(exact < 100, "{exact} silent samples");
+        if let Some(loose) = play(true) {
+            assert!(loose < 100, "{loose} silent samples");
+        }
+    }
+
+    #[test]
+    fn a_dot_clock_interrupts_on_time_without_single_steps() {
+        // Dots, back to 0, repeat: at a target, and at the overflow.
+        for (target, mode) in [(1000, 0x158), (0xffff, 0x160)] {
+            check_dot_clock(target, mode);
+        }
+    }
+
+    fn check_dot_clock(target: u32, mode: u32) {
+        // Returns when each interrupt came, and how often the CPU stopped.
+        let run = |loose: bool| {
+            let mut machine = cached_loop();
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            while machine.bus.devices.memory.read(0x100, 4) < 5 {
+                machine.execute(true).unwrap();
+            }
+            let start = machine.cpu.cycles();
+            machine.bus.write(0x1f80_1108, 2, target);
+            machine.bus.write(0x1f80_1104, 2, mode);
+            let mut stops: u64 = 0;
+            let times = [0; 5].map(|_| {
+                while machine.bus.read(0x1f80_1070, 2) & 0x10 == 0 {
+                    machine.execute(true).unwrap();
+                    stops += 1;
+                }
+                machine.bus.write(0x1f80_1070, 2, !0x10);
+                machine.cpu.cycles() - start
+            });
+            Some((times, stops))
+        };
+        let (exact, _) = run(false).unwrap();
+        let Some((loose, stops)) = run(true) else {
+            return;
+        };
+        for (loose, exact) in loose.iter().zip(&exact) {
+            assert!(loose.abs_diff(*exact) < 100, "{loose}, not {exact}");
+        }
+        let clocks = loose[4];
+        assert!(stops * 100 < clocks, "stopped {stops} times in {clocks}");
+    }
+
+    #[test]
+    fn correcting_geometry_turns_the_recompiler_off() {
+        let mut machine = cached_loop();
+        machine.recompile(true);
+        machine.enhance(Settings {
+            geometry: Geometry::Precise,
+            ..Default::default()
+        });
+        assert!(machine.recompiler.is_none());
+        assert!(!machine.gpu().loose());
+        assert!(!machine.recompile(true));
+    }
+
+    #[test]
+    fn a_dot_clock_leaves_no_stale_instructions_behind() {
+        let run = |recompile| {
+            let (dots, a, b) = (0xac45_1104, 0x0060_f809, 0x0080_f809);
+            let program = [
+                0x3c01_fffe, // lui r1,0xfffe
+                0x3402_0804, // li r2,0x804
+                0xac22_0130, // sw r2,0x130(r1) (cache on)
+                0x3c03_8000, // lui r3,0x8000
+                0x3464_2000, // ori r4,r3,0x2000
+                0x3463_1000, // ori r3,r3,0x1000
+                0x3c02_1f80, // lui r2,0x1f80
+                0x3405_0100, // li r5,0x100
+                0x3c06_2508, // lui r6,0x2508
+                0x34c6_0100, // ori r6,r6,0x100 (addiu r8,r8,256)
+                dots,        // the timer counts dots
+                0,
+                a, // jalr r3
+                0,
+                dots & !0x001f_0000, // and no longer
+                0,
+                b, // jalr r4, on the same cache line
+                0,
+                0xac66_0000, // sw r6,0(r3)
+                dots,
+                0,
+                a,
+                0,
+                0x1000_ffff, // b .
+                0,
+            ];
+            let mut machine = System::from_memory(Memory::with_program(&program));
+            let memory = &mut machine.bus.devices.memory;
+            for (at, word) in [
+                (0x1000, 0x2508_0001), // addiu r8,r8,1
+                (0x1004, 0x03e0_0008), // jr ra
+                (0x2000, 0x03e0_0008),
+            ] {
+                memory.write(at, 4, word);
+            }
+            if machine.recompile(recompile) != recompile {
+                return 0x101; // Not on this host.
+            }
+            for _ in 0..500 {
+                machine.execute(true).unwrap();
+            }
+            machine.cpu.reg(8)
+        };
+        assert_eq!(run(false), 0x101);
+        assert_eq!(run(true), 0x101);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -879,6 +1578,150 @@ mod tests {
         check_device_poll(&program, 0, true);
         program[6] = 0x2463_0001;
         check_device_poll(&program, 0, false);
+    }
+
+    #[test]
+    fn a_recompiler_skips_waits_for_the_drive_that_repeat_exactly() {
+        // As CdSync of Sony: select bank 1, read the interrupt flags, look
+        // again if there are none.
+        let wait = [0xa10a_1800, 0x9109_1803, 0, 0x3123_0007, 0x1060_fffb, 0];
+        let with = |changes: &[(usize, u32)]| {
+            let mut program = wait;
+            for &(at, word) in changes {
+                program[at] = word;
+            }
+            program
+        };
+        for (name, program, folds) in [
+            ("the wait", wait, true),
+            (
+                "the state of the queues",
+                with(&[(1, 0x9109_1800), (3, 0x3123_0000)]),
+                true,
+            ),
+            (
+                "a changing register",
+                with(&[(5, 0x2463_0001), (3, 0x258c_0001)]),
+                false,
+            ),
+            (
+                "a read that takes an answer",
+                with(&[(1, 0x9109_1801)]),
+                false,
+            ),
+            ("another bank meanwhile", with(&[(5, 0xa100_1800)]), false),
+            (
+                "code that takes turns in the cache",
+                with(&[(4, 0x0800_0400)]),
+                false,
+            ),
+            (
+                "a write to memory",
+                with(&[(3, 0xad0a_0200), (4, 0x1000_fffb)]),
+                false,
+            ),
+        ] {
+            check_drive_wait(name, &program, folds, |_| ());
+        }
+    }
+
+    #[test]
+    fn a_wait_that_follows_another_bank_is_not_skipped() {
+        // Select bank 0 with half a word, only once. Then loop: read the flags
+        // and the bank, and go back to bank 2, which has the same flags.
+        let program = [
+            0xa500_1800,
+            0x9103_1803,
+            0,
+            0x9109_1800,
+            0,
+            0xa10a_1800,
+            0x0800_0001,
+            0,
+        ];
+        check_drive_wait("half a word", &program, false, |machine| {
+            while machine.cpu.pc() != 0x8000_0018 || machine.bus.cpu_window() < 1000 {
+                machine.step().unwrap();
+            }
+            // Go back to the start, as if the last turn had seen bank 0.
+            machine.bus.devices.cd.write(0x1f80_1800, 2);
+            let mut cpu = machine.cpu.clone();
+            cpu.recall_cache(|address| machine.bus.devices.memory.read(address, 4));
+            let mut bytes = vec![0; Cpu::SIZE];
+            cpu.encode(&mut Writer::new(&mut bytes)).unwrap();
+            let queues = u32::from(machine.bus.devices.cd.peek(0) & !3);
+            let flags = u32::from(machine.bus.devices.cd.peek(3));
+            for (at, word) in [
+                (0, 0x8000_0000),
+                (4, 0x8000_0004),
+                (9 + 3 * 4, flags),
+                (9 + 9 * 4, queues),
+                (9 + 10 * 4, 2),
+            ] {
+                bytes[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
+            }
+            machine.cpu = Cpu::decode(&mut Reader::new(&bytes)).unwrap();
+            machine.cpu.note_cache();
+        });
+    }
+
+    fn check_drive_wait(name: &str, program: &[u32], folds: bool, prepare: impl Fn(&mut System)) {
+        // Enable the instruction cache, then jump to RAM.
+        let boot = [
+            0x3c01_fffe,
+            0x3402_0800,
+            0xac22_0130,
+            0x240a_0001,
+            0x3c1f_8000,
+            0x03e0_0008,
+            0x3c08_1f80,
+        ];
+        let mut machine = System::from_memory(Memory::with_program(&boot));
+        for (i, &word) in program.iter().enumerate() {
+            machine.bus.devices.memory.write(i as u32 * 4, 4, word);
+        }
+        // Back to the start, but in the same line of the cache.
+        machine.bus.devices.memory.write(0x1000, 4, 0x0800_0000);
+        if !machine.recompile(true) {
+            return;
+        }
+        while machine.cpu.cycles() < 100_000 {
+            machine.execute(true).unwrap();
+        }
+        prepare(&mut machine);
+        // The CPU after a window, with what generated code knows of the cache.
+        let mut run = |go: &mut dyn FnMut(&mut Cpu, &mut CpuPort<'_, false>)| {
+            let mut cpu = machine.cpu.clone();
+            let now = cpu.cycles();
+            let scheduled = machine.bus.cpu_window();
+            let mut port = CpuPort::<false> {
+                bus: &mut machine.bus,
+                accessed: false,
+                scheduled,
+                now,
+                vertex: None,
+                result: Ok(()),
+            };
+            go(&mut cpu, &mut port);
+            cpu.recall_cache(|address| port.bus.devices.memory.read(address, 4));
+            let mut bytes = vec![0; Cpu::SIZE];
+            cpu.encode(&mut Writer::new(&mut bytes)).unwrap();
+            (cpu.poll_folded, cpu.cycles(), bytes)
+        };
+        let (folded, end, skipped) = run(&mut |cpu, port| {
+            cpu.poll_folded = false;
+            let deadline = port.now + u64::from(port.scheduled);
+            let window = port.poll_window();
+            cpu.seek_drive_poll(port, deadline, window);
+            assert!(cpu.cycles() < deadline);
+        });
+        let (_, _, stepped) = run(&mut |cpu, port| {
+            while cpu.cycles() < end {
+                cpu.step_by_lines(port);
+            }
+        });
+        assert_eq!(folded, folds, "{name}");
+        assert!(skipped == stepped, "{name}");
     }
 
     fn check_device_poll(program: &[u32], mode: u32, folds: bool) {

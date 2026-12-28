@@ -38,6 +38,7 @@ class DriverTests(unittest.TestCase):
 [project]
 name = "retroflux-psx"
 [modes.ntsc]
+candidate_options = ["retroflux_psx_cpu=interpreter"]
 [suites.ntsc]
 workspace = "test"
 group = "acceptance"

@@ -74,10 +74,10 @@ fn aliases_and_pending_loads() {
     ] {
         for pending in [None, Some(0), Some(1), Some(2), Some(3), Some(31)] {
             let mut cpu = Cpu::default();
-            cpu.gpr[1] = u32::MAX;
-            cpu.gpr[2] = 3;
+            cpu.registers.gpr[1] = u32::MAX;
+            cpu.registers.gpr[2] = 3;
             cpu.overlap.fill(2);
-            let mut expected = cpu.gpr;
+            let mut expected = cpu.registers.gpr;
             if let Some(reg) = pending {
                 cpu.load = Some(effects::pending(reg));
                 expected[reg] = 0xfeed_face;
@@ -85,7 +85,10 @@ fn aliases_and_pending_loads() {
             expected[0] = 0;
             expected[dst] = value;
             let cpu = step(cpu, word);
-            assert_eq!(cpu.gpr, expected, "{word:08x} pending {pending:?}");
+            assert_eq!(
+                cpu.registers.gpr, expected,
+                "{word:08x} pending {pending:?}"
+            );
             assert_eq!(cpu.cycles(), 5);
             assert!(cpu.load.is_none());
         }
@@ -134,8 +137,8 @@ fn overflow_in_delay_slot_commits_load_but_not_add() {
             delay_taken: Some(true),
             ..Cpu::default()
         };
-        cpu.gpr[1] = a as u32;
-        cpu.gpr[2] = b as u32;
+        cpu.registers.gpr[1] = a as u32;
+        cpu.registers.gpr[2] = b as u32;
         cpu.load = Some(Load {
             reg: 1,
             value: 42,

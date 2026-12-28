@@ -4,10 +4,11 @@ use super::canvas::{Canvas, Crop, Op, Row};
 pub(super) use super::canvas::{MAX_ROWS, STRIDE};
 #[cfg(feature = "hardware")]
 use super::enhanced::hardware::{Drawer, largest_software_shift};
-use super::enhanced::{Enhanced, Enhancement, Line, LineSource, Picture, Settings, Vertices};
+use super::enhanced::{Enhanced, Enhancement, Line, LineSource, Picture, Settings, Vertices, pack};
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Generation, GraphicsError};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
+use std::borrow::Cow;
 
 const CLOCK_RATIO: u32 = 103_896;
 
@@ -86,6 +87,8 @@ pub(super) struct Scan {
     draw_elapsed: u32,
     dots: u64,
     dot_phase: u32,
+    /// Lines that ended since anyone asked.
+    retraces: u32,
     hblank: bool,
     vblank: bool,
     phase: bool,
@@ -116,6 +119,7 @@ impl Default for Scan {
             draw_elapsed: 0,
             dots: 0,
             dot_phase: 0,
+            retraces: 0,
             hblank: false,
             vblank: true,
             phase: false,
@@ -193,6 +197,7 @@ impl Gpu {
         gpu.enhancement = self.enhancement.take();
         gpu.canvas.enhanced = self.canvas.enhanced.take();
         gpu.worker = std::mem::take(&mut self.worker);
+        gpu.set_loose(self.loose);
         *self = gpu;
         self.rebuild_enhanced();
     }
@@ -245,10 +250,17 @@ impl Gpu {
         if let Some(e) = &mut self.enhancement {
             e.vertices = Vertices::new(self.fifo.len());
         }
-        let (s, c) = (&self.scan, &mut *self.canvas);
-        if let Some(e) = &mut c.enhanced {
-            let published = (&c.published[..], s.crop_origin(), s.published_width);
-            e.restore(&c.vram, &c.pixels, published);
+        // Set aside, for what it starts from.
+        if let Some(mut e) = self.canvas.enhanced.take() {
+            let (pixels, width, _) = self.frame();
+            let c = &*self.canvas;
+            e.restore(
+                &c.vram,
+                &c.pixels,
+                (&pixels, self.scan.crop_origin(), width),
+            );
+            drop(pixels);
+            self.canvas.enhanced = Some(e);
         }
     }
 
@@ -257,8 +269,9 @@ impl Gpu {
         let enhanced = self.canvas.enhanced.as_ref();
         let enhanced = enhanced.and_then(|e| e.picture());
         enhanced.unwrap_or_else(|| {
-            let (pixels, width, height) = self.frame();
-            Picture::Pixels(pixels, width, height)
+            let s = &self.scan;
+            let (pixels, stride) = self.canvas.published(s.published_width);
+            Picture::Pixels(pixels, s.published_width, s.published_height, stride)
         })
     }
 
@@ -301,13 +314,15 @@ impl Gpu {
     }
 
     /// Last complete picture as tightly packed XRGB8888, width, height.
-    pub fn frame(&self) -> (&[u32], usize, usize) {
+    pub fn frame(&self) -> (Cow<'_, [u32]>, usize, usize) {
         let s = &self.scan;
-        (
-            &self.canvas.published,
-            s.published_width,
-            s.published_height,
-        )
+        let (width, height) = (s.published_width, s.published_height);
+        let (pixels, stride) = self.canvas.published(width);
+        (pack(pixels, [width, height], stride), width, height)
+    }
+
+    pub(crate) fn frame_height(&self) -> usize {
+        self.scan.published_height
     }
 
     /// IRQ0 level, initially asserted. Independent of the display enable bit.
@@ -327,6 +342,11 @@ impl Gpu {
         self.scan.dots
     }
 
+    /// How many lines ended since the last call.
+    pub(crate) fn take_retraces(&mut self) -> u32 {
+        std::mem::take(&mut self.scan.retraces)
+    }
+
     /// CPU cycles to next FIFO service or scan phase boundary. Advance no
     /// further than this when the machine needs every timer or IRQ edge.
     pub fn cycles_until_event(&self) -> u64 {
@@ -336,6 +356,25 @@ impl Gpu {
     pub(crate) fn scan_deadline(&self) -> u32 {
         let s = &self.scan;
         ((s.remaining << 16) - s.fraction).div_ceil(CLOCK_RATIO)
+    }
+
+    /// No more than the clocks until the vertical blank or the picture can
+    /// change, or line zero latches the mode.
+    pub(crate) fn picture_deadline(&self) -> u32 {
+        let s = &self.scan;
+        let [first, last] = self.display.vertical;
+        // Hand rows over before the end, for the other thread to be done then.
+        const ROWS: u32 = 48;
+        let next = [first, last, 256, s.lines, (s.line / ROWS + 1) * ROWS]
+            .into_iter()
+            .filter(|&line| line > s.line)
+            .fold(s.lines, u32::min);
+        // Lines vary by a few clocks. Later calls make up for the shortest.
+        const SHORTEST: u32 = 3205 + 200;
+        let blank = if s.hblank { 0 } else { 200 };
+        let clocks = s.remaining + blank + (next - s.line - 1) * SHORTEST;
+        let ticks = (u64::from(clocks) << 16) - u64::from(s.fraction);
+        ticks.div_ceil(u64::from(CLOCK_RATIO)) as u32
     }
 
     pub(crate) fn elapsed_draw(&self) -> u32 {
@@ -354,7 +393,7 @@ impl Gpu {
         if elapsed != 0 {
             self.credit = (self.credit + 2 * elapsed as i32).min(256);
             if !self.fifo.is_empty() {
-                self.issue();
+                self.issue_ready();
             }
         }
     }
@@ -407,6 +446,7 @@ impl Gpu {
                 let carry = clocks - self.scan.remaining;
                 self.scan.hblank = !self.scan.hblank;
                 if self.scan.hblank {
+                    self.scan.retraces += 1;
                     self.scan.remaining = 200;
                 } else {
                     self.next_line();
@@ -677,12 +717,9 @@ impl Scan {
         write_frame(w, self.width, self.height, &canvas.pixels)?;
         w.write(&self.startup_updates)?;
         w.write(&self.timing_interlaced)?;
-        write_frame(
-            w,
-            self.published_width,
-            self.published_height,
-            &canvas.published,
-        )
+        let (width, height) = (self.published_width, self.published_height);
+        let (pixels, stride) = canvas.published(width);
+        write_frame(w, width, height, &pack(pixels, [width, height], stride))
     }
 
     /// Also returns the woven surface and the last picture.

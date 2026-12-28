@@ -85,7 +85,7 @@ impl Cpu {
                 Ok(Flow::Next)
             }
             Mtc0("...... 00100 rt:r5 rd:r5 ...........") => {
-                let value = self.gpr[rt];
+                let value = self.registers.gpr[rt];
                 self.commit_load(None);
                 match rd {
                     0..=2 | 4 | 10 => return Err(Exception::Reserved),
@@ -163,7 +163,7 @@ impl Cpu {
         }
         let (value, _) = self.read_data(bus, address, 4, consecutive, LoadTarget::Coprocessor);
         if number == 2 {
-            self.gte.write_data(mem.rt, value);
+            self.registers.gte.write_data(mem.rt, value);
             if B::TRACKS_VERTICES {
                 bus.follow_vertex(Move::LoadGte(physical(address), mem.rt));
             }
@@ -187,7 +187,7 @@ impl Cpu {
                 if B::TRACKS_VERTICES && !self.isolated() {
                     bus.follow_vertex(Move::StoreGte(mem.rt, physical(address)));
                 }
-                self.write_data(bus, address, 4, self.gte.read_data(mem.rt));
+                self.write_data(bus, address, 4, self.registers.gte.read_data(mem.rt));
             }
             Ok(Flow::Next)
         };

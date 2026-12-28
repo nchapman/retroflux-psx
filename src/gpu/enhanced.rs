@@ -44,6 +44,7 @@ use lanes::Lanes;
 use prim::Prim;
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Generation, GraphicsError};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard};
 pub(super) use vertices::Vertices;
@@ -152,11 +153,20 @@ impl Surface {
 /// A complete picture for the frontend.
 #[derive(Clone, Copy)]
 pub(crate) enum Picture<'a> {
-    /// Tightly packed XRGB8888, width, height.
-    Pixels(&'a [u32], usize, usize),
+    /// XRGB8888, width, height, and pixels from one row to the next.
+    Pixels(&'a [u32], usize, usize, usize),
     /// On the GPU that draws it.
     #[cfg(feature = "hardware")]
     Hardware(Shot),
+}
+
+/// The same rows with nothing between them.
+pub(crate) fn pack(pixels: &[u32], [width, height]: [usize; 2], stride: usize) -> Cow<'_, [u32]> {
+    if stride == width || pixels.is_empty() {
+        return pixels.into();
+    }
+    let rows = pixels.chunks(stride).take(height);
+    rows.flat_map(|row| &row[..width]).copied().collect()
 }
 
 /// The part of a GPU's display surface that a picture shows, in its pixels.
@@ -589,6 +599,7 @@ impl Enhanced {
                     &self.published,
                     self.published_width,
                     height,
+                    self.published_width,
                 ))
             }
             #[cfg(feature = "hardware")]

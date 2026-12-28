@@ -1,4 +1,4 @@
-use super::{Bus, Cpu, Exception, Flow, Load, Outcome, SR};
+use super::{Bus, Cpu, Exception, Flow, LINES, Load, Outcome, SR};
 use crate::precision::Move;
 
 /// I-type memory operands. Keep the register indices for overlap tracking;
@@ -12,7 +12,7 @@ pub(super) struct Mem {
 
 impl Mem {
     pub(super) fn address(self, cpu: &Cpu) -> u32 {
-        cpu.gpr[self.rs].wrapping_add(self.offset)
+        cpu.registers.gpr[self.rs].wrapping_add(self.offset)
     }
 }
 
@@ -126,10 +126,55 @@ impl Default for Line {
     }
 }
 
+/// Where an instruction goes in the cache, for generated code. That keeps one
+/// word for each line: the tag, plus the first word that is there. The others
+/// follow it. Zero is an empty line.
+pub(super) struct Place {
+    pub line: usize,
+    pub tag: u32,
+    pub word: u32,
+}
+
+impl Place {
+    /// The tag is small for KSEG0, where nearly all code runs.
+    pub(super) fn of(pc: u32) -> Self {
+        Self {
+            line: (pc >> 4 & 255) as usize,
+            tag: ((pc >> 12 ^ 0x8_0000) << 2) + 4,
+            word: pc >> 2 & 3,
+        }
+    }
+
+    pub(super) fn is_in(&self, held: u32) -> bool {
+        held.wrapping_sub(self.tag) <= self.word
+    }
+
+    /// How long it takes to fetch this and the rest of the line.
+    pub(super) fn cycles(&self) -> u32 {
+        7 - self.word
+    }
+
+    // The address of the first word that is there.
+    fn first(line: usize, held: u32) -> Option<u32> {
+        let held = held.checked_sub(4)?;
+        Some((held >> 2 ^ 0x8_0000) << 12 | (line as u32) << 4 | (held & 3) << 2)
+    }
+
+    // What to keep for a line of the real cache.
+    fn held(line: &Line) -> u32 {
+        let is_there = |i: &usize| line.0[*i].address & 2 == 0;
+        let missing = 4 - (0..4).rev().take_while(is_there).count();
+        line.0.get(missing).map_or(0, |slot| {
+            let place = Self::of(slot.address);
+            place.tag + place.word
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Cache {
     control: u32,
-    lines: [Line; 256],
+    lines: [Line; LINES],
 }
 
 impl Default for Cache {
@@ -142,14 +187,17 @@ impl Default for Cache {
 }
 
 impl Cache {
-    fn isolate(&mut self, address: u32, value: u32) {
+    // Returns the line if its tag changed.
+    fn isolate(&mut self, address: u32, value: u32) -> Option<usize> {
         if self.control & ENABLE == 0 {
-            return;
+            return None;
         }
-        let line = &mut self.lines[(address >> 4 & 255) as usize];
+        let index = (address >> 4 & 255) as usize;
+        let line = &mut self.lines[index];
         let shifted = value << (8 * (address & 3));
         if self.control & 7 == 0 {
             line.0[(address >> 2 & 3) as usize].data = shifted;
+            None
         } else {
             line.retag(
                 address & !15,
@@ -159,6 +207,7 @@ impl Cache {
                     0
                 },
             );
+            Some(index)
         }
     }
 }
@@ -174,6 +223,11 @@ impl Cpu {
         if self.pc < 0xa000_0000 && self.cache.control & ENABLE != 0 && self.cycles < deadline {
             self.stall((deadline - self.cycles) as u32);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_cache(&mut self) {
+        self.cache.control = ENABLE;
     }
 
     #[inline(always)]
@@ -192,7 +246,36 @@ impl Cpu {
         (slot.address == pc).then_some(slot.data)
     }
 
-    fn stop_overlap(&mut self) {
+    /// The same, by what generated code knows of the cache.
+    pub(super) fn noted_word(&self, bus: &mut impl Bus, pc: u32) -> Option<u32> {
+        let place = Place::of(pc);
+        let held = pc < 0xa000_0000
+            && self.cache_enabled()
+            && place.is_in(self.registers.lines[place.line]);
+        held.then(|| bus.read(physical(pc), 4))
+    }
+
+    /// Before generated code runs, which only keeps note of the cache.
+    pub(crate) fn note_cache(&mut self) {
+        for (held, line) in self.registers.lines.iter_mut().zip(&self.cache.lines) {
+            *held = Place::held(line);
+        }
+    }
+
+    /// Fill the cache by those notes, for the interpreter to go on.
+    pub(crate) fn recall_cache(&mut self, read: impl Fn(u32) -> u32) {
+        for (i, line) in self.cache.lines.iter_mut().enumerate() {
+            *line = Line::default();
+            if let Some(first) = Place::first(i, self.registers.lines[i]) {
+                line.retag(first & !15, 15 << (first >> 2 & 3));
+                for slot in &mut line.0 {
+                    slot.data = read(physical(slot.address & !3));
+                }
+            }
+        }
+    }
+
+    pub(super) fn stop_overlap(&mut self) {
         *self.active_overlap() = 0;
         self.active = 0;
     }
@@ -338,7 +421,7 @@ impl Cpu {
             return self.trap(Exception::Load(address));
         };
         let consecutive = self.load.is_some();
-        let old = self.gpr[mem.rt];
+        let old = self.registers.gpr[mem.rt];
         let previous = self.replace_load(bus, mem.rt).unwrap_or(old);
         let (data, latency) = self.read_data(bus, start, width, consecutive, LoadTarget::Gpr);
         let value = access.load_value(width, data, previous);
@@ -373,7 +456,7 @@ impl Cpu {
         // Stores source the live GPR, never the pending load. As for SWC2,
         // retire that load after the transaction or alignment check.
         let result = if let Some((start, width)) = access.span(address) {
-            let mut value = self.gpr[mem.rt];
+            let mut value = self.registers.gpr[mem.rt];
             if matches!(access, Access::Left) {
                 value >>= 8 * (4 - width);
             }
@@ -408,7 +491,9 @@ impl Cpu {
         crate::profile::add(crate::profile::Counter::CpuDataWrites, 1);
         let value = value & mask(width);
         if self.isolated() {
-            self.cache.isolate(start, value);
+            if let Some(line) = self.cache.isolate(start, value) {
+                self.registers.lines[line] = Place::held(&self.cache.lines[line]);
+            }
             if self.cache.control & 0x81 == 0x80 {
                 bus.write(SCRATCH | (start & 1023), width, value);
             }
@@ -423,6 +508,9 @@ impl Cpu {
             if (0x1f80_1000..=0x1f80_2fff).contains(&address) {
                 #[cfg(feature = "profile")]
                 crate::profile::add(crate::profile::Counter::CpuMmioWrites, 1);
+                if bus.write_quietly(self.cycles, address, value) {
+                    return;
+                }
                 bus.synchronize(self.cycles);
             }
             bus.write(address, width, value);

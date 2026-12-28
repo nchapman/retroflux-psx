@@ -17,7 +17,7 @@ mod transfer;
 mod worker;
 
 use crate::precision::Tag;
-use canvas::{Canvas, Lendable, Op};
+use canvas::{Canvas, Clut, Lendable, Op};
 use display::{Display, Scan};
 use draw::{Drawing, Vertex};
 use enhanced::Enhancement;
@@ -56,6 +56,24 @@ pub struct Gpu {
     // Never part of a save state, and never read back by the console. The
     // picture itself is with the canvas.
     enhancement: Option<Box<Enhancement>>,
+    /// Trade exact timing for speed: run commands as they arrive, and only
+    /// estimate how long they take. The whole machine asks this, for the CPU,
+    /// transfers, timers and the drive follow. A setting, not part of a save
+    /// state.
+    loose: bool,
+    /// The last palette asked for, which need not be asked for again.
+    palette: Option<Clut>,
+}
+
+/// The most that drawing can owe: at most one primitive issues on positive
+/// credit, for two clocks per pixel plus a four-clock texture miss and
+/// setup/palette costs.
+const MAX_COST: i32 = 6 * 1024 * 512 + 1024;
+
+const LONGEST_COMMAND: usize = 9;
+
+fn ends_polyline(word: u32) -> bool {
+    word & 0xf000_f000 == 0x5000_5000
 }
 
 impl Default for Gpu {
@@ -74,6 +92,8 @@ impl Default for Gpu {
             data: 0,
             latch: 0,
             enhancement: None,
+            loose: false,
+            palette: None,
         }
     }
 }
@@ -98,11 +118,26 @@ impl Gpu {
                 if let Some(e) = &mut self.enhancement {
                     e.vertices.push(word);
                 }
-                self.issue();
+                self.issue_ready();
             }
             0x1f80_1814 => self.control(word),
             _ => {}
         }
+    }
+
+    /// See [`Self::loose`]. Not while the canvas is lent.
+    pub(crate) fn set_loose(&mut self, on: bool) {
+        self.loose = on;
+        self.canvas.loose = on;
+        if on {
+            // Nothing replaces what the cache holds from here on, so it would
+            // be out of date for a machine with exact timing.
+            self.canvas.cache.keys.forget_texture();
+        }
+    }
+
+    pub(crate) fn loose(&self) -> bool {
+        self.loose
     }
 
     /// Describe the vertex that the next GP0 word is a copy of.
@@ -210,6 +245,7 @@ impl Gpu {
                 self.credit = self.credit.max(0);
                 if word >> 24 == 0 {
                     self.drawing = Drawing::default();
+                    self.palette = None;
                     self.perform(Op::Reset, 0);
                     self.display = Display::default();
                     self.update_display_timing();
@@ -258,6 +294,10 @@ impl Gpu {
         let Some(&first) = self.fifo.front() else {
             return u32::MAX;
         };
+        if self.loose {
+            // What is left waits for more words, or for a download to end.
+            return u32::MAX;
+        }
         let op = match self.pending {
             Pending::Command => (first >> 24) as u8,
             Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
@@ -270,11 +310,37 @@ impl Gpu {
         unpaid.saturating_sub(self.elapsed_draw())
     }
 
+    /// Clocks until the drawing so far would be done.
+    pub(crate) fn busy_clocks(&self) -> u32 {
+        let owed = self.credit.min(0).unsigned_abs().div_ceil(2);
+        owed.saturating_sub(self.elapsed_draw())
+    }
+
+    /// Commands do not wait with loose timing, so what they owe adds up. Stay
+    /// within what a state may hold.
+    fn limit_debt(&mut self) {
+        if self.loose {
+            self.credit = self.credit.max(-MAX_COST);
+        }
+    }
+
+    fn issue_ready(&mut self) {
+        self.issue();
+        // Exact timing leaves the next command to the next service.
+        while self.loose && !self.fifo.is_empty() {
+            let before = self.fifo.len();
+            self.issue();
+            if self.fifo.len() == before {
+                break;
+            }
+        }
+    }
+
     fn issue(&mut self) {
         let Some(&first) = self.fifo.front() else {
             return;
         };
-        let op = match self.pending {
+        let (op, len) = match self.pending {
             Pending::Download(_) => return,
             Pending::Upload(cursor) => {
                 self.popped(1);
@@ -282,23 +348,67 @@ impl Gpu {
                 self.upload(cursor, first);
                 return;
             }
-            Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
-            Pending::Command => (first >> 24) as u8,
+            _ => self.next_command(first),
         };
-        let timed = Self::needs_credit(op);
-        if timed && self.credit < 0 {
+        if self.credit < 0 && !self.loose && Self::needs_credit(op) {
             return;
         }
+        if self.fifo.len() < len {
+            return;
+        }
+        let mut packet = [0; LONGEST_COMMAND];
+        self.popped(len);
+        for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
+            *dst = word;
+        }
+        self.execute(op, &packet);
+        self.limit_debt();
+    }
+
+    /// Run whole commands from many GP0 words at once. Any other timing than
+    /// loose has to see each word arrive.
+    pub(crate) fn write_loosely(&mut self, mut words: &[u32]) {
+        debug_assert!(self.loose);
+        while let Some((&first, rest)) = words.split_first() {
+            // Words that wait go first, and enhancements follow each one.
+            if self.fifo.is_empty() && self.enhancement.is_none() {
+                match self.pending {
+                    Pending::Download(_) => {}
+                    Pending::Upload(cursor) => {
+                        self.upload(cursor, first);
+                        words = rest;
+                        continue;
+                    }
+                    _ => {
+                        let (op, len) = self.next_command(first);
+                        if let Some((command, rest)) = words.split_at_checked(len) {
+                            let mut packet = [0; LONGEST_COMMAND];
+                            packet[..len].copy_from_slice(command);
+                            self.execute(op, &packet);
+                            self.limit_debt();
+                            words = rest;
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.write(0x1f80_1810, first);
+            words = rest;
+        }
+    }
+
+    // The opcode and the number of words of the command, or the part of one,
+    // that starts with `first`.
+    fn next_command(&self, first: u32) -> (u8, usize) {
+        let op = match self.pending {
+            Pending::Polyline(op, _) | Pending::Quad(op, _) => op,
+            _ => (first >> 24) as u8,
+        };
         let shaded = usize::from(op & 16 != 0);
         let textured = usize::from(op & 4 != 0);
         let len = match self.pending {
             Pending::Quad(..) => 1 + shaded + textured,
-            Pending::Polyline(..) if first & 0xf000_f000 == 0x5000_5000 => {
-                self.pending = Pending::Command;
-                self.popped(1);
-                self.fifo.pop_front();
-                return;
-            }
+            Pending::Polyline(..) if ends_polyline(first) => 1,
             Pending::Polyline(..) => 1 + shaded,
             _ => match op {
                 0x20..=0x3f => 4 + 3 * textured + 2 * shaded,
@@ -309,28 +419,32 @@ impl Gpu {
                 _ => 1,
             },
         };
-        if self.fifo.len() < len {
+        (op, len)
+    }
+
+    fn execute(&mut self, op: u8, packet: &[u32; LONGEST_COMMAND]) {
+        let first = packet[0];
+        if matches!(self.pending, Pending::Polyline(..)) && ends_polyline(first) {
+            self.pending = Pending::Command;
             return;
         }
-        if timed && matches!(self.pending, Pending::Command) {
+        if matches!(self.pending, Pending::Command) && Self::needs_credit(op) {
             self.credit -= 2;
         }
         #[cfg(feature = "profile")]
         if matches!(self.pending, Pending::Command) {
             crate::profile::add(crate::profile::Counter::GpuGp0Commands, 1);
         }
-        let mut packet = [0; 9];
-        self.popped(len);
-        for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
-            *dst = word;
-        }
         match op {
-            1 => self.perform(Op::Forget, 0),
+            1 => {
+                self.palette = None;
+                self.perform(Op::Forget, 0);
+            }
             2 => self.fill(first, packet[1], packet[2]),
             0x1f => self.irq = true,
-            0x20..=0x3f => self.polygon(op, &packet),
-            0x40..=0x5f => self.line(op, &packet),
-            0x60..=0x7f => self.rectangle(op, &packet),
+            0x20..=0x3f => self.polygon(op, packet),
+            0x40..=0x5f => self.line(op, packet),
+            0x60..=0x7f => self.rectangle(op, packet),
             0x80..=0x9f => self.copy(packet[1], packet[2], packet[3]),
             0xa0..=0xdf => self.transfer(op, packet[1], packet[2]),
             0xe1 => self.set_mode(first),

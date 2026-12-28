@@ -48,7 +48,7 @@ fn immediate_rows_distinguish_sign_extension_from_logical_bits() {
         (15, 0x8001_0000),
     ] {
         let mut cpu = Cpu::default();
-        cpu.gpr[1] = 0x7fff_ffff;
+        cpu.registers.gpr[1] = 0x7fff_ffff;
         let cpu = step(cpu, op << 26 | 0x0022_8001);
         assert_eq!(cpu.reg(2), expected, "op={op}");
     }
@@ -79,8 +79,8 @@ fn special_alu_rows_use_old_sources_and_only_fixed_shifts_use_shamt() {
             load: Some(pending(2)),
             ..Cpu::default()
         };
-        cpu.gpr[1] = 0xffff_fffd;
-        cpu.gpr[2] = 5;
+        cpu.registers.gpr[1] = 0xffff_fffd;
+        cpu.registers.gpr[2] = 5;
         let cpu = step(cpu, 0x0022_1840 | function);
         assert_eq!(cpu.reg(2), 0xfeed_face);
         assert_eq!(cpu.reg(3), expected, "function={function}");
@@ -95,7 +95,7 @@ fn regimm_aliases_branch_by_parity_but_only_two_write_link() {
                 load: Some(pending(31)),
                 ..Cpu::default()
             };
-            cpu.gpr[31] = value;
+            cpu.registers.gpr[31] = value;
             let cpu = step(cpu, 0x07e0_8000 | rt << 16);
             let taken = if rt & 1 == 0 {
                 value >= 0x8000_0000
@@ -173,7 +173,7 @@ fn other_coprocessors_read_but_never_write_the_bus() {
                 ..Cpu::default()
             };
             cpu.cop0[SR] |= 1 << (28 + cop);
-            cpu.gpr[1] = 0x8000_0044;
+            cpu.registers.gpr[1] = 0x8000_0044;
             let mut bus = Probe::new(word);
             cpu.step(&mut bus);
             let mut expected = vec![super::Event::Read(0x1fc0_0000, 4, word)];

@@ -9,7 +9,7 @@ fn aliased_base_wraps_before_forwarding_the_pending_load() {
         load: Some(pending(1)),
         ..Cpu::default()
     };
-    cpu.gpr[1] = 0xffff_fffd;
+    cpu.registers.gpr[1] = 0xffff_fffd;
     let mut bus = Probe::new(word);
     cpu.step(&mut bus);
     assert_eq!(
@@ -35,13 +35,13 @@ fn cop2_interlock_precedes_mmio_and_only_the_read_has_a_tail() {
             ..Cpu::default()
         };
         cpu.cop0[SR] |= 1 << 30;
-        cpu.gpr[1] = 0xbf80_1104;
-        cpu.gte.write_data(0, 0x1234_5678);
+        cpu.registers.gpr[1] = 0xbf80_1104;
+        cpu.registers.gte.write_data(0, 0x1234_5678);
         let mut bus = Probe::new(word);
         cpu.step(&mut bus);
         let event = if word == 0xc820_fffc {
             assert_eq!(cpu.cycles(), 19);
-            assert_eq!(cpu.gte.read_data(0), 0xcafe_1234);
+            assert_eq!(cpu.registers.gte.read_data(0), 0xcafe_1234);
             Event::Read(0x1f80_1100, 4, 0xcafe_1234)
         } else {
             assert_eq!(cpu.cycles(), 17);
@@ -74,8 +74,8 @@ fn partial_words_use_one_mmio_strobe_and_forward_only_to_loads() {
             load: Some(pending(2)),
             ..Cpu::default()
         };
-        cpu.gpr[1] = 0xbf80_1104;
-        cpu.gpr[2] = 0x8765_4321;
+        cpu.registers.gpr[1] = 0xbf80_1104;
+        cpu.registers.gpr[2] = 0x8765_4321;
         let mut reader = cpu.clone();
         let mut bus = Probe::new(load);
         reader.step(&mut bus);
@@ -120,7 +120,7 @@ fn misaligned_transfers_commit_even_a_matching_load_without_touching_mmio() {
             load: Some(pending(2)),
             ..Cpu::default()
         };
-        cpu.gpr[1] = 0xbf80_1104;
+        cpu.registers.gpr[1] = 0xbf80_1104;
         let cpu = step(cpu, word);
         assert_eq!(cpu.cop0(CAUSE) >> 2 & 31, code);
         assert_eq!(cpu.cop0(8), 0xbf80_1100 + lane);

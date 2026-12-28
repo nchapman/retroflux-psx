@@ -1,13 +1,15 @@
 //! Native-resolution drawing; all primitives and GP0 transfers share VRAM.
+mod loose;
 mod raster;
 
-use super::canvas::{Clut, Op, Pen};
+use super::canvas::{Canvas, Clut, Op, Pen};
 use super::enhanced::{
     Enhanced, Geometry, Source,
     prim::{Corner, Prim, Target, triangle_area},
 };
 use super::{Gpu, Pending};
 use crate::precision::Precise;
+pub(super) use loose::Scratch;
 #[cfg(feature = "hardware")]
 pub(super) use raster::DITHER;
 pub(super) use raster::{Paint, Span, color};
@@ -75,11 +77,13 @@ impl Gpu {
     /// Draw, now or on the other thread. `area` is roughly how many pixels
     /// change, if the cost does not tell.
     pub(super) fn perform(&mut self, op: Op, area: i32) {
+        let estimate = self.loose.then(|| op.estimate());
         self.credit -= if self.worker.away() {
-            self.worker.record(op, area)
+            self.worker.record(op, area, estimate)
         } else {
             op.run(&mut self.canvas, &[]);
-            std::mem::take(&mut self.canvas.cache.keys.cost)
+            let cost = std::mem::take(&mut self.canvas.cache.keys.cost);
+            estimate.unwrap_or(cost)
         };
     }
 
@@ -93,7 +97,10 @@ impl Gpu {
     }
 
     fn palette(&mut self, clut: u32) {
-        if let Some(clut) = Clut::new(clut, &self.drawing) {
+        if let Some(clut) = Clut::new(clut, &self.drawing)
+            && self.palette != Some(clut)
+        {
+            self.palette = Some(clut);
             self.perform(Op::Palette(clut), 0);
         }
     }
@@ -238,20 +245,21 @@ impl Gpu {
             style: self.style(op),
             corners: v,
             half,
-            precise: [None; 3],
+            precise: None,
             whole: false,
         };
         if let Some(e) = &mut self.enhancement {
             // On screen, like the packed ones.
             let [x, y] = [0, 11].map(|bit| f64::from(signed(self.drawing.offset >> bit)));
             let vertices = e.vertices.triangle(words, half == Half::Second);
-            triangle.precise = vertices.map(|vertex| {
+            let precise = vertices.map(|vertex| {
                 vertex.map(|v| Precise {
                     x: v.x + x,
                     y: v.y + y,
                     z: v.z,
                 })
             });
+            triangle.precise = precise.iter().any(Option::is_some).then(|| precise.into());
             triangle.whole = e.vertices.whole;
         }
         let size = |p: [i32; 3]| p.iter().max().unwrap() - p.iter().min().unwrap();
@@ -296,6 +304,26 @@ impl Style {
         self.skip == Some(y as u32 & 1)
     }
 
+    /// How many of the pixels in an area are drawn.
+    fn drawn(&self, pixels: i32) -> i32 {
+        if self.skip.is_some() {
+            pixels / 2
+        } else {
+            pixels
+        }
+    }
+
+    /// About what this many pixels cost, if a plain one costs a clock.
+    fn estimate(&self, pixels: i32) -> i32 {
+        let blending = if self.reads_back() { pixels / 2 } else { 0 };
+        pixels + blending + self.estimate_lines(pixels)
+    }
+
+    // Texture lines cost four clocks, and last for some ten pixels.
+    fn estimate_lines(&self, pixels: i32) -> i32 {
+        if self.op & 4 != 0 { pixels * 2 / 5 } else { 0 }
+    }
+
     /// Whether pixels depend on what was there.
     fn reads_back(&self) -> bool {
         self.op & 2 != 0 || self.paint.check != 0
@@ -338,6 +366,11 @@ pub(super) struct Rectangle {
 }
 
 impl Rectangle {
+    /// See [`loose`].
+    pub fn draw_loosely(&self, canvas: &mut Canvas) {
+        canvas.draw_loosely(&self.style, |pen| self.draw(pen));
+    }
+
     pub fn draw(&self, pen: &mut impl Pen) {
         let [x0, y0] = self.corner;
         let [w, h] = self.size;
@@ -360,6 +393,15 @@ impl Rectangle {
             span.dx[3] = (du as u32) << 12;
             pen.span(&self.style, y, start..end, span);
         }
+    }
+
+    /// Roughly what [`Self::draw`] charges.
+    pub fn estimate(&self) -> i32 {
+        let ([x, y], [w, h]) = (self.corner, self.size);
+        let [left, top, right, bottom] = self.style.bounds;
+        let width = (right.min(x + w) - left.max(x)).max(0);
+        let height = (bottom.min(y + h) - top.max(y)).max(0);
+        self.style.estimate(self.style.drawn(width * height))
     }
 
     pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
@@ -461,7 +503,7 @@ pub(super) struct Triangle {
     half: Half,
     // Only for the enhanced picture: unrounded corners on screen, and whether
     // every one so far is known, also of the quad's other half.
-    precise: [Option<Precise>; 3],
+    precise: Option<Box<[Option<Precise>; 3]>>,
     whole: bool,
 }
 
@@ -492,6 +534,24 @@ impl Triangle {
         }
     }
 
+    /// Roughly what [`Self::draw`] charges, without walking the rows.
+    pub fn estimate(&self) -> i32 {
+        let [a, b, c] = self.corners;
+        let area = ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs() / 2;
+        let [x0, y0, x1, y1] = triangle_area(self.corners);
+        let [left, top, right, bottom] = self.style.bounds;
+        let width = (x1.min(right) - x0.max(left)).max(0);
+        let height = (y1.min(bottom) - y0.max(top)).max(0);
+        // The visible part cannot be larger than its bounds.
+        let pixels = self.style.drawn(area.min(width * height));
+        if self.style.op & 0x14 != 0 {
+            // These cost the same whether they blend or not.
+            pixels * 2 + self.style.estimate_lines(pixels)
+        } else {
+            self.style.estimate(pixels)
+        }
+    }
+
     // Mapping one half of a quad differently would tear its texture.
     fn perspective(&self, picture: &Enhanced, whole: bool) -> bool {
         picture.settings.geometry == Geometry::Perspective && whole
@@ -503,10 +563,15 @@ impl Triangle {
             .enhance(picture, source, area, perspective, |target| {
                 let corners = std::array::from_fn(|i| Corner {
                     vertex: self.corners[i],
-                    precise: self.precise[i],
+                    precise: self.precise.as_ref().and_then(|precise| precise[i]),
                 });
                 (!held).then(|| target.triangle(corners))?
             });
+    }
+
+    /// See [`loose`].
+    pub fn draw_loosely(&self, canvas: &mut Canvas) {
+        canvas.draw_loosely(&self.style, |pen| self.draw(pen));
     }
 
     pub fn draw(&self, pen: &mut impl Pen) {

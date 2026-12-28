@@ -3,28 +3,44 @@
 
 use super::System;
 use crate::cd::Tray;
+#[cfg(test)]
+use crate::media::SECTOR_BYTES;
 
 #[cfg(test)]
 pub(super) fn make(order: impl IntoIterator<Item = u8>) -> System {
-    use crate::{
-        bus::Memory,
-        media::{DiscImage, SECTOR_BYTES},
-    };
+    with_sectors(order.into_iter().map(|marker| {
+        let mut bytes = sector();
+        bytes[24] = marker;
+        (marker, vec![bytes])
+    }))
+}
+
+/// An empty one in mode 2.
+#[cfg(test)]
+pub(super) fn sector() -> [u8; SECTOR_BYTES] {
+    let mut bytes = [0; SECTOR_BYTES];
+    bytes[1..11].fill(0xff);
+    bytes[15] = 2;
+    bytes
+}
+
+/// A console that loops, with these discs.
+#[cfg(test)]
+pub(super) fn with_sectors(
+    discs: impl IntoIterator<Item = (u8, Vec<[u8; SECTOR_BYTES]>)>,
+) -> System {
+    use crate::{bus::Memory, media::DiscImage};
     use retroflux_sdk::PathContent;
     use std::io::{Seek, Write};
 
     let mut system = System::from_memory(Memory::with_program(&[0x1000_ffff, 0]));
-    for marker in order {
-        let mut bytes = [0; SECTOR_BYTES];
-        bytes[1..11].fill(0xff);
-        bytes[15] = 2;
-        bytes[24] = marker;
+    for (marker, sectors) in discs {
         let mut file = tempfile::tempfile().unwrap();
-        file.write_all(&bytes).unwrap();
+        file.write_all(sectors.as_flattened()).unwrap();
         file.rewind().unwrap();
         let disc = DiscImage::from_content(PathContent {
             file,
-            size: SECTOR_BYTES as u64,
+            size: (sectors.len() * SECTOR_BYTES) as u64,
             content_id: [marker; 32],
         })
         .unwrap();

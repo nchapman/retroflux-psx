@@ -172,12 +172,33 @@ fn short_reads_never_publish_a_partial_or_stale_hunk() {
     bytes.push(0);
     let mut disc = ChdDisc::from_reader(Cursor::new(bytes)).unwrap();
     let first = disc.read_sector(0).unwrap();
-    disc.image.inner().get_mut().truncate(2 * HUNK + 100);
+    disc.hunks.source().get_mut().truncate(2 * HUNK + 100);
     assert_eq!(
         disc.read_sector(4).unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
     assert_eq!(disc.read_sector(0).unwrap(), first);
+}
+
+#[test]
+fn reading_ahead_changes_neither_sectors_nor_errors() {
+    let track = DATA.replace("FRAMES:5", "FRAMES:24");
+    let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[&track], 6))).unwrap();
+    // In order, back, over a hunk that was decoded ahead, and on from there.
+    for lba in (0..13).chain(2..9).chain([17, 18, 3]).chain(4..12) {
+        let sector = disc.read_sector(lba).unwrap();
+        assert_eq!(sector.bytes[..2], [lba as u8, 0xab]);
+    }
+    // Hunk 3 is ahead now. The next one is gone.
+    disc.hunks.source().get_mut().truncate(5 * HUNK);
+    for lba in 12..16 {
+        assert_eq!(disc.read_sector(lba).unwrap().bytes[0], lba as u8);
+    }
+    for _ in 0..2 {
+        let error = disc.read_sector(16).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+    assert_eq!(disc.read_sector(12).unwrap().bytes[0], 12);
 }
 
 fn compressed_fixture() -> Vec<u8> {
@@ -200,10 +221,10 @@ fn compressed_fixture() -> Vec<u8> {
 #[test]
 fn cd_zlib_map_and_hunk_checksums_are_verified() {
     let mut bytes = compressed_fixture();
-    let mut disc = ChdDisc::from_reader(Cursor::new(&bytes)).unwrap();
+    let mut disc = ChdDisc::from_reader(Cursor::new(bytes.clone())).unwrap();
     assert_eq!(disc.read_sector(3).unwrap().bytes, [b'Z'; SECTOR_BYTES]);
     bytes[530] ^= 1;
-    let mut bad = ChdDisc::from_reader(Cursor::new(&bytes)).unwrap();
+    let mut bad = ChdDisc::from_reader(Cursor::new(bytes.clone())).unwrap();
     assert!(bad.read_sector(0).is_err());
     bytes[134] ^= 1;
     assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
@@ -212,7 +233,7 @@ fn cd_zlib_map_and_hunk_checksums_are_verified() {
 #[test]
 fn path_and_reader_identify_all_bytes_even_past_the_last_hunk() -> io::Result<()> {
     let bytes = fixture(&[DATA], 2);
-    let reader = ChdDisc::from_reader(Cursor::new(&bytes))?;
+    let reader = ChdDisc::from_reader(Cursor::new(bytes.clone()))?;
     let expected = blake3::hash(&[&[1][..], &bytes].concat());
     assert_eq!(reader.identity(), *expected.as_bytes());
     let path = std::env::temp_dir().join(format!("psx-media-{}.chd", std::process::id()));
@@ -255,9 +276,11 @@ fn profile_counts_successful_reads_and_cache_fills() {
 fn sdk_mount_keeps_chd_identity_and_drive_layout() -> io::Result<()> {
     use crate::cd::Disc;
     let bytes = fixture(&[DATA, AUDIO], 3);
-    let mut file = tempfile::tempfile()?;
-    file.write_all(&bytes)?;
-    let mut expected = ChdDisc::from_reader(file.try_clone()?)?;
+    let [file, other] = [tempfile::tempfile()?, tempfile::tempfile()?];
+    for mut file in [&file, &other] {
+        file.write_all(&bytes)?;
+    }
+    let mut expected = ChdDisc::from_reader(other)?;
     let mut mounted = DiscImage::from_content(retroflux_sdk::PathContent {
         file,
         size: bytes.len() as u64,

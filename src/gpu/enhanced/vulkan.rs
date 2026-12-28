@@ -11,7 +11,7 @@ use super::hardware::{Drawer, Limits, open_largest};
 use super::pages::{LAYERS, PAGE};
 use super::passes::{Blend, Kind, Variant, dither, dither_scale, steps};
 use super::scene::{Batch, Draw, Vertex};
-use super::{MAX_ROWS, Picture, Rect, STRIDE};
+use super::{MAX_ROWS, Picture, Rect, STRIDE, pack};
 use crate::gpu::Gpu;
 use bytemuck::{NoUninit, Pod, Zeroable};
 use retroflux_graphics::vulkan::{
@@ -232,6 +232,7 @@ impl Renderer<VkContext, Gpu> for Vulkan {
     }
 
     fn render(&mut self, frame: VkFrame<'_>, gpu: &Gpu) -> Result<(), GraphicsError> {
+        let packed;
         let source = match gpu.picture() {
             Picture::Hardware(shot) => {
                 let scene = self
@@ -245,7 +246,10 @@ impl Renderer<VkContext, Gpu> for Vulkan {
                     size: [shot.width, shot.height],
                 }
             }
-            Picture::Pixels(pixels, width, height) => Shown::Pixels(pixels, [width, height]),
+            Picture::Pixels(pixels, width, height, stride) => {
+                packed = pack(pixels, [width, height], stride);
+                Shown::Pixels(&packed, [width, height])
+            }
         };
         self.present.draw(&frame, &source)
     }

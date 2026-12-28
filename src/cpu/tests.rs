@@ -86,7 +86,7 @@ fn integer_ops_wrap_and_preserve_zero() {
     ]);
     run(&mut cpu, &mut bus, 8);
     assert_eq!(
-        &cpu.gpr[..8],
+        &cpu.registers.gpr[..8],
         &[0, u32::MAX, 0, 1, 0, 0x8000_0000, u32::MAX, 0xabcd]
     );
 }
@@ -140,7 +140,10 @@ fn signed_loads_and_segment_aliases() {
     ]);
     bus.put(0, &[0x80ff]);
     run(&mut cpu, &mut bus, 7);
-    assert_eq!(&cpu.gpr[2..6], &[0xffff_ff80, 0x80ff, 0xffff_80ff, 0x80]);
+    assert_eq!(
+        &cpu.registers.gpr[2..6],
+        &[0xffff_ff80, 0x80ff, 0xffff_80ff, 0x80]
+    );
     assert_eq!(bus.writes, [(2, 2, 0x80)]);
 }
 
@@ -177,7 +180,7 @@ fn jalr_uses_old_target_and_faults_only_after_the_slot() {
 fn misaligned_target_preempts_irq_without_retiring_the_slot_load() {
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= 0x401;
-    cpu.gpr[1] = 3;
+    cpu.registers.gpr[1] = 3;
     let mut bus = Memory::bios(&[0x0020_0008, 0x8c02_0000]); // jr r1; lw r2,0(zero)
     bus.put(0, &[42]);
     bus.put(BIOS + 0x180, &[0x2443_0001, 0x2444_0001]);
@@ -195,7 +198,7 @@ fn misaligned_target_preempts_irq_without_retiring_the_slot_load() {
 #[test]
 fn jump_in_slot_uses_queued_pc_for_region_link_and_fault_context() {
     let mut cpu = Cpu::default();
-    cpu.gpr[1] = 0x8000_0100;
+    cpu.registers.gpr[1] = 0x8000_0100;
     let mut bus = Memory::bios(&[0x0020_0008, 0x0c00_0020]); // jr r1; jal 0x80
     bus.put(0x100, &[0x0000_000c]); // syscall in the JAL slot
     run(&mut cpu, &mut bus, 2);
@@ -273,7 +276,7 @@ fn traps_do_not_write_back() {
         (0xffff_ffff, 10),
     ] {
         let mut cpu = Cpu::default();
-        cpu.gpr[1] = 0x7fff_ffff;
+        cpu.registers.gpr[1] = 0x7fff_ffff;
         cpu.step(&mut Memory::bios(&[word]));
         assert_eq!(cpu.cop0(CAUSE) >> 2 & 31, code, "{word:08x}");
         assert_eq!(cpu.reg(1), 0x7fff_ffff);
@@ -291,8 +294,8 @@ fn multiply_uses_first_operand_and_mflo_waits_for_result() {
         (u32::MAX, false, 14),
     ] {
         let mut cpu = Cpu::default();
-        cpu.gpr[1] = a;
-        cpu.gpr[2] = 3;
+        cpu.registers.gpr[1] = a;
+        cpu.registers.gpr[2] = 3;
         let mut bus = Memory::bios(&[0x0022_0018 | u32::from(!signed), 0x0000_1812, 0x0000_2010]);
         run(&mut cpu, &mut bus, 2);
         assert_eq!(cpu.cycles(), 5 + latency);
@@ -321,8 +324,8 @@ fn divide_edge_cases_and_dma_stalls() {
         (11, 3, false, 3, 2),
     ] {
         let mut cpu = Cpu::default();
-        cpu.gpr[1] = a;
-        cpu.gpr[2] = b;
+        cpu.registers.gpr[1] = a;
+        cpu.registers.gpr[2] = b;
         let mut bus = Memory::bios(&[0x0022_001a | u32::from(!signed), 0x0000_1812, 0x0000_2010]);
         cpu.step(&mut bus);
         cpu.stall(10);
@@ -348,7 +351,7 @@ fn register_reads_dispatch_before_the_wait_unless_the_device_catches_up() {
             let mut cpu = Cpu::default();
             let mut bus = Memory::bios(&[op]);
             cpu.set_dma_cycle_steal(steal);
-            cpu.gpr[1] = address;
+            cpu.registers.gpr[1] = address;
             cpu.step(&mut bus);
             let dma = u64::from(steal);
             assert_eq!(bus.synchronized, Some(dispatch + dma), "{address:#x}");
@@ -369,7 +372,7 @@ fn stock_read_costs_exclude_scratchpad_from_dma_and_waits() {
     ] {
         let mut cpu = Cpu::default();
         cpu.set_dma_cycle_steal(300);
-        cpu.gpr[1] = address;
+        cpu.registers.gpr[1] = address;
         cpu.step(&mut Memory::bios(&[0x8c22_0000]));
         assert_eq!(cpu.cycles(), 5 + extra + if extra > 0 { 200 } else { 0 });
     }
@@ -378,9 +381,9 @@ fn stock_read_costs_exclude_scratchpad_from_dma_and_waits() {
 fn cached(target: u32, control: u32) -> (Cpu, Memory) {
     let mut cpu = Cpu::default();
     let mut bus = Memory::bios(&[0xac22_0000, 0x0060_0008, 0]);
-    cpu.gpr[1] = BIU;
-    cpu.gpr[2] = control;
-    cpu.gpr[3] = target;
+    cpu.registers.gpr[1] = BIU;
+    cpu.registers.gpr[2] = control;
+    cpu.registers.gpr[3] = target;
     run(&mut cpu, &mut bus, 3);
     assert_eq!(cpu.pc(), target);
     assert_eq!(cpu.cycles(), 15);
@@ -396,8 +399,8 @@ fn dispatch_matches_single_issue_for_every_primary_and_special_selector() {
     for op in 0..64 {
         for word in [0x0085_31c0 | op, (op << 26) | 0x0085_31e1] {
             let (mut cpu, mut bus) = cached(0, 0x800);
-            cpu.gpr[4] = 0x200;
-            cpu.gpr[5] = 7;
+            cpu.registers.gpr[4] = 0x200;
+            cpu.registers.gpr[5] = 7;
             bus.put(0, &[word]);
             let mut single = cpu.clone();
             let mut control = bus.clone();
@@ -449,7 +452,7 @@ fn dispatch_matches_single_issue_around_misaligned_jumps_and_a_disabled_cache() 
     // The fault itself takes no time, so run into its handler.
     for (program, steps) in [(&jump[..], 6), (&disable[..], 4)] {
         let (mut cpu, mut bus) = cached(0, 0x800);
-        cpu.gpr[3] = 0x12;
+        cpu.registers.gpr[3] = 0x12;
         bus.put(0, program);
         let mut single = cpu.clone();
         let mut control = bus.clone();
@@ -476,8 +479,8 @@ fn dispatch_stops_at_mmio_and_arbitrates_after_enabling_or_deferring_irq() {
         (0x4802_0800, CU2 | 0x401), // MFC2 defers IRQ for one issue
     ] {
         let (mut cpu, mut bus) = cached(0, 0x800);
-        cpu.gpr[4] = 0x401;
-        cpu.gpr[5] = 0x1f80_1070;
+        cpu.registers.gpr[4] = 0x401;
+        cpu.registers.gpr[5] = 0x1f80_1070;
         cpu.cop0[SR] |= status;
         cpu.set_irq(true);
         bus.put(0, &[word, 0x2406_0001]);
@@ -498,7 +501,7 @@ fn profile_separates_fetch_dispatch_and_preemption() {
     use crate::profile::{Counter, take};
     let (mut cpu, mut bus) = cached(8, 0x800);
     bus.put(8, &[0x8ca2_0000, 0xaca2_0000]); // lw; sw
-    cpu.gpr[5] = 0x1f80_1070;
+    cpu.registers.gpr[5] = 0x1f80_1070;
     let _ = take();
     cpu.halt_fetch(&mut bus, 10);
     run(&mut cpu, &mut bus, 2);
@@ -553,7 +556,7 @@ fn profile_counts_the_probe_once_and_only_skipped_turns_as_folded() {
 fn check_poll(program: &[u32], initial: u32, stop: u32, folds: bool) {
     use retroflux_state::{State, encode};
     let (mut cpu, mut bus) = cached(0, 0x800);
-    cpu.gpr[4] = stop;
+    cpu.registers.gpr[4] = stop;
     bus.put(0, program);
     bus.put(0x200, &[initial]);
     run(&mut cpu, &mut bus, 2 * program.len() + 1);
@@ -597,7 +600,7 @@ fn status_poll_skips_reads_only_while_the_register_is_stable() {
         (0x8d09_1040, false, false), // consuming serial DATA
     ] {
         let (mut cpu, mut bus) = cached(0, 0x800);
-        cpu.gpr[8] = 0x1f80_0000;
+        cpu.registers.gpr[8] = 0x1f80_0000;
         bus.put(0, &[load, 0, 0x1000_fffd, 0]);
         run(&mut cpu, &mut bus, 9);
         assert_eq!(cpu.pc(), 4);
@@ -608,12 +611,13 @@ fn status_poll_skips_reads_only_while_the_register_is_stable() {
             scanlines: false,
             gpu_status,
             cd_bank: 0,
+            loose: false,
         };
         let reads = |batch: bool| {
             let mut core = cpu.clone();
             let mut ram = bus.clone();
             if batch {
-                core.seek_poll(&mut ram, deadline, window, Memory::accessed);
+                core.seek_poll(&mut ram, deadline, window);
                 assert!(core.cycles() < deadline);
             }
             while core.cycles() < deadline {
@@ -637,7 +641,7 @@ fn cached_ram_poll_stops_before_deadlines_and_rejects_device_reads() {
     program[1] = 0x24a5_0001;
     check_poll(&program, 1, 0, false);
     let (mut cpu, mut bus) = cached(0, 0x800);
-    cpu.gpr[5] = 0x1f80_1000;
+    cpu.registers.gpr[5] = 0x1f80_1000;
     bus.put(0, &[0x8ca2_0100, 0, 0x1000_fffd, 0]);
     run(&mut cpu, &mut bus, 9);
     bus.synchronized = None;
@@ -739,7 +743,7 @@ fn post_update_head_commits_first_reload_and_keeps_second_pending() {
     }
     assert!(turns > 1);
     assert_eq!(single.cycles(), cpu.cycles());
-    assert_eq!(single.gpr, cpu.gpr);
+    assert_eq!(single.registers.gpr, cpu.registers.gpr);
     assert!(single.load == cpu.load);
     assert_eq!(ram.bytes, bus.bytes);
     let stored = bus.read(0x200, 4);
@@ -896,7 +900,7 @@ const CU2: u32 = 1 << 30;
 fn cop2_transfers_latch_sources_and_replace_pending_loads() {
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= CU2;
-    cpu.gpr[1] = 0x1234_8001;
+    cpu.registers.gpr[1] = 0x1234_8001;
     let mut bus = Memory::bios(&[
         0x8c01_0000, // lw r1,0(zero)
         0x4881_0800, // mtc2 r1,VZ0 uses old r1
@@ -939,7 +943,7 @@ fn cop2_commands_serialize_and_cached_reads_absorb_the_wait() {
 fn cop2_memory_waits_before_bus_access_and_uses_data_register_views() {
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= CU2;
-    cpu.gpr[1] = 0x8000_0004;
+    cpu.registers.gpr[1] = 0x8000_0004;
     let mut bus = Memory::bios(&[
         0x4a00_0006, // NCLIP
         0xc829_fffc, // lwc2 IR1,-4(r1)
@@ -990,7 +994,7 @@ fn cop2_faults_precede_interlocks_and_bus_access() {
 fn cop2_slot_defers_irq_then_interrupt_commits_transfer_at_target() {
     let mut cpu = Cpu::default();
     cpu.cop0[SR] |= CU2 | 0x401;
-    cpu.gpr[1] = 42;
+    cpu.registers.gpr[1] = 42;
     let mut bus = Memory::bios(&[
         0x4881_0800, // mtc2 r1,VZ0
         0x1000_0002, // beq zero,zero,+2

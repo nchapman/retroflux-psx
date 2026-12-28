@@ -10,7 +10,9 @@ pub(crate) use dispatch::BatchBus;
 mod cop2;
 mod memory;
 mod poll;
+mod recompiler;
 pub(crate) use poll::PollWindow;
+pub(crate) use recompiler::{Compiled, Recompiler};
 mod state;
 #[cfg(test)]
 mod tests;
@@ -18,8 +20,15 @@ mod toolkit;
 
 use crate::gte::Gte;
 use crate::precision::{Move, Source, Tag};
+use bytemuck::{Pod, Zeroable};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
+
+const HI: usize = 32;
+const LO: usize = 33;
+const SLOTS: usize = 34;
+// Of the instruction cache.
+const LINES: usize = 256;
 
 /// Physical, little-endian CPU bus. Widths are 1–4 bytes, including 3 for
 /// partial words. The CPU handles segment aliases and the BIU register.
@@ -34,6 +43,11 @@ pub trait Bus {
 
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
+    /// Write a device register if nothing else has to know. Otherwise the
+    /// caller synchronizes and writes as usual.
+    fn write_quietly(&mut self, _cycle: u64, _address: u32, _value: u32) -> bool {
+        false
+    }
     /// Observe a device register at the specified dispatch cycle.
     fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
         self.synchronize(cycle);
@@ -63,6 +77,23 @@ struct Load {
     latency: u8,
 }
 
+/// Side by side, so that generated code finds each at one offset.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Registers {
+    // HI and LO follow the general registers.
+    gpr: [u32; SLOTS],
+    gte: Gte,
+    // What generated code knows of the instruction cache. See `Place`.
+    lines: [u32; LINES],
+}
+
+impl Default for Registers {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
 /// Power-on state includes the branch and load pipelines, HI/LO and I-cache.
 // Keep the delay flag next to the PCs, not beyond the 8 KiB cache.
 // Only field order matters here; snapshots use the explicit state codec.
@@ -72,12 +103,9 @@ pub struct Cpu {
     pc: u32,
     next: u32,
     delay_taken: Option<bool>,
-    gpr: [u32; 32],
+    registers: Registers,
     cop0: [u32; 16],
-    hi: u32,
-    lo: u32,
     muldiv_done: u64,
-    gte: Gte,
     gte_done: u64,
     cycles: u64,
     dma_steal: u8,
@@ -98,12 +126,9 @@ impl Default for Cpu {
             pc: 0xbfc0_0000,
             next: 0xbfc0_0004,
             delay_taken: None,
-            gpr: [0; 32],
+            registers: Registers::default(),
             cop0,
-            hi: 0,
-            lo: 0,
             muldiv_done: 0,
-            gte: Gte::default(),
             gte_done: 0,
             cycles: 0,
             dma_steal: 0,
@@ -139,7 +164,7 @@ impl Cpu {
 
     /// Committed general register (index 0–31), excluding any delayed load.
     pub fn reg(&self, index: usize) -> u32 {
-        self.gpr[index]
+        self.registers.gpr[index]
     }
 
     /// Raw COP0 register (index 0–15), without instruction side effects.
@@ -215,7 +240,12 @@ impl Cpu {
             return None;
         }
         let word = self.timed_fetch(bus);
+        self.arbitrate(word)
+    }
 
+    // Take a pending interrupt instead of the instruction just fetched.
+    #[inline(always)]
+    fn arbitrate(&mut self, word: u32) -> Option<u32> {
         let irq = self.irq_pending();
         // COP2 defers the interrupt, unlike LWC2/SWC2. The fetched word
         // supplies Cause.CE even when an interrupt preempts its execution.
@@ -237,7 +267,7 @@ impl Cpu {
 
     #[inline(always)]
     fn retire(&mut self, word: u32, result: Outcome) {
-        self.gpr[0] = 0;
+        self.registers.gpr[0] = 0;
         match result {
             Err(e) => self.exception(e, word),
             Ok(flow) => self.advance(flow),
@@ -293,7 +323,7 @@ impl Cpu {
     fn source(&self, register: usize) -> Source {
         Source {
             register: register as u8,
-            value: self.gpr[register],
+            value: self.registers.gpr[register],
             loading: self.load.as_ref().is_some_and(|load| load.reg == register),
         }
     }
@@ -309,7 +339,7 @@ impl Cpu {
         debug_assert!(load.reg < 32);
         let canceled = replacing == Some(load.reg);
         let reg = if canceled { 0 } else { load.reg & 31 };
-        self.gpr[reg] = load.value;
+        self.registers.gpr[reg] = load.value;
         self.overlap[reg] = load.latency;
         // Beetle's DO_LDS uses OR, even for consecutive distinct destinations.
         self.active |= reg;

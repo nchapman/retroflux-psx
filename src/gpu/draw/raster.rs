@@ -35,7 +35,7 @@ impl Span {
     }
 
     #[inline]
-    fn rgb(&self) -> [i32; 3] {
+    pub(super) fn rgb(&self) -> [i32; 3] {
         std::array::from_fn(|i| ((self.attr[i] >> 12) & 255) as i32)
     }
 }
@@ -145,7 +145,7 @@ fn disjoint_page<const DEPTH: u32>(mode: u32, indices: &Range<usize>) -> bool {
 // Keep the color math independent of the serial texture cache walk. All
 // intermediates fit in signed 16-bit lanes (the largest product is 31*255).
 #[inline]
-fn shade_batch(span: &Span, tex: [u16; 8], dither: [i16; 8]) -> [u16; 8] {
+pub(super) fn shade_batch(span: &Span, tex: [u16; 8], dither: [i16; 8]) -> [u16; 8] {
     std::array::from_fn(|lane| {
         let channel = |i: usize| {
             let attr = span.attr[i].wrapping_add(span.dx[i].wrapping_mul(lane as u32));
@@ -158,7 +158,46 @@ fn shade_batch(span: &Span, tex: [u16; 8], dither: [i16; 8]) -> [u16; 8] {
     })
 }
 
+/// Eight shaded pixels without a texture.
+#[inline]
+pub(super) fn color_batch(span: &Span, dither: [i16; 8]) -> [u16; 8] {
+    std::array::from_fn(|lane| {
+        let channel = |i: usize| {
+            let attr = span.attr[i].wrapping_add(span.dx[i].wrapping_mul(lane as u32));
+            let light = ((attr >> 12) & 255) as i16;
+            ((light + dither[lane]) >> 3).clamp(0, 31) as u16
+        };
+        channel(0) | channel(1) << 5 | channel(2) << 10
+    })
+}
+
 impl Paint {
+    /// As [`Self::write_batch`], for the first pixels of one.
+    #[inline(always)]
+    pub(super) fn write_some(self, dst: &mut [u16], tex: [u16; 8], pixels: [u16; 8]) {
+        if let Some(dst) = dst.first_chunk_mut::<8>() {
+            return self.write_batch(dst, tex, pixels);
+        }
+        let mut whole = [0; 8];
+        whole[..dst.len()].copy_from_slice(dst);
+        self.write_batch(&mut whole, tex, pixels);
+        dst.copy_from_slice(&whole[..dst.len()]);
+    }
+
+    /// As [`Self::write_batch`], but look at the pixels below only if they
+    /// matter. They are often not in the CPU's cache.
+    #[inline(always)]
+    pub(super) fn write_loosely(self, dst: &mut [u16; 8], tex: [u16; 8], pixels: [u16; 8]) {
+        let solid = tex.iter().fold(true, |solid, &texel| solid & (texel != 0));
+        if solid && self.check == 0 && self.blend.is_none() {
+            #[cfg(feature = "profile")]
+            crate::profile::add(crate::profile::Counter::GpuDrawWrites, 8);
+            *dst = pixels.map(|pixel| pixel | self.force);
+        } else if tex != [0; 8] {
+            self.write_batch(dst, tex, pixels);
+        }
+    }
+
     #[inline(always)]
     fn write_batch(self, dst: &mut [u16; 8], tex: [u16; 8], mut pixels: [u16; 8]) {
         if let Some(mode) = self.blend {
@@ -292,9 +331,15 @@ impl Pen for Canvas {
         }
         let dst = &mut self.vram[indices];
         if paint.dither || span.dx[..3] != [0; 3] {
-            for (x, pixel) in xs.zip(dst) {
-                paint.write(pixel, color(span.rgb(), dither[x as usize & 3]), true);
-                span.advance();
+            let offsets = std::array::from_fn(|i| dither[(xs.start as usize + i) & 3] as i16);
+            for dst in dst.chunks_mut(8) {
+                // Blend all of them, as if they had come from a texture.
+                let mut blends = [0; 8];
+                blends[..dst.len()].fill(0x8000);
+                paint.write_some(dst, blends, color_batch(&span, offsets));
+                for i in 0..3 {
+                    span.attr[i] = span.attr[i].wrapping_add(span.dx[i].wrapping_mul(8));
+                }
             }
         } else {
             let flat = color(span.rgb(), 0);
@@ -303,7 +348,11 @@ impl Pen for Canvas {
                 crate::profile::add(crate::profile::Counter::GpuDrawWrites, dst.len() as u64);
                 dst.fill(flat | paint.force);
             } else {
-                for pixel in dst {
+                let (batches, rest) = dst.as_chunks_mut::<8>();
+                for batch in batches {
+                    paint.write_batch(batch, [0x8000; 8], [flat; 8]);
+                }
+                for pixel in rest {
                     paint.write(pixel, flat, true);
                 }
             }
@@ -557,6 +606,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shaded_batches_match_single_pixel_spans() {
+        let mut batched = Gpu::default();
+        for (i, word) in batched.canvas.vram.iter_mut().enumerate() {
+            *word = (i as u16).wrapping_mul(0x9e37);
+        }
+        let mut single = batched.clone();
+        for (case, width) in (0..64).zip([1, 7, 8, 21].into_iter().cycle()) {
+            let mut drawing = batched.drawing.clone();
+            drawing.mode = (case & 3) << 5 | (case & 4) << 7;
+            drawing.mask = case >> 3 & 3;
+            let op = if case & 32 != 0 { 0x32 } else { 0x30 };
+            let style = Style::new(&drawing, op, None);
+            let mut span = Span::new([250, 7, 128, 0, 0]);
+            span.dx = [0x3210, 0xffff_a123, 0x8123_4567, 0, 0];
+            let (x, y) = (3, case as i32);
+            batched
+                .canvas
+                .span(&style, y, x..x + width, Span { ..span });
+            for i in x..x + width {
+                let rgb = span.rgb();
+                let pixel = &mut single.canvas.vram[(y * 1024 + i) as usize];
+                style.paint.line_pixel(pixel, i, y, rgb);
+                span.advance();
+            }
+            assert!(batched.canvas.vram == single.canvas.vram, "case {case}");
         }
     }
 

@@ -21,6 +21,11 @@ impl State for Spu {
         + MAX_PENDING * SAMPLE_BYTES;
 
     fn encode(&self, w: &mut Writer<'_>) -> Result<()> {
+        if !self.is_settled() {
+            let mut settled = self.clone();
+            settled.settle();
+            return settled.encode(w);
+        }
         w.write(&self.voices)?;
         w.write(&self.master)?;
         w.write(&self.global)?;
@@ -140,6 +145,7 @@ impl State for Spu {
             noise,
             reverb,
             elapsed,
+            waiting: Default::default(),
             output,
         })
     }
