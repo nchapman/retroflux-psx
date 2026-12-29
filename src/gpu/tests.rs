@@ -1107,6 +1107,95 @@ fn a_loose_picture_is_the_same_without_a_copy() {
 }
 
 #[test]
+fn loose_drawing_takes_about_as_long_however_a_triangle_is_cut_or_textured() {
+    const FULL: [i32; 4] = [0, 0, 256, 256];
+    let point = |x: i32, y: i32| (y as u32) << 16 | (x as u32 & 0xffff);
+    let cost = |loose: bool, triangle: &[u32], page: u32, clip: [i32; 4]| {
+        let mut gpu = Gpu::default();
+        gpu.set_loose(loose);
+        let [left, top, right, bottom] = clip.map(|edge| edge as u32);
+        let bounds = [
+            0xe300_0000 | top << 10 | left,
+            0xe400_0000 | (bottom - 1) << 10 | (right - 1),
+        ];
+        send(&mut gpu, &[0xe100_0400 | page << 7, bounds[0], bounds[1]]);
+        gpu.credit = 0;
+        send(&mut gpu, triangle);
+        -gpu.credit
+    };
+    let check = |name: &str, triangles: &[&[u32]], page: u32, clip: [i32; 4]| {
+        let [exact, loose] = [false, true].map(|loose| {
+            triangles
+                .iter()
+                .map(|t| cost(loose, t, page, clip))
+                .sum::<i32>()
+        });
+        assert!(
+            exact.abs_diff(loose) < exact.unsigned_abs() / 6,
+            "{name}: {loose}, not {exact}"
+        );
+    };
+    let corners = [point(0, 0), point(256, 0), point(0, 256)];
+
+    // Both halves of a square, since what one lacks the other has.
+    let [a, b, c] = corners;
+    let square: [&[u32]; 2] = [
+        &[0x2000_00ff, a, b, c],
+        &[0x2000_00ff, b, c, point(256, 256)],
+    ];
+    check("whole", &square, 0, FULL);
+    check("left half", &square, 0, [0, 0, 128, 256]);
+    check("a strip along the top", &square, 0, [0, 0, 256, 64]);
+    check("a corner", &square, 0, [192, 192, 256, 256]);
+
+    // The last texel along each side, in 4, 8 and 16 bits.
+    for page in 0..3 {
+        for size in [8, 64, 255] {
+            let textured = [
+                0x2400_0080,
+                corners[0],
+                0,
+                corners[1],
+                page << 23 | size,
+                corners[2],
+                size << 8,
+            ];
+            check(
+                &format!("{size} texels in page {page}"),
+                &[&textured],
+                page,
+                FULL,
+            );
+        }
+    }
+}
+
+#[test]
+fn loose_drawing_pays_for_each_new_palette() {
+    // Tiny sprites in 4 and 8 bits, so that palettes are most of the cost.
+    for (page, entries) in [(0, 16), (1, 256)] {
+        let cost = |loose: bool, palettes: [u32; 4]| {
+            let mut gpu = Gpu::default();
+            gpu.set_loose(loose);
+            send(
+                &mut gpu,
+                &[0xe100_0400 | page << 7, 0xe300_0000, 0xe407_ffff],
+            );
+            palettes.map(|palette| {
+                gpu.credit = 0;
+                send(&mut gpu, &[0x6d00_0000, 0, palette << 22]);
+                -gpu.credit
+            })
+        };
+        for loose in [false, true] {
+            let [first, again, other, back] = cost(loose, [1, 1, 2, 1]);
+            assert!(first >= again + entries, "{loose}: {first}, then {again}");
+            assert_eq!([other, back], [again + entries; 2], "{loose}");
+        }
+    }
+}
+
+#[test]
 fn loose_drawing_costs_half_where_it_skips_every_other_row() {
     // Bounds, then a rectangle and triangles: plain, blended, textured, shaded.
     const SHAPES: [&[u32]; 5] = [
