@@ -225,6 +225,7 @@ impl Recompiler {
             shortest: 4,
             // Events can be late by the rest of a block.
             exact: false,
+            burst: None,
             regions: vec![
                 // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
                 // but no one mask selects just these three. It is the rarest,
