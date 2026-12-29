@@ -6,6 +6,8 @@ mod devices;
 mod discs;
 mod link;
 mod state;
+#[cfg(feature = "timing-controls")]
+pub(crate) mod timing;
 use crate::bus::{Interrupts, Memory, mask};
 use crate::cpu::{Bus, Compiled, Cpu, Recompiler};
 use crate::dma::Dma;
@@ -109,9 +111,11 @@ impl System {
     }
 
     /// Run the CPU as generated code, where the host allows it. That is much
-    /// faster. Returns whether it is on. Geometry correction needs the
-    /// interpreter and turns it off.
+    /// faster. Returns whether it is on. Geometry correction and lab timing
+    /// nudges require the interpreter.
     pub fn recompile(&mut self, on: bool) -> bool {
+        #[cfg(feature = "timing-controls")]
+        let on = on && !self.cpu.issue_cost.changed() && !self.gpu().draw_cost.changed();
         if self.recompiler.is_some() {
             let memory = &self.bus.devices.memory;
             self.cpu.recall_cache(|address| memory.read(address, 4));
@@ -142,7 +146,7 @@ impl System {
 
     /// Reset guest hardware without replacing media, RAM mappings or card bytes.
     pub fn reset(&mut self) {
-        self.cpu = Cpu::default();
+        self.cpu.adopt(Cpu::default());
         self.audio.clear();
         self.motor_output = [[0; 2]; 2];
         let bus = &mut self.bus;
@@ -1725,6 +1729,15 @@ mod tests {
     }
 
     fn check_device_poll(program: &[u32], mode: u32, folds: bool) {
+        check_configured_poll(program, mode, folds, |_| {});
+    }
+
+    pub(super) fn check_configured_poll(
+        program: &[u32],
+        mode: u32,
+        folds: bool,
+        configure: impl FnOnce(&mut System),
+    ) {
         // Enable the instruction cache, then jump to RAM with t0 = MMIO base.
         let boot = [
             0x3c01_fffe,
@@ -1734,6 +1747,7 @@ mod tests {
             0x3c08_1f80,
         ];
         let mut machine = System::from_memory(Memory::with_program(&boot));
+        configure(&mut machine);
         machine.bus.timers.write(0x1f80_1114, mode);
         for (i, &word) in program.iter().enumerate() {
             machine.bus.devices.memory.write(i as u32 * 4, 4, word);

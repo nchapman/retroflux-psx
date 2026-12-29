@@ -199,9 +199,9 @@ mise run bench:native
 mise run bench:compare -- HEAD --pairs 4 --json
 ```
 
-The [comparison driver](../tools/bench_compare.py) needs Python 3, Git and
+The pinned Lab `bench-compare` command needs Python 3, Git and
 tar. It executes both revisions, so choose a trusted base with a compatible
-`examples/common` and committed lockfile. It copies the current `bench.rs`
+SDK and committed lockfile. It copies `bench.rs` and `examples/common/mod.rs`
 into the base, builds separate release binaries and alternates trial order.
 Frame counts and digests must agree. A negative median paired change means
 less elapsed time. This checks repeatability, not hardware accuracy. The probe
@@ -242,6 +242,83 @@ cycle count closely.
 the default. The recompiler's timing differs, so its frames are not expected
 to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
 release builds are fast in either.
+
+### Checking fast mode against the interpreter
+
+Use `suite fast-mode` from the pinned Lab. With the frozen NTSC bundle
+installed and `PSX_BIOS` pointing to the matching firmware, build two
+exports from the same revision. Keep **timing-controls** out of player and
+benchmark builds. It is only for the exact side of this experiment.
+
+```sh
+cargo build --locked --release -p retroflux-psx-libretro
+cargo build --locked --release -p retroflux-psx-libretro \
+  --features timing-controls --target-dir target/controls
+lib=libretroflux_psx_libretro.dylib  # .so on Linux
+mise run lab -- suite fast-mode .retroflux/gameplay/ntsc/lock.json \
+  --firmware "scph5501.bin=$PSX_BIOS" \
+  --exact "target/controls/release/$lib" \
+  --exact-option retroflux_psx_cpu=interpreter \
+  --control retroflux_psx_issue_cost=95 \
+  --control retroflux_psx_issue_cost=105 \
+  --control retroflux_psx_draw_cost=70 \
+  --control retroflux_psx_draw_cost=130 \
+  --candidate "target/release/$lib" \
+  --candidate-option retroflux_psx_cpu=recompiler \
+  --window 600 --slip 4 --json
+```
+
+First substitute `interpreter` on the candidate and add `--case rtype
+--from-frame 1` to check exact replay of one window. Each `--control` is a
+**separate** interpreter run from the same exact state and card, not a
+stack of overrides. Both startup options default to 100 (percent of cost,
+not frequency) and reject nudges without an explicit interpreter. They
+carry fractional ticks within a run; reset and restore retain the options
+but clear fractions. Don't use a nudged run as a source of checkpoints.
+
+- **Issue** scales the non-overlapped CPU tick, including halted fetches,
+  not memory waits, device clocks or the whole instruction. Poll-loop
+  folding is disabled for this nudge because successive turns need not
+  take equal time.
+- **Draw** scales newly issued GP0 work, including setup, fills, copies and
+  palette loads, not existing debt, scanout or pixel values. Debt saturates
+  at the normal snapshot limit. `70` tests 30% cheaper drawing.
+
+A window outside controls warrants inspection, not a verdict. Use the
+reported replay command. For host work add `--baseline PATH` with a trusted,
+state-compatible previous player build, same compiler/profile and CPU mode.
+Compare repeated candidate and baseline timings on the same host. Confirm
+that generated code is available; unsupported hosts can fall back to the
+interpreter. Never attribute the whole speed difference to one shortcut.
+
+#### Shortcut accounting
+
+The [recompiler inventory](../src/cpu/recompiler.rs) also lists
+non-timing risks (stale instruction or texture cache contents, overlapping
+VRAM and DMA races). These are not excused by timing controls. No isolated
+speedup is established here; measure one change per build as above.
+The following are test limits, **not** worst-case bounds for games:
+
+- Generated blocks skip per-instruction dispatch and approximate load
+  overlap and cache waits. `random_programs_take_as_long` checks 300 short
+  programs per fetch mode: zero error uncached, at most 16 cycles cached,
+  over 220 exact per mode on a supported JIT host.
+- Loose GPU issue avoids waiting on each command and estimates raster and
+  texture work from size. `loose_drawing_takes_about_as_long_over_many_random_shapes`
+  requires less than 1/6 aggregate error per opcode/depth across 400 shapes;
+  individual errors may be larger. A separate randomized clipped-sprite
+  check isolates fixed charges from pixel work: 2 command + 16 setup +
+  16 or 256 ticks per new palette, zero extra on reuse, in both engines.
+- Batched device service can let transfers lead by 4096 clocks, and IRQs
+  lag by the rest of a block. There is no general bound on the resulting
+  game divergence or a randomized cost proof for the entire scheduler.
+
+ROM-free checks:
+
+```sh
+cargo test --locked --lib --features timing-controls system::timing
+cargo test --locked --lib -- random_programs_take_as_long loose_drawing loose_palette
+```
 
 ## Checking CPU code generation
 
@@ -413,9 +490,9 @@ python3 -B tools/enhanced_run.py --features hardware \
   --against "$scaled,retroflux_psx_renderer=software" --options "$scaled"
 ```
 
-These replays fail without a GPU. `profile_run.py --options` times a window
-with enhancements. With `--features hardware` it times the GPU, and fails
-without one, unless the options choose the software renderer. Each GPU time
+These replays fail without a GPU. `mise run profile -- --options KEY=VALUE`
+times a window with enhancements. With `--features hardware` it times the GPU
+and fails without one, unless the options choose the software renderer. Each GPU time
 includes waiting for it and copying the picture back, which play avoids. Rates
 on one machine say little about another, so test handheld performance on the
 device.
@@ -445,10 +522,10 @@ estimate host cost, including inlined work attributed to its caller. The
 paired libretro benchmark above, not the native profiler, measures the gap
 to Beetle.
 
-- Lab workload v1 cannot carry a BIOS. The [driver](../tools/profile_run.py)
+- Lab workload v1 cannot carry a BIOS. The [PSX adapter](../tools/firmware_routes.py)
   runs Lab doctor, reads the verified frozen lock and passes private paths
-  over stdin. The [native harness](../examples/profile.rs) checks controller
-  layout, frame count, recording checksum and disc identity. The core checks
+  to Lab `profile capture --workload -` over stdin. The [native harness](../examples/profile.rs)
+  checks controller layout, frame count, recording checksum and disc identity. The core checks
   the stock BIOS. Do not share captures, reports or sample files.
 - Timing measures release SDK steps with counting sinks. Input preparation,
   pre-roll and verification are outside the timer. Every timing and counter
@@ -461,6 +538,7 @@ to Beetle.
   dispatches including probe steps; `cpu.folded_instructions` counts skipped
   work separately. Individual cases include hexadecimal primary opcode,
   SPECIAL function and REGIMM rt buckets, with literal NOP separate.
+  Opcode buckets unused throughout the selected window are omitted.
   RAM transactions include cache fills and DMA. DMA payload words exclude
   list headers. Scheduled batch budgets differ from cycles actually consumed.
 - GPU submissions include rejected primitives; raster candidates precede
@@ -476,6 +554,6 @@ For boot-only JSON lines with `PSX_CHD` and `PSX_BIOS`, run
 `cargo run --release --locked --example boot_profile --features profile`.
 Leave `profile` off for normal exports.
 
-The standalone Python driver and its tests adapt retroflux-snes 4a19639
+The firmware adapter and tests retain code adapted from retroflux-snes 4a19639
 (GPL-2.0-only, see [LICENSE-profile-tools](../LICENSE-profile-tools)).
-The sampler and its tests retain the [MIT notice](../NOTICE-Retroflux).
+Benchmark comparison, capture and stack sampling run in the pinned Lab.

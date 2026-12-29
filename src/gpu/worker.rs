@@ -5,8 +5,7 @@
 //! frontend at the end of the frame, or as soon as a program reads VRAM.
 use super::canvas::{Canvas, Keys, Lendable, Mask, Op};
 use super::transfer::Cursor;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::thread::JoinHandle;
+use retroflux_worker::{Mode, Worker as Helper};
 
 // Hand over work after this many operations or pixels. Waking the thread costs
 // more than drawing small batches.
@@ -21,84 +20,30 @@ struct Batch {
 }
 
 enum Job {
-    Borrow(Box<Canvas>),
+    /// Give the helper a canvas with Some, ask for it back with None.
+    Swap(Option<Box<Canvas>>),
     Draw(Batch),
-    Return,
 }
 
-struct Thread {
-    jobs: Option<Sender<Job>>,
-    /// The canvas, and batches for reuse. Closed if the thread panics.
-    returns: Receiver<(Box<Canvas>, Vec<Batch>)>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Thread {
-    fn spawn() -> Option<Self> {
-        let (jobs, work) = channel();
-        let (returner, returns) = channel();
-        let run = move || {
-            let mut canvas: Option<Box<Canvas>> = None;
-            let mut spent = Vec::new();
-            for job in work {
-                match job {
-                    Job::Borrow(lent) => canvas = Some(lent),
-                    Job::Draw(mut batch) => {
-                        let canvas = canvas.as_mut().expect("drawing needs the canvas");
-                        for op in &batch.ops {
-                            op.run(canvas, &batch.words);
-                        }
-                        batch.ops.clear();
-                        batch.words.clear();
-                        spent.push(batch);
-                    }
-                    Job::Return => {
-                        let canvas = canvas.take().expect("only a lent canvas can return");
-                        if returner.send((canvas, std::mem::take(&mut spent))).is_err() {
-                            break;
-                        }
-                    }
-                }
+fn drawing() -> impl FnMut(&mut Job) {
+    let mut canvas = None;
+    move |job| match job {
+        Job::Swap(other) => std::mem::swap(&mut canvas, other),
+        Job::Draw(batch) => {
+            let canvas = canvas.as_mut().expect("drawing needs the canvas");
+            for op in &batch.ops {
+                op.run(canvas, &batch.words);
             }
-        };
-        let thread = std::thread::Builder::new().name("psx-gpu".into());
-        let handle = thread.spawn(run).ok()?;
-        Some(Self {
-            jobs: Some(jobs),
-            returns,
-            handle: Some(handle),
-        })
-    }
-
-    fn send(&self, job: Job) {
-        // A thread that is gone shows when the canvas is due.
-        let _ = self.jobs.as_ref().expect("open until dropped").send(job);
-    }
-}
-
-// The library may be unloaded next, so its thread has to end first.
-impl Drop for Thread {
-    fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            batch.ops.clear();
+            batch.words.clear();
         }
     }
-}
-
-#[derive(Default)]
-enum Helper {
-    #[default]
-    Unknown,
-    /// There is no core to spare.
-    None,
-    Thread(Thread),
 }
 
 /// The console's side of the handover.
 #[derive(Default)]
 pub(super) struct Worker {
-    helper: Helper,
+    helper: Option<Helper<Job>>,
     /// What the canvas will have latched, while it is away.
     keys: Option<Box<Keys>>,
     batch: Batch,
@@ -114,42 +59,54 @@ impl Worker {
     /// Have a thread even where there is no core to spare.
     #[cfg(test)]
     pub fn insist(&mut self) {
-        self.helper = Helper::Thread(Thread::spawn().unwrap());
+        let helper = Helper::new("psx-gpu", Mode::Thread, drawing());
+        assert!(helper.threaded());
+        self.helper = Some(helper);
     }
 
-    /// Take the canvas, unless there is no thread for it.
+    /// Without a thread, draw directly rather than timing every operation twice.
     pub fn lend(&mut self, canvas: &mut Lendable) {
-        if matches!(self.helper, Helper::Unknown) {
+        let helper = self.helper.get_or_insert_with(|| {
             // Profiles count work where it is done.
-            let cores = std::thread::available_parallelism().map_or(1, usize::from);
-            self.helper = match (cores > 1 && !cfg!(feature = "profile")).then(Thread::spawn) {
-                Some(Some(thread)) => Helper::Thread(thread),
-                _ => Helper::None,
+            let mode = if cfg!(feature = "profile") {
+                Mode::Inline
+            } else {
+                Mode::Auto
             };
-        }
-        if let Helper::Thread(thread) = &self.helper
+            Helper::new("psx-gpu", mode, drawing())
+        });
+        if helper.threaded()
             && let Some(lent) = canvas.0.take()
         {
             self.keys = Some(Box::new(lent.cache.keys.clone()));
-            thread.send(Job::Borrow(lent));
+            // A failed thread is reported when the canvas is due, not before.
+            let _ = helper.submit(Job::Swap(Some(lent)));
         }
     }
 
-    /// Wait for the canvas, with everything drawn.
+    /// Wait for the canvas, with everything drawn. Never let host completion
+    /// decide when the console can see VRAM.
     pub fn retrieve(&mut self, to: &mut Lendable) {
         if self.keys.take().is_none() {
             return;
         }
         self.dispatch();
-        let Helper::Thread(thread) = &self.helper else {
-            unreachable!("only a thread borrows the canvas");
-        };
-        thread.send(Job::Return);
-        let (mut canvas, spent) = thread.returns.recv().expect("the GPU's thread failed");
-        self.spare.extend(spent);
+        let helper = self
+            .helper
+            .as_mut()
+            .expect("only a thread borrows the canvas");
+        helper
+            .submit(Job::Swap(None))
+            .expect("the GPU's thread failed");
+        helper
+            .rest(|job| match job {
+                Job::Swap(Some(canvas)) => to.0 = Some(canvas),
+                Job::Swap(None) => {}
+                Job::Draw(batch) => self.spare.push(batch),
+            })
+            .expect("the GPU's thread failed");
         // The console has paid already.
-        canvas.cache.keys.cost = 0;
-        to.0 = Some(canvas);
+        to.cache.keys.cost = 0;
     }
 
     /// Record an operation and return its cost, if the canvas is away.
@@ -198,9 +155,11 @@ impl Worker {
         }
         let next = self.spare.pop().unwrap_or_default();
         let batch = std::mem::replace(&mut self.batch, next);
-        if let Helper::Thread(thread) = &self.helper {
-            thread.send(Job::Draw(batch));
-        }
+        let helper = self
+            .helper
+            .as_mut()
+            .expect("only a thread borrows the canvas");
+        let _ = helper.submit(Job::Draw(batch));
     }
 }
 
@@ -210,5 +169,104 @@ impl Clone for Worker {
     fn clone(&self) -> Self {
         assert!(!self.away(), "the canvas is away");
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::Gpu;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn drawing_speed_does_not_change_credit_status_or_download() {
+        fn run(mode: Mode, early: bool) -> (i32, u32, u32) {
+            let mut gpu = Gpu::default();
+            let (resume, pause) = channel();
+            let (done, completed) = channel();
+            let mut gate = Some(pause);
+            let mut draw = drawing();
+            let helper = Helper::new("psx-gpu", mode, move |job| {
+                if matches!(job, Job::Draw(_))
+                    && let Some(gate) = gate.take()
+                {
+                    gate.recv_timeout(TIMEOUT).unwrap();
+                    draw(job);
+                    done.send(()).unwrap();
+                } else {
+                    draw(job);
+                }
+            });
+            let threaded = helper.threaded();
+            gpu.worker.helper = Some(helper);
+            gpu.lend();
+            assert_eq!(gpu.worker.away(), threaded);
+            // A full batch. Observe the console before or after it has drawn.
+            gpu.fill(0xff, 0, 0x0080_0080);
+            gpu.worker.dispatch();
+            if threaded && early {
+                resume.send(()).unwrap();
+                completed.recv_timeout(TIMEOUT).unwrap();
+            }
+            gpu.transfer(0xc0, 0, 0x0001_0002);
+            let timing = (gpu.credit, gpu.status());
+            if threaded && !early {
+                resume.send(()).unwrap();
+            }
+            let pixels = gpu.read_data();
+            assert_eq!(pixels, 0x001f_001f);
+            assert!(!gpu.worker.away());
+            (timing.0, timing.1, pixels)
+        }
+        let inline = run(Mode::Inline, false);
+        assert_eq!(run(Mode::Thread, true), inline);
+        assert_eq!(run(Mode::Thread, false), inline);
+    }
+
+    #[test]
+    #[should_panic(expected = "the GPU's thread failed")]
+    fn failed_draw_is_reported_when_the_canvas_is_due() {
+        let mut gpu = Gpu::default();
+        gpu.worker.insist();
+        gpu.lend();
+        // An invalid clear reaches the worker, not the timing pass.
+        gpu.perform(Op::Clear(1, usize::MAX), MAX_AREA as i32);
+        gpu.settle();
+    }
+
+    #[test]
+    fn closing_with_the_canvas_away_finishes_queued_draws() {
+        let mut gpu = Gpu::default();
+        let (entered, waiting) = channel();
+        let (resume, pause) = channel();
+        let (finished, done) = channel();
+        let mut draw = drawing();
+        let helper = Helper::new("psx-gpu", Mode::Thread, move |job| {
+            if matches!(job, Job::Swap(_)) {
+                entered.send(()).unwrap();
+                pause.recv_timeout(TIMEOUT).unwrap();
+            }
+            draw(job);
+            if matches!(job, Job::Draw(_)) {
+                finished.send(()).unwrap();
+            }
+        });
+        if !helper.threaded() {
+            return; // No background thread to close on this host.
+        }
+        gpu.worker.helper = Some(helper);
+        gpu.lend();
+        waiting.recv_timeout(TIMEOUT).unwrap();
+        gpu.fill(0xff, 0, 0x0080_0080);
+        gpu.worker.dispatch();
+        let closer = std::thread::spawn(move || {
+            drop(gpu);
+            done.try_recv().unwrap();
+        });
+        resume.send(()).unwrap();
+        closer.join().unwrap();
     }
 }

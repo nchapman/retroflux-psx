@@ -89,11 +89,11 @@ run = "cargo llvm-cov --locked -p retroflux-psx --lib --tests"
 
 [tasks.profile]
 description = "Capture private native PSX frame timings, work counters and optional samples"
-run = "python3 -B tools/profile_run.py"
+run = "python3 -B tools/firmware_routes.py"
 
 [tasks."profile:compare"]
 description = "Compare native PSX frame timings against a trusted revision"
-run = "python3 -B tools/profile_run.py --trials 8 --compare"
+run = "python3 -B tools/firmware_routes.py --compare"
 
 [tasks."bench:native"]
 depends = ["lock"]
@@ -102,7 +102,7 @@ run = "cargo run --release --locked --example bench"
 
 [tasks."bench:compare"]
 description = "Compare native boot against a trusted Git revision (PSX_CHD, PSX_BIOS)"
-run = "python3 -B tools/bench_compare.py"
+run = "sh tools/lab.sh bench-compare --source examples/common/mod.rs"
 
 [tasks.lint]
 depends = ["lock"]
@@ -143,5 +143,5 @@ run = [
     "cargo test --locked --example expand_card",
     "cargo test --locked --example profile",
     "cargo test --locked --features profile --example profile",
-    "python3 -B -m unittest discover -s tools -p 'test_profile_*.py'",
+    "python3 -B -m unittest discover -s tools -p 'test_firmware_routes.py'",
 ]

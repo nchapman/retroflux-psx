@@ -4,7 +4,6 @@
 //! `0e58788ab10521f18a96c5b0a956589044a7c6c1` (Mednafen and libretro contributors).
 //! The drive, not this cache, owns guest time and decides how to play gaps.
 
-mod ahead;
 mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playlist;
@@ -15,8 +14,7 @@ pub use raw::DiscImage;
 #[cfg(test)]
 mod tests;
 
-use ahead::Hunks;
-use chd::Chd;
+use retroflux_disc::{Chd, fingerprint};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -47,8 +45,7 @@ fn validated(mut disc: DiscImage) -> io::Result<DiscImage> {
 }
 
 /// Bytes in one raw sector, excluding the 96 subchannel bytes.
-pub const SECTOR_BYTES: usize = 2352;
-const FRAME_BYTES: u32 = 2448;
+pub use retroflux_disc::SECTOR_BYTES;
 /// Offset from logical block address to absolute CD position in 75 Hz frames.
 pub const LEAD_IN: u32 = 150;
 
@@ -95,9 +92,9 @@ pub struct Sector {
 }
 
 /// A self-contained CHD v5 CD, backed by an immutable seekable source.
-/// Keeps the bounded map, codec scratch space and two decoded hunks.
+/// Keeps a bounded map, codec scratch space and read-ahead cache.
 pub struct ChdDisc<R: Read + Seek = File> {
-    hunks: Hunks<R>,
+    image: Chd<R>,
     identity: [u8; 32],
     byte_len: u64,
     tracks: Vec<Track>,
@@ -137,12 +134,13 @@ impl<R: Read + Seek> ChdDisc<R> {
             return Err(invalid("CHD exceeds the maximum container size"));
         }
         let identity = fingerprint(&mut source, byte_len, SAMPLES)?;
-        let (tracks, lead_out) = layout::read(&mut source, byte_len)?;
-        source.rewind()?;
-        let image = decode(|| Chd::open(source, None))?;
-        layout::check_map(&image, byte_len)?;
+        let image = Chd::from_reader(source)?;
+        if image.header().file_bytes != byte_len {
+            return Err(invalid("disc length changed during load"));
+        }
+        let (tracks, lead_out) = layout::read(image.header(), image.tracks())?;
         Ok(Self {
-            hunks: Hunks::new(image),
+            image,
             identity,
             byte_len,
             tracks,
@@ -179,11 +177,21 @@ impl<R: Read + Seek + Send + 'static> ChdDisc<R> {
     /// Host read and decode failures never return substitute sectors.
     pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
         let (track, frame) = locate(&self.tracks, lba)?;
-        let per_hunk = self.hunks.size() as u32 / FRAME_BYTES;
-        let hunk = self.hunks.read(frame / per_hunk)?;
-        let offset = ((frame % per_hunk) * FRAME_BYTES) as usize;
+        // Start lazily: mounting a borrowed stream needs no worker, and
+        // profiling keeps all codec work on the measured thread.
+        #[cfg(not(feature = "profile"))]
+        if self.image.fills() == 0 {
+            self.image.read_ahead(4)?;
+        }
+        #[cfg(feature = "profile")]
+        let fills = self.image.fills();
         let mut bytes = [0; SECTOR_BYTES];
-        bytes.copy_from_slice(&hunk[offset..offset + SECTOR_BYTES]);
+        bytes.copy_from_slice(&self.image.frame(frame)?[..SECTOR_BYTES]);
+        #[cfg(feature = "profile")]
+        crate::profile::add(
+            crate::profile::Counter::MediaHunksDecoded,
+            self.image.fills() - fills,
+        );
         if track.kind == SectorType::Audio {
             for sample in bytes.as_chunks_mut::<2>().0 {
                 sample.swap(0, 1);
@@ -219,53 +227,8 @@ fn sector(track: Track, lba: u32, bytes: [u8; SECTOR_BYTES]) -> Sector {
     }
 }
 
-// Enough for the first to include a disc's volume name and dates, which start
-// 16 sectors in.
-const SAMPLE: u64 = 64 << 10;
-const SAMPLES: u64 = 64;
-
-// Reading a whole disc from an SD card takes up to a minute, so read at most this
-// many samples of it. That tells discs apart, but does not prove that every byte
-// of two is the same. Leaves the source at its start.
-fn fingerprint(source: &mut (impl Read + Seek), size: u64, samples: u64) -> io::Result<[u8; 32]> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&size.to_le_bytes());
-    if size <= samples * SAMPLE {
-        source.rewind()?;
-        let read = io::copy(&mut source.by_ref().take(size), &mut hash)?;
-        if read != size {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-    } else {
-        // Evenly spaced, from the header to the very end.
-        let last = size - SAMPLE;
-        let mut sample = vec![0; SAMPLE as usize];
-        for index in 0..samples {
-            let start = if index == samples - 1 {
-                last
-            } else {
-                last / (samples - 1) * index
-            };
-            source.seek(SeekFrom::Start(start))?;
-            source.read_exact(&mut sample)?;
-            hash.update(&sample);
-        }
-    }
-    if source.read(&mut [0])? != 0 {
-        return Err(invalid("disc length changed during load"));
-    }
-    source.rewind()?;
-    Ok(*hash.finalize().as_bytes())
-}
+const SAMPLES: u32 = 64;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-// chd-rs 0.4 indexes embedded CD codec lengths before checking the input
-// slice. Contain malformed streams at the decoder boundary.
-fn decode<T>(f: impl FnOnce() -> chd::Result<T>) -> io::Result<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .map_err(|_| invalid("malformed CHD bitstream"))?
-        .map_err(io::Error::from)
 }

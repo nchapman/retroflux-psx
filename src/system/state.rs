@@ -134,7 +134,7 @@ impl System {
         self.motor_output = motor_output;
         memory.apply(&mut bus.devices.memory);
         self.audio.clear();
-        self.cpu = cpu;
+        self.cpu.adopt(cpu);
         bus.interrupts = interrupts;
         bus.timers = timers;
         bus.dma = dma;

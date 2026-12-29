@@ -21,6 +21,8 @@ pub mod profile;
 pub mod spu;
 pub mod system;
 pub mod timers;
+#[cfg(feature = "timing-controls")]
+use system::timing;
 
 /// SPU and CD arithmetic already applies each stage's fixed-point shifts.
 #[inline]
@@ -382,6 +384,10 @@ impl Emulator for Core {
             default: "recompiler",
             values: &["recompiler", "interpreter"],
         },
+        #[cfg(feature = "timing-controls")]
+        timing::ISSUE,
+        #[cfg(feature = "timing-controls")]
+        timing::DRAW,
         CoreOption {
             key: DISC,
             description: "Disc command (open tray before changing)",
@@ -401,6 +407,10 @@ impl Emulator for Core {
         GEOMETRY,
         DEINTERLACING,
         CPU,
+        #[cfg(feature = "timing-controls")]
+        timing::ISSUE.key,
+        #[cfg(feature = "timing-controls")]
+        timing::DRAW.key,
         TOGGLE_OPTIONS[0].key,
         TOGGLE_OPTIONS[1].key,
         TOGGLE_OPTIONS[2].key,
@@ -470,6 +480,8 @@ impl Emulator for Core {
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));
         controller::configure_toggle(system.controllers(), options);
         system.enhance(enhancements(options));
+        #[cfg(feature = "timing-controls")]
+        system.configure_timing(options)?;
         let cpu_notice = choose_cpu(&mut system, options);
         Ok(Self {
             system,

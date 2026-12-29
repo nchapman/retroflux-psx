@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from profile_run import ROOT, build, compact, frozen_routes
+from firmware_routes import ROOT, compact, frozen_routes
 
 
 def command(binary, mode, args):
@@ -61,7 +61,12 @@ def main():
     parser.add_argument('--jobs', type=int, default=6)
     parser.add_argument('--timeout', type=int, default=3600, help='seconds per route')
     args = parser.parse_args()
-    binary = build(ROOT, ROOT / 'target/profile-build' / ('enhanced' + args.features), features=args.features)
+    target = ROOT / 'target/profile-build' / ('enhanced' + args.features)
+    build = ['cargo', 'build', '--quiet', '--locked', '--release', '--example', 'profile', '--target-dir', target]
+    if args.features:
+        build.extend(['--features', args.features])
+    subprocess.run(build, cwd=ROOT, check=True, timeout=600)
+    binary = target / 'release/examples/profile'
     work = []
     for suite in args.suite or ['ntsc', 'ntsc-wipeout']:
         data = frozen_routes(suite, args.case)

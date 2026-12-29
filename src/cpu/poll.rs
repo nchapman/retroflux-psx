@@ -105,6 +105,11 @@ impl Cpu {
         deadline: u64,
         window: PollWindow,
     ) {
+        // A fractional issue tick invalidates the proof of a constant period.
+        #[cfg(feature = "timing-controls")]
+        if self.issue_cost.changed() {
+            return;
+        }
         // Long firmware waits may call into cached RAM and return to ROM.
         // The link register is only a search hint; prove every instruction.
         let budget = deadline.saturating_sub(self.cycles);

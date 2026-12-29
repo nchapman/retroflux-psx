@@ -62,7 +62,20 @@ impl DiscImage {
             return Self::single_bin(content.file, content.size);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        return cue::mount(content).map(|raw| Self(Backend::Raw(raw)));
+        {
+            let sheet = retroflux_disc::RelativeFile::from_file(content.file)
+                .map_err(|_| invalid("cannot verify CUE directory; use a self-contained CHD"))?;
+            if !sheet
+                .name
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+            {
+                return Err(invalid(
+                    "expected CHD v5 or a raw MODE2/2352 BIN with sector sync; select the local .cue for audio or multi-track images",
+                ));
+            }
+            cue::mount(sheet, Some(content.size)).map(|raw| Self(Backend::Raw(raw)))
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
     }
@@ -99,9 +112,8 @@ impl DiscImage {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(super) fn open_cue(dir: &File, file: File) -> io::Result<Self> {
-        let (text, id) = super::siblings::text(file, "CUE")?;
-        cue::mount_in(dir, &text, &id).map(|raw| Self(Backend::Raw(raw)))
+    pub(super) fn open_cue(sheet: retroflux_disc::RelativeFile) -> io::Result<Self> {
+        cue::mount(sheet, None).map(|raw| Self(Backend::Raw(raw)))
     }
 
     /// What tells this disc from others, for saved states: the size and samples

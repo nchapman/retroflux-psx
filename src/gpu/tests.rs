@@ -520,6 +520,24 @@ fn restored(gpu: &Gpu) -> Gpu {
     retroflux_state::decode(&snapshot(gpu)).unwrap()
 }
 
+#[cfg(feature = "timing-controls")]
+#[test]
+fn scaled_draw_debt_saturates_at_the_snapshot_limit() {
+    let mut machine = crate::system::adapter_tests::mounted().system;
+    machine
+        .configure_timing(&[
+            (crate::CPU, "interpreter"),
+            (crate::timing::DRAW.key, "130"),
+        ])
+        .unwrap();
+    let mut gpu = machine.gpu().clone();
+    // Model the worst-case primitive charge without depending on texture misses.
+    gpu.credit = 1 - super::MAX_COST;
+    gpu.scale_draw_charge(0);
+    assert_eq!(gpu.credit, -super::MAX_COST);
+    assert!(snapshot(&restored(&gpu)) == snapshot(&gpu));
+}
+
 #[test]
 fn resume_wrapping_transfer_with_queued_commands_and_distinct_read_latches() {
     let mut gpu = ready();
@@ -1271,6 +1289,37 @@ fn loose_drawing_pays_for_each_new_palette() {
 }
 
 #[test]
+#[ignore = "synthetic worker measurement"]
+fn time_lent_frames() {
+    let mut gpu = ready();
+    gpu.worker.insist();
+    let mut noise = Noise(0x1234_5678);
+    let frames: Vec<Vec<_>> = (0..24)
+        .map(|_| (0..60).map(|_| noise.command()).collect())
+        .collect();
+    for _ in 0..4 {
+        let start = std::time::Instant::now();
+        for commands in &frames {
+            gpu.lend();
+            send(&mut gpu, &[0xe300_0000, 0xe400_0000 | 511 << 10 | 1023]);
+            for words in commands {
+                for &word in words {
+                    drain(&mut gpu);
+                    gpu.write(GP0, word);
+                }
+            }
+            drain(&mut gpu);
+            gpu.advance(600_000);
+            gpu.settle();
+        }
+        eprintln!(
+            "{:.3} ms/frame",
+            start.elapsed().as_secs_f64() * 1000. / 24.
+        );
+    }
+}
+
+#[test]
 fn loose_drawing_costs_half_where_it_skips_every_other_row() {
     // Bounds, then a rectangle and triangles: plain, blended, textured, shaded.
     const SHAPES: [&[u32]; 5] = [
@@ -1297,6 +1346,35 @@ fn loose_drawing_costs_half_where_it_skips_every_other_row() {
                 exact.abs_diff(loose) < exact.unsigned_abs() / 5,
                 "{shape:x?} in mode {mode:x}: {loose}, not {exact}"
             );
+        }
+    }
+}
+
+#[test]
+fn loose_palette_and_setup_charges_match_exact_per_command() {
+    let mut noise = Noise(0x8ca1_340f);
+    let mut gpus = [Gpu::default(), Gpu::default()];
+    gpus[1].set_loose(true);
+    let mut last = None;
+    let mut palette = 0;
+    for _ in 0..512 {
+        if noise.below(2) == 0 {
+            palette = noise.below(1 << 15);
+        }
+        let depth = noise.below(2);
+        let entries = match last.replace((palette, depth)) {
+            Some(key) if key == (palette, depth) => 0,
+            _ if depth == 0 => 16,
+            _ => 256,
+        };
+        for gpu in &mut gpus {
+            gpu.credit = 0;
+            send(gpu, &[0xe100_0400 | depth << 7]);
+            gpu.credit = 0;
+            // A 1x1 sprite beyond the default clip loads its palette but
+            // fetches no texels. No pixel estimate can hide a missing charge.
+            send(gpu, &[0x6d00_0000, 64, palette << 16]);
+            assert_eq!(-gpu.credit, 2 + 16 + entries, "{palette} at depth {depth}");
         }
     }
 }

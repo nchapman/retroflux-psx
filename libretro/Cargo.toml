@@ -9,6 +9,8 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+# Lab experiments only; never enable in a player build.
+timing-controls = ["native_core/timing-controls"]
 # Build the GPU renderer on a platform that leaves it out below.
 hardware = [
     "native_core/hardware",

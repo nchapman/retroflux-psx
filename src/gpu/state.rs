@@ -187,6 +187,8 @@ impl State for Gpu {
             worker: Worker::default(),
             enhancement: None,
             loose: false,
+            #[cfg(feature = "timing-controls")]
+            draw_cost: Default::default(),
             palette: None,
         })
     }

@@ -160,6 +160,29 @@ mod cue {
     }
 
     #[test]
+    fn rejects_non_psx_layouts_even_if_the_sheet_is_valid() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disc.cue");
+        fs::write(dir.path().join("track.bin"), data())?;
+        let sheet = "FILE track.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00";
+        for unsupported in [
+            sheet.replace("BINARY", "MOTOROLA"),
+            sheet.replace("MODE2/2352", "AUDIO"),
+            sheet.replace("MODE2/2352", "MODE1/2352"),
+            sheet.replace("INDEX", "FLAGS PRE\nINDEX"),
+            sheet.replace("INDEX", "PREGAP 00:00:01\nINDEX"),
+            format!("{sheet}\nINDEX 02 00:00:01"),
+        ] {
+            fs::write(&path, &unsupported)?;
+            assert!(
+                DiscImage::from_content(content(&path)).is_err(),
+                "{unsupported}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn malformed_or_changed_sheets_and_partial_files_fail_closed() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("disc.cue");

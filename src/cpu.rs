@@ -113,6 +113,8 @@ pub struct Cpu {
     overlap: [u8; 32],
     active: usize,
     cache: Cache,
+    #[cfg(feature = "timing-controls")]
+    pub(crate) issue_cost: crate::timing::Cost,
     #[cfg(test)]
     pub(crate) poll_folded: bool,
 }
@@ -136,6 +138,8 @@ impl Default for Cpu {
             overlap: [0; 32],
             active: 0,
             cache: Cache::default(),
+            #[cfg(feature = "timing-controls")]
+            issue_cost: Default::default(),
             #[cfg(test)]
             poll_folded: false,
         }
@@ -155,6 +159,15 @@ impl Cpu {
     /// Virtual address of the instruction to execute next.
     pub fn pc(&self) -> u32 {
         self.pc
+    }
+
+    pub(crate) fn adopt(&mut self, cpu: Self) {
+        #[cfg(feature = "timing-controls")]
+        let cpu = Self {
+            issue_cost: self.issue_cost.restarted(),
+            ..cpu
+        };
+        *self = cpu;
     }
 
     /// Stock-clock cycles since power-on, including stalls and fetches.
@@ -208,7 +221,11 @@ impl Cpu {
     fn tick(&mut self) {
         let overlap = self.active_overlap();
         if *overlap == 0 {
-            self.cycles += 1;
+            #[cfg(not(feature = "timing-controls"))]
+            let tick = 1;
+            #[cfg(feature = "timing-controls")]
+            let tick = u64::from(self.issue_cost.charge(1));
+            self.cycles += tick;
         } else {
             *overlap -= 1;
         }

@@ -4,6 +4,7 @@ use std::io::{Cursor, Write};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playlist;
 
+const FRAME_BYTES: u32 = retroflux_disc::FRAME_BYTES as u32;
 const HUNK: usize = FRAME_BYTES as usize * 4;
 const DATA: &str = "TRACK:1 TYPE:MODE2_RAW SUBTYPE:NONE FRAMES:5";
 const AUDIO: &str =
@@ -20,7 +21,8 @@ fn fixture(tracks: &[&str], hunks: usize) -> Vec<u8> {
         .write_all(&((hunks * HUNK) as u64).to_be_bytes())
         .unwrap();
     header.write_all(&124u64.to_be_bytes()).unwrap();
-    header.write_all(&256u64.to_be_bytes()).unwrap();
+    let metadata = (124 + hunks as u64 * 4).max(256);
+    header.write_all(&metadata.to_be_bytes()).unwrap();
     header.write_all(&(HUNK as u32).to_be_bytes()).unwrap();
     header.write_all(&FRAME_BYTES.to_be_bytes()).unwrap();
     header.set_position(124);
@@ -28,7 +30,7 @@ fn fixture(tracks: &[&str], hunks: usize) -> Vec<u8> {
         header.write_all(&(hunk as u32).to_be_bytes()).unwrap();
     }
     for (i, text) in tracks.iter().enumerate() {
-        let pos = 256 + i as u64 * 512;
+        let pos = metadata + i as u64 * 512;
         header.set_position(pos);
         header
             .write_all(if text.contains("PREGAP") {
@@ -102,6 +104,9 @@ fn invalid_tracks_and_unbounded_geometry_are_rejected() {
         AUDIO.replace("TYPE:AUDIO", "TYPE:MODE1"),
         AUDIO.replace("FRAMES:4", "FRAMES:4294967295"),
         AUDIO.replace("SUBTYPE:NONE", "SUBTYPE:BAD"),
+        AUDIO.replace("POSTGAP:0", "POSTGAP:1"),
+        AUDIO.replace("PGSUB:NONE", "PGSUB:RW"),
+        AUDIO.replace("PGTYPE:VAUDIO", "PGTYPE:VMODE2"),
     ] {
         assert!(
             ChdDisc::from_reader(Cursor::new(fixture(&[DATA, &bad], 3))).is_err(),
@@ -170,12 +175,16 @@ fn short_reads_never_publish_a_partial_or_stale_hunk() {
     bytes.pop();
     assert!(ChdDisc::from_reader(Cursor::new(&bytes)).is_err());
     bytes.push(0);
-    let mut disc = ChdDisc::from_reader(Cursor::new(bytes)).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&bytes).unwrap();
+    let mut disc = ChdDisc::from_reader(file.try_clone().unwrap()).unwrap();
+    // Truncate before the first read so even speculative reads see the EOF.
+    file.set_len((2 * HUNK + 100) as u64).unwrap();
     let first = disc.read_sector(0).unwrap();
-    disc.hunks.source().get_mut().truncate(2 * HUNK + 100);
+    // The shared decoder reports a truncated hunk as invalid image data.
     assert_eq!(
         disc.read_sector(4).unwrap_err().kind(),
-        io::ErrorKind::UnexpectedEof
+        io::ErrorKind::InvalidData
     );
     assert_eq!(disc.read_sector(0).unwrap(), first);
 }
@@ -183,20 +192,25 @@ fn short_reads_never_publish_a_partial_or_stale_hunk() {
 #[test]
 fn reading_ahead_changes_neither_sectors_nor_errors() {
     let track = DATA.replace("FRAMES:5", "FRAMES:24");
-    let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[&track], 6))).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&fixture(&[&track], 6)).unwrap();
+    let mut disc = ChdDisc::from_reader(file.try_clone().unwrap()).unwrap();
     // In order, back, over a hunk that was decoded ahead, and on from there.
     for lba in (0..13).chain(2..9).chain([17, 18, 3]).chain(4..12) {
         let sector = disc.read_sector(lba).unwrap();
         assert_eq!(sector.bytes[..2], [lba as u8, 0xab]);
     }
-    // Hunk 3 is ahead now. The next one is gone.
-    disc.hunks.source().get_mut().truncate(5 * HUNK);
+    // Mount afresh before truncating so no cache can mask the missing data.
+    drop(disc);
+    let mut disc = ChdDisc::from_reader(file.try_clone().unwrap()).unwrap();
+    file.set_len((5 * HUNK) as u64).unwrap();
+    disc.read_sector(8).unwrap();
     for lba in 12..16 {
         assert_eq!(disc.read_sector(lba).unwrap().bytes[0], lba as u8);
     }
     for _ in 0..2 {
         let error = disc.read_sector(16).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
     assert_eq!(disc.read_sector(12).unwrap().bytes[0], 12);
 }
@@ -332,7 +346,7 @@ fn a_large_disc_is_told_from_others_without_reading_all_of_it() -> io::Result<()
     assert_eq!(source.stream_position()?, 0);
     assert_ne!(original, id(&image[1..]));
     let volume_name = 16 * SECTOR_BYTES + 24 + 40;
-    let middle = (size - SAMPLE) / (SAMPLES - 1) * 31;
+    let middle = (size - 65536) / u64::from(SAMPLES - 1) * 31;
     for at in [0, volume_name, middle as usize, image.len() - 1] {
         image[at] = 1;
         assert_ne!(original, id(&image), "changed at {at}");
@@ -360,4 +374,37 @@ fn an_image_that_changes_its_length_is_refused() {
         assert!(fingerprint(&mut Cursor::new(&image), size, SAMPLES).is_err());
         assert!(fingerprint(&mut Cursor::new(&image[..1000]), size, SAMPLES).is_err());
     }
+}
+
+#[test]
+#[ignore = "release-mode sequential disc benchmark"]
+fn time_sequential_chd_reads() -> io::Result<()> {
+    const HUNKS: usize = 2048;
+    let track = DATA.replace("FRAMES:5", &format!("FRAMES:{}", HUNKS * 4));
+    let bytes = fixture(&[&track], HUNKS);
+    let mut file = tempfile::tempfile()?;
+    file.write_all(&bytes)?;
+    let mut disc = ChdDisc::from_reader(file)?;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        for lba in 0..disc.lead_out_lba() {
+            let sector = std::hint::black_box(disc.read_sector(lba)?);
+            assert_eq!(sector.bytes[0], lba as u8);
+        }
+        eprintln!("8192 sectors: {:?}", start.elapsed());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_recorded_first_pregap_occupies_lba_space() -> io::Result<()> {
+    for (mode, start) in [("MODE2_RAW", 0), ("VMODE2_RAW", 2)] {
+        let track = format!("{DATA} PREGAP:2 PGTYPE:{mode} PGSUB:NONE POSTGAP:0");
+        let mut disc = ChdDisc::from_reader(Cursor::new(fixture(&[&track], 2)))?;
+        assert_eq!(disc.tracks()[0].start_lba, start);
+        assert_eq!(disc.lead_out_lba(), 5);
+        assert_eq!(disc.read_sector(0)?.index, u8::from(start == 0));
+        assert_eq!(disc.read_sector(start)?.bytes[0], start as u8);
+    }
+    Ok(())
 }

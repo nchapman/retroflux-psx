@@ -171,3 +171,31 @@ fn sector_zero_must_decode_even_on_a_later_disc() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn state_keys_match_the_original_media_backend() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let chd = dir.path().join("disc.chd");
+    let cue = dir.path().join("disc.cue");
+    let raw = dir.path().join("track.bin");
+    fs::write(&chd, fixture(&[DATA, AUDIO], 3))?;
+    fs::write(&raw, bin(7))?;
+    fs::write(
+        &cue,
+        format!(
+            "\u{feff}{SHEET}\r\nFILE music.bin BINARY\r\nTRACK 02 AUDIO\r\nINDEX 01 00:00:00\r\n"
+        ),
+    )?;
+    fs::write(dir.path().join("music.bin"), [42; SECTOR_BYTES * 60])?;
+    // Captured with the pre-migration backend at 0b4f5dd6.
+    let expected = [
+        "7fa2355d68835c5971e47889f076a1d2357d2b30843dc6b72209b0936c1bcd2e",
+        "686be6a580df1df611b3bfa6f4b290ac8e8d323d8938ebd0811945cfb74b90be",
+        "c90cd15e1ade9fa51074fa6b8aae99fde98d45a186aa40f9ced460ccd323955f",
+    ];
+    for (path, key) in [chd, raw, cue].into_iter().zip(expected) {
+        let id = DiscImage::from_content(content(&path)?)?.identity();
+        assert_eq!(blake3::Hash::from_bytes(id).to_hex().as_str(), key);
+    }
+    Ok(())
+}

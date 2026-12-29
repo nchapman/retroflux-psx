@@ -198,6 +198,10 @@ impl Gpu {
         gpu.canvas.enhanced = self.canvas.enhanced.take();
         gpu.worker = std::mem::take(&mut self.worker);
         gpu.set_loose(self.loose);
+        #[cfg(feature = "timing-controls")]
+        {
+            gpu.draw_cost = self.draw_cost.restarted();
+        }
         *self = gpu;
         self.rebuild_enhanced();
     }

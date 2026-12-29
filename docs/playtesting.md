@@ -104,6 +104,12 @@ matched Beetle through an in-game disc change. It is not part of stock acceptanc
 
 ## Playtesting and diagnosing load failures
 
+Use a self-contained CHD v5 (up to 1 GiB, 100 minutes) with raw Mode 2
+or audio tracks, without recorded subchannels or postgaps. The shared
+`retroflux-disc` reader verifies block checksums and accepts bounded chains
+of hunk references; previous versions accepted only direct references.
+Read-ahead affects host I/O only, not the emulated drive or saved states.
+
 For multi-track BINs **open the CUE, not track 1**. A standalone BIN has
 no track table. BIN/CUE is playtest support, not part of the [CHD replay
 results](../README.md#verification). Use a UTF-8 sheet (≤128 KiB) with consecutive tracks 01–99,
@@ -131,6 +137,7 @@ cargo run --locked --example preflight -- "$DISC" "$SYSTEM_DIRECTORY"
 Point the second argument at the **directory**, not the BIOS. Put the
 regular file `scph5501.bin` directly inside (exact lowercase, 524288 bytes).
 A BLAKE3 mismatch means the dump is not the pinned US revision; renaming a
-different BIOS won't fix it. For CUE errors, check the reported directive
-or track, filename spelling and sector alignment. The pinned libretro
+different BIOS won't fix it. For CUE errors, check the directives,
+filename spelling and sector alignment. Separate quoted filenames from
+`BINARY` with whitespace and omit NUL bytes, even in comments. The pinned libretro
 export does not forward detailed core validation errors.

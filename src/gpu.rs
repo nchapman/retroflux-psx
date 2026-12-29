@@ -46,6 +46,8 @@ pub struct Gpu {
     fifo: VecDeque<u32>,
     pending: Pending,
     credit: i32,
+    #[cfg(feature = "timing-controls")]
+    pub(crate) draw_cost: crate::timing::Cost,
     drawing: Drawing,
     display: Display,
     scan: Scan,
@@ -93,6 +95,8 @@ impl Default for Gpu {
             latch: 0,
             enhancement: None,
             loose: false,
+            #[cfg(feature = "timing-controls")]
+            draw_cost: Default::default(),
             palette: None,
         }
     }
@@ -361,8 +365,21 @@ impl Gpu {
         for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
             *dst = word;
         }
+        #[cfg(feature = "timing-controls")]
+        let before = self.credit;
         self.execute(op, &packet);
+        #[cfg(feature = "timing-controls")]
+        self.scale_draw_charge(before);
         self.limit_debt();
+    }
+
+    // Change only new GP0 work, never outstanding debt from a snapshot.
+    #[cfg(feature = "timing-controls")]
+    fn scale_draw_charge(&mut self, before: i32) {
+        if self.draw_cost.changed() {
+            let cost = self.draw_cost.charge((before - self.credit) as u32);
+            self.credit = (before - cost as i32).max(-MAX_COST);
+        }
     }
 
     /// Run whole commands from many GP0 words at once. Any other timing than

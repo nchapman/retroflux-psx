@@ -221,6 +221,9 @@ impl ReplayWindow<'_> {
                     series.entry(key).or_default().push(n);
                 }
             }
+            // Keep idle work counters but omit opcode buckets absent from the entire window.
+            series
+                .retain(|key, counts| !key.contains(".opcode.") || counts.iter().any(|&n| n != 0));
             Ok(json!({"counters":series}))
         }
         #[cfg(not(feature = "profile"))]

@@ -691,3 +691,18 @@ fn cdda_matrix_saturates_after_shifting_each_channel() {
     assert_eq!(audio.sample(), [i16::MIN, -16385]);
     assert_eq!(audio.sample(), [0, -1]);
 }
+
+#[test]
+fn getlocp_counts_down_virtual_pregap_and_latches_at_lead_out() {
+    let mut drive = Drive::default();
+    let disc = Image::default();
+    assert!(!drive.latch_position(&disc, 4350));
+    assert_eq!(drive.position, [2, 0, 0, 2, 0, 1, 0, 0]);
+    assert!(!drive.latch_position(&disc, 4499));
+    assert_eq!(drive.position, [2, 0, 0, 0, 1, 1, 1, 0x74]);
+    assert!(drive.latch_position(&disc, 4500));
+    assert_eq!(drive.position, [2, 1, 0, 0, 0, 1, 2, 0]);
+    assert!(!drive.latch_position(&disc, 9000));
+    assert_eq!(restored(&drive).position, drive.position);
+    assert_eq!(drive.position, [2, 1, 0, 0, 0, 1, 2, 0]);
+}

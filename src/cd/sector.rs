@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Optical head, synthesized CHD sub-Q, two-frame pipeline and data decoder.
 use super::{Disc, Drive, END, Motion, READY};
+pub(super) use retroflux_disc::msf;
 use std::io;
 
 pub(super) fn bcd(n: u8) -> u8 {
-    (n / 10) << 4 | (n % 10)
+    retroflux_disc::bcd(n.into())
 }
 pub(super) fn from_bcd(n: u8) -> u8 {
     (n >> 4) * 10 + (n & 15)
-}
-pub(super) fn msf(frames: u32) -> [u8; 3] {
-    [frames / 4500, frames / 75 % 60, frames % 75].map(|n| bcd(n as u8))
 }
 pub(super) fn lba(address: &[u8]) -> i32 {
     address[..3]
@@ -55,13 +53,18 @@ impl Drive {
             number -= 1;
             track = disc.track(number);
         }
-        let index = frame >= track.start_lba;
         self.data_track = !track.audio
             && !(frame + 150 < track.start_lba && number > 1 && disc.track(number - 1).audio);
-        let [m, s, f] = msf(frame.abs_diff(track.start_lba));
-        let [am, asec, af] = msf(frame + 150);
-        self.position = [bcd(number), u8::from(index), m, s, f, am, asec, af];
-        index || track.stored_pregap
+        let q = retroflux_disc::Position::at(
+            number,
+            self.data_track,
+            track.start_lba + 150,
+            frame + 150,
+        )
+        .q();
+        self.position[..5].copy_from_slice(&q[1..6]);
+        self.position[5..].copy_from_slice(&q[7..10]);
+        q[2] != 0 || track.stored_pregap
     }
 
     pub(super) fn sector_tick(&mut self, disc: &mut impl Disc) -> io::Result<()> {
