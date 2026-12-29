@@ -1107,6 +1107,170 @@ fn a_loose_picture_is_the_same_without_a_copy() {
 }
 
 #[test]
+fn loose_drawing_takes_about_as_long_however_a_triangle_is_cut_or_textured() {
+    const FULL: [i32; 4] = [0, 0, 256, 256];
+    let point = |x: i32, y: i32| (y as u32) << 16 | (x as u32 & 0xffff);
+    let cost = |loose: bool, triangle: &[u32], page: u32, clip: [i32; 4]| {
+        let mut gpu = Gpu::default();
+        gpu.set_loose(loose);
+        let [left, top, right, bottom] = clip.map(|edge| edge as u32);
+        let bounds = [
+            0xe300_0000 | top << 10 | left,
+            0xe400_0000 | (bottom - 1) << 10 | (right - 1),
+        ];
+        send(&mut gpu, &[0xe100_0400 | page << 7, bounds[0], bounds[1]]);
+        gpu.credit = 0;
+        send(&mut gpu, triangle);
+        -gpu.credit
+    };
+    let check = |name: &str, triangles: &[&[u32]], page: u32, clip: [i32; 4]| {
+        let [exact, loose] = [false, true].map(|loose| {
+            triangles
+                .iter()
+                .map(|t| cost(loose, t, page, clip))
+                .sum::<i32>()
+        });
+        assert!(
+            exact.abs_diff(loose) < exact.unsigned_abs() / 6,
+            "{name}: {loose}, not {exact}"
+        );
+    };
+    let corners = [point(0, 0), point(256, 0), point(0, 256)];
+
+    // Both halves of a square, since what one lacks the other has.
+    let [a, b, c] = corners;
+    let square: [&[u32]; 2] = [
+        &[0x2000_00ff, a, b, c],
+        &[0x2000_00ff, b, c, point(256, 256)],
+    ];
+    check("whole", &square, 0, FULL);
+    check("left half", &square, 0, [0, 0, 128, 256]);
+    check("a strip along the top", &square, 0, [0, 0, 256, 64]);
+    check("a corner", &square, 0, [192, 192, 256, 256]);
+
+    // The last texel along each side, in 4, 8 and 16 bits.
+    for page in 0..3 {
+        for size in [8, 64, 255] {
+            let textured = [
+                0x2400_0080,
+                corners[0],
+                0,
+                corners[1],
+                page << 23 | size,
+                corners[2],
+                size << 8,
+            ];
+            check(
+                &format!("{size} texels in page {page}"),
+                &[&textured],
+                page,
+                FULL,
+            );
+        }
+    }
+}
+
+#[test]
+fn loose_drawing_takes_about_as_long_over_many_random_shapes() {
+    // Estimates may be wrong for one shape, but have to even out for each kind.
+    let mut noise = Noise(0x2545_f491);
+    let mut gpus: [Gpu; 3] = Default::default();
+    gpus[1].set_loose(true);
+    gpus[2].set_loose(true);
+    gpus[2].worker.insist();
+    gpus[2].lend();
+    for op in 0x20..0x80 {
+        // The rest of a quad or a longer line would have to wait until the
+        // start is paid.
+        if op & 8 != 0 && op < 0x60 {
+            continue;
+        }
+        let textured = op & 4 != 0 && !(0x40..0x60).contains(&op);
+        for depth in 0..if textured { 3 } else { 1 } {
+            let mut totals = [0; 3];
+            for _ in 0..400 {
+                let size = 8 << noise.below(6);
+                let scale = 1 + noise.below(3);
+                let at = [noise.below(320), noise.below(240)];
+                let point = |noise: &mut Noise| {
+                    let [x, y] = at.map(|at| (at + noise.below(size)).wrapping_sub(size / 2));
+                    (y & 0x7ff) << 16 | x & 0x7ff
+                };
+                let texel = |noise: &mut Noise| {
+                    let mut along = || noise.below((size * scale / 2).min(256));
+                    along() << 8 | along()
+                };
+                let mut words = vec![op << 24 | 0x80_8080];
+                let corners = match op {
+                    0x20..0x40 => 3,
+                    0x40..0x60 => 2,
+                    _ => 1,
+                };
+                for corner in 0..corners {
+                    if corner > 0 && op & 16 != 0 {
+                        words.push(noise.below(1 << 24));
+                    }
+                    words.push(point(&mut noise));
+                    if textured {
+                        // The page is to the right of what is drawn.
+                        let page = if corner == 1 {
+                            depth << 23 | 8 << 16
+                        } else {
+                            0
+                        };
+                        words.push(page | texel(&mut noise));
+                    }
+                }
+                if op >= 0x60 && op & 0x18 == 0 {
+                    words.push(noise.below(size) << 16 | noise.below(size));
+                }
+                for (gpu, total) in gpus.iter_mut().zip(&mut totals) {
+                    for word in [0xe100_0408 | depth << 7, 0xe300_0000, 0xe403_bd3f] {
+                        // Exact timing waits until the last command is paid.
+                        gpu.credit = 0;
+                        send(gpu, &[word]);
+                    }
+                    gpu.credit = 0;
+                    send(gpu, &words);
+                    *total -= gpu.credit;
+                }
+            }
+            let [exact, loose, on_a_thread] = totals;
+            assert!(
+                exact.abs_diff(loose) < exact.unsigned_abs() / 6,
+                "{op:02x} at depth {depth}: {loose}, not {exact}"
+            );
+            assert_eq!(on_a_thread, loose, "{op:02x} on a thread");
+        }
+    }
+}
+
+#[test]
+fn loose_drawing_pays_for_each_new_palette() {
+    // Tiny sprites in 4 and 8 bits, so that palettes are most of the cost.
+    for (page, entries) in [(0, 16), (1, 256)] {
+        let cost = |loose: bool, palettes: [u32; 4]| {
+            let mut gpu = Gpu::default();
+            gpu.set_loose(loose);
+            send(
+                &mut gpu,
+                &[0xe100_0400 | page << 7, 0xe300_0000, 0xe407_ffff],
+            );
+            palettes.map(|palette| {
+                gpu.credit = 0;
+                send(&mut gpu, &[0x6d00_0000, 0, palette << 22]);
+                -gpu.credit
+            })
+        };
+        for loose in [false, true] {
+            let [first, again, other, back] = cost(loose, [1, 1, 2, 1]);
+            assert!(first >= again + entries, "{loose}: {first}, then {again}");
+            assert_eq!([other, back], [again + entries; 2], "{loose}");
+        }
+    }
+}
+
+#[test]
 fn loose_drawing_costs_half_where_it_skips_every_other_row() {
     // Bounds, then a rectangle and triangles: plain, blended, textured, shaded.
     const SHAPES: [&[u32]; 5] = [

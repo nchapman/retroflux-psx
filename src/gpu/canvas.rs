@@ -69,6 +69,8 @@ impl Op {
         match self {
             Self::Triangle(t) => t.estimate(),
             Self::Rectangle(r) => r.estimate(),
+            // Only asked for when it changes, so it has to be read.
+            Self::Palette(clut) => clut.count as i32,
             _ => 0,
         }
     }

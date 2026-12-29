@@ -313,15 +313,10 @@ impl Style {
         }
     }
 
-    /// About what this many pixels cost, if a plain one costs a clock.
-    fn estimate(&self, pixels: i32) -> i32 {
+    /// What this many pixels cost without their texture.
+    fn fill(&self, pixels: i32) -> i32 {
         let blending = if self.reads_back() { pixels / 2 } else { 0 };
-        pixels + blending + self.estimate_lines(pixels)
-    }
-
-    // Texture lines cost four clocks, and last for some ten pixels.
-    fn estimate_lines(&self, pixels: i32) -> i32 {
-        if self.op & 4 != 0 { pixels * 2 / 5 } else { 0 }
+        pixels + blending
     }
 
     /// Whether pixels depend on what was there.
@@ -401,7 +396,14 @@ impl Rectangle {
         let [left, top, right, bottom] = self.style.bounds;
         let width = (right.min(x + w) - left.max(x)).max(0);
         let height = (bottom.min(y + h) - top.max(y)).max(0);
-        self.style.estimate(self.style.drawn(width * height))
+        let pixels = self.style.drawn(width * height);
+        // A line takes four clocks and has 16, 8 or 4 texels, never stretched.
+        let lines = if self.style.op & 4 != 0 {
+            pixels >> (2 - self.style.depth())
+        } else {
+            0
+        };
+        self.style.fill(pixels) + lines
     }
 
     pub fn enhance(&self, picture: &mut Enhanced, source: Source<'_>) {
@@ -536,20 +538,55 @@ impl Triangle {
 
     /// Roughly what [`Self::draw`] charges, without walking the rows.
     pub fn estimate(&self) -> i32 {
-        let [a, b, c] = self.corners;
-        let area = ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs() / 2;
+        let doubled = i64::from(self.across(|p| p.x, |p| p.y).abs());
+        if doubled == 0 {
+            return 0;
+        }
         let [x0, y0, x1, y1] = triangle_area(self.corners);
         let [left, top, right, bottom] = self.style.bounds;
         let width = (x1.min(right) - x0.max(left)).max(0);
         let height = (y1.min(bottom) - y0.max(top)).max(0);
-        // The visible part cannot be larger than its bounds.
-        let pixels = self.style.drawn(area.min(width * height));
-        if self.style.op & 0x14 != 0 {
-            // These cost the same whether they blend or not.
-            pixels * 2 + self.style.estimate_lines(pixels)
-        } else {
-            self.style.estimate(pixels)
+        let (all, visible) = ((x1 - x0) * (y1 - y0), width * height);
+        // The same share of the triangle is visible as of its bounds. That is
+        // wrong for one, but evens out over a frame.
+        let mut area = doubled / 2;
+        if visible < all {
+            area = area * i64::from(visible) / i64::from(all);
         }
+        let pixels = self.style.drawn(area as i32);
+        // Shading and textures cost the same whether they blend or not.
+        let fill = if self.style.op & 0x14 != 0 {
+            pixels * 2
+        } else {
+            self.style.fill(pixels)
+        };
+        fill + self.estimate_lines(pixels, doubled)
+    }
+
+    /// What the texture lines cost, given twice the area of the whole triangle.
+    fn estimate_lines(&self, pixels: i32, doubled: i64) -> i32 {
+        if self.style.op & 4 == 0 {
+            return 0;
+        }
+        let depth = self.style.depth();
+        // How often a step to the right reaches another line, and a step down.
+        // Stretched textures stay on the same one for longer.
+        let steps = |along: fn(&Vertex) -> i32| {
+            let u = self.across(|p| p.attr[3], along).abs() >> (4 - depth);
+            let v = self.across(|p| p.attr[4], along).abs();
+            i64::from(u + v).min(doubled)
+        };
+        let fetched = i64::from(pixels) * steps(|p| p.y) / doubled * steps(|p| p.x) / doubled;
+        // Shrunken textures reach a new line with every pixel, but other
+        // shapes have often fetched it before.
+        let most = if depth == 2 { pixels } else { pixels * 3 / 5 };
+        (fetched as i32 * 4).min(most)
+    }
+
+    /// The cross product of two edges, by any two of what corners have.
+    fn across(&self, x: fn(&Vertex) -> i32, y: fn(&Vertex) -> i32) -> i32 {
+        let [a, b, c] = &self.corners;
+        (x(b) - x(a)) * (y(c) - y(a)) - (x(c) - x(a)) * (y(b) - y(a))
     }
 
     // Mapping one half of a quad differently would tear its texture.
