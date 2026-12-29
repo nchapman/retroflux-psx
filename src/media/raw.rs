@@ -5,7 +5,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod cue;
 
-use super::{ChdDisc, SECTOR_BYTES, Sector, SectorType, Track, invalid, layout, locate, sector};
+use super::{
+    ChdDisc, SAMPLES, SECTOR_BYTES, Sector, SectorType, Track, fingerprint, invalid, layout,
+    locate, sector,
+};
 use retroflux_sdk::PathContent;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -56,8 +59,7 @@ impl DiscImage {
             return ChdDisc::from_content(content).map(Self::from);
         }
         if mode_two(&header) {
-            let sectors = frame_count(content.size)?;
-            return Ok(Self::single_bin(content.file, sectors, content.content_id));
+            return Self::single_bin(content.file, content.size);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return cue::mount(content).map(|raw| Self(Backend::Raw(raw)));
@@ -65,8 +67,10 @@ impl DiscImage {
         Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
     }
 
-    fn single_bin(file: File, sectors: u32, identity: [u8; 32]) -> Self {
-        Self(Backend::Raw(Raw {
+    fn single_bin(mut file: File, size: u64) -> io::Result<Self> {
+        let sectors = frame_count(size)?;
+        let identity = fingerprint(&mut file, size, SAMPLES)?;
+        Ok(Self(Backend::Raw(Raw {
             files: vec![file],
             file_indices: vec![0],
             tracks: vec![Track {
@@ -80,21 +84,18 @@ impl DiscImage {
             }],
             lead_out: sectors,
             identity,
-        }))
+        })))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn open_bin(mut file: File) -> io::Result<Self> {
         let size = file.metadata()?.len();
-        let sectors = frame_count(size)?;
         let mut header = [0; 16];
         file.read_exact(&mut header)?;
         if !mode_two(&header) {
             return Err(invalid("expected a raw MODE2/2352 BIN with sector sync"));
         }
-        file.rewind()?;
-        let id = super::content_id(&mut file, size)?;
-        Ok(Self::single_bin(file, sectors, id))
+        Self::single_bin(file, size)
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -103,7 +104,9 @@ impl DiscImage {
         cue::mount_in(dir, &text, &id).map(|raw| Self(Backend::Raw(raw)))
     }
 
-    /// State binding, including the contents of every referenced BIN.
+    /// What tells this disc from others, for saved states: the size and samples
+    /// of the image, or of a sheet's text and every BIN that it names. For
+    /// recordings, use the SDK's content ID instead.
     pub fn identity(&self) -> [u8; 32] {
         match &self.0 {
             Backend::Chd(d) => d.identity(),

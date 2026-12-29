@@ -107,28 +107,13 @@ fn divider_masks_completion_irqs_and_receive_replication() {
 }
 
 #[test]
-fn formatted_card_matches_reference_load_sha256() {
-    // Use the standard library of the project's Python tooling, not a second
-    // implementation of SHA-256 in the emulator.
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+fn formatted_card_matches_reference() {
+    // Of the same bytes as SHA-256 78b6d4ac9ab4d23caf7e5f04f83539bf5d994cccfb0a709d14ac53d05c8e21ef.
     let io = FrontIo::default();
     assert_eq!(io.card().len(), 131072);
-    let mut digest = Command::new("python3")
-        .args([
-            "-c",
-            "import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    digest.stdin.take().unwrap().write_all(io.card()).unwrap();
-    let result = digest.wait_with_output().unwrap();
-    assert!(result.status.success());
     assert_eq!(
-        result.stdout,
-        b"78b6d4ac9ab4d23caf7e5f04f83539bf5d994cccfb0a709d14ac53d05c8e21ef\n"
+        blake3::hash(io.card()).to_hex().as_str(),
+        "8c4dd51e81d4aee4429f4a368150ddd0dc60d27ea7980ec69a08c2a653acb732"
     );
 }
 

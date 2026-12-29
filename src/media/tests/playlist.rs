@@ -5,14 +5,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 fn content(path: &Path) -> io::Result<PathContent> {
-    let bytes = fs::read(path)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update(&[1]).update(&bytes);
-    Ok(PathContent {
-        file: File::open(path)?,
-        size: bytes.len() as u64,
-        content_id: *hash.finalize().as_bytes(),
-    })
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok(PathContent { file, size })
 }
 
 fn bin(marker: u8) -> [u8; SECTOR_BYTES] {
@@ -70,9 +65,6 @@ fn only_a_verified_m3u_can_name_discs() -> io::Result<()> {
     let list = root.path().join("set.m3u");
     fs::write(&list, "track.bin")?;
     assert_eq!(open_set(content(&list)?)?.len(), 1);
-    let mut bad = content(&list)?;
-    bad.content_id[0] ^= 1;
-    assert!(open_set(bad).is_err());
     let mut bad = content(&list)?;
     bad.size += 1;
     assert!(open_set(bad).is_err());

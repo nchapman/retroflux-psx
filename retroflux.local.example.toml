@@ -2,7 +2,7 @@
 [paths]
 reference = "/absolute/path/to/trusted_reference.dylib"
 candidate = "target/release/libretroflux_psx_libretro.dylib"
-# Parent of PS/ containing the single-disc CHDs.
+# Parent of PlayStation/ containing the single-disc CHDs.
 content = "/absolute/path/to/private/content"
 
 [paths.firmware]

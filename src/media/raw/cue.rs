@@ -2,7 +2,7 @@
 //! FILE boundaries reset offsets; INDEX 00 occupies file space, PREGAP does not.
 //! See Beetle PSX 0e58788, mednafen/cdrom/CDAccess_Image.c, CUE layout fixup.
 
-use super::{Raw, SectorType, Track, frame_count, invalid, layout, mode_two};
+use super::{Raw, SAMPLES, SectorType, Track, fingerprint, frame_count, invalid, layout, mode_two};
 use crate::media::siblings;
 use retroflux_sdk::PathContent;
 use std::fs::File;
@@ -150,8 +150,7 @@ pub(super) fn mount(content: PathContent) -> io::Result<Raw> {
         ));
     }
     let dir = siblings::directory(&content.file, &path)?;
-    let id = content.content_id;
-    let text = siblings::verified_text(content, "CUE")?;
+    let (text, id) = siblings::verified_text(content, "CUE")?;
     mount_in(&dir, &text, &id)
 }
 
@@ -164,9 +163,10 @@ pub(super) fn mount_in(dir: &File, text: &str, id: &[u8; 32]) -> io::Result<Raw>
         lead_out: 0,
         identity: [0; 32],
     };
-    // Length prefixes distinguish different FILE boundaries over the same bytes.
+    // Each BIN adds its size, which distinguishes other boundaries over the
+    // same bytes.
     let mut hash = blake3::Hasher::new();
-    hash.update(b"PSX-CUE-v1\0").update(id);
+    hash.update(b"PSX-CUE-v2\0").update(id);
     let mut frames = 0;
     let mut total = 0;
     for (i, t) in entries.iter().enumerate() {
@@ -188,12 +188,10 @@ pub(super) fn mount_in(dir: &File, text: &str, id: &[u8; 32]) -> io::Result<Raw>
             if total > layout::MAX_FRAMES {
                 return Err(invalid("combined BIN files exceed 100 minutes"));
             }
-            let before = hash.count();
-            hash.update(&size.to_le_bytes())
-                .update_reader(file.by_ref().take(size))?;
-            if hash.count() - before != size + 8 || file.metadata()?.len() != size {
-                return Err(invalid("BIN length changed during load"));
-            }
+            // There can be 99. Those after the data are music, and their sizes
+            // already say much.
+            let samples = if i == 0 { SAMPLES } else { 2 };
+            hash.update(&fingerprint(&mut file, size, samples)?);
             raw.files.push(file);
         }
         let end = entries

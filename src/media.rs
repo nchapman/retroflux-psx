@@ -105,7 +105,7 @@ pub struct ChdDisc<R: Read + Seek = File> {
 }
 
 impl ChdDisc {
-    /// Reuse the SDK's verified container identity and open descriptor.
+    /// Mount the image that the SDK opened, with the same descriptor.
     ///
     /// # Errors
     /// Returns an error for a changed length or unsupported layout.
@@ -113,10 +113,10 @@ impl ChdDisc {
         if content.file.metadata()?.len() != content.size {
             return Err(invalid("disc length changed during load"));
         }
-        Self::mount(content.file, content.size, content.content_id)
+        Self::from_reader(content.file)
     }
 
-    /// Open and hash the same file handle used for all subsequent reads.
+    /// Open an image, and keep the handle for all subsequent reads.
     ///
     /// # Errors
     /// Returns file access or [`Self::from_reader`] errors.
@@ -136,12 +136,7 @@ impl<R: Read + Seek> ChdDisc<R> {
         if byte_len > layout::MAX_IMAGE_BYTES {
             return Err(invalid("CHD exceeds the maximum container size"));
         }
-        source.rewind()?;
-        let identity = content_id(&mut source, byte_len)?;
-        Self::mount(source, byte_len, identity)
-    }
-
-    fn mount(mut source: R, byte_len: u64, identity: [u8; 32]) -> io::Result<Self> {
+        let identity = fingerprint(&mut source, byte_len, SAMPLES)?;
         let (tracks, lead_out) = layout::read(&mut source, byte_len)?;
         source.rewind()?;
         let image = decode(|| Chd::open(source, None))?;
@@ -155,7 +150,7 @@ impl<R: Read + Seek> ChdDisc<R> {
         })
     }
 
-    /// Retroflux recording content ID: BLAKE3 of `0x01` followed by the entire CHD.
+    /// What tells this container from others. See [`DiscImage::identity`].
     pub fn identity(&self) -> [u8; 32] {
         self.identity
     }
@@ -224,18 +219,42 @@ fn sector(track: Track, lba: u32, bytes: [u8; SECTOR_BYTES]) -> Sector {
     }
 }
 
-// Match retroflux-recording::content_id(Some(reader)): hash the marker and
-// all bytes on the retained handle, including any trailing container data.
-fn content_id(source: &mut impl Read, size: u64) -> io::Result<[u8; 32]> {
+// Enough for the first to include a disc's volume name and dates, which start
+// 16 sectors in.
+const SAMPLE: u64 = 64 << 10;
+const SAMPLES: u64 = 64;
+
+// Reading a whole disc from an SD card takes up to a minute, so read at most this
+// many samples of it. That tells discs apart, but does not prove that every byte
+// of two is the same. Leaves the source at its start.
+fn fingerprint(source: &mut (impl Read + Seek), size: u64, samples: u64) -> io::Result<[u8; 32]> {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[1])
-        .update_reader(source.by_ref().take(size))?;
-    if hash.count() - 1 != size {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    hash.update(&size.to_le_bytes());
+    if size <= samples * SAMPLE {
+        source.rewind()?;
+        let read = io::copy(&mut source.by_ref().take(size), &mut hash)?;
+        if read != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    } else {
+        // Evenly spaced, from the header to the very end.
+        let last = size - SAMPLE;
+        let mut sample = vec![0; SAMPLE as usize];
+        for index in 0..samples {
+            let start = if index == samples - 1 {
+                last
+            } else {
+                last / (samples - 1) * index
+            };
+            source.seek(SeekFrom::Start(start))?;
+            source.read_exact(&mut sample)?;
+            hash.update(&sample);
+        }
     }
     if source.read(&mut [0])? != 0 {
         return Err(invalid("disc length changed during load"));
     }
+    source.rewind()?;
     Ok(*hash.finalize().as_bytes())
 }
 

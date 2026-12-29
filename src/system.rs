@@ -1253,7 +1253,7 @@ mod tests {
             })
             .collect();
         let play = |loose: bool| {
-            let mut machine = discs::with_sectors([(1, sectors.clone())]);
+            let mut machine = discs::with_sectors([sectors.clone()]);
             if loose && !machine.recompile(true) {
                 return None;
             }

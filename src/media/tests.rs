@@ -232,10 +232,12 @@ fn cd_zlib_map_and_hunk_checksums_are_verified() {
 
 #[test]
 fn path_and_reader_identify_all_bytes_even_past_the_last_hunk() -> io::Result<()> {
-    let bytes = fixture(&[DATA], 2);
+    let mut bytes = fixture(&[DATA], 2);
     let reader = ChdDisc::from_reader(Cursor::new(bytes.clone()))?;
-    let expected = blake3::hash(&[&[1][..], &bytes].concat());
-    assert_eq!(reader.identity(), *expected.as_bytes());
+    bytes.push(1);
+    let longer = ChdDisc::from_reader(Cursor::new(bytes.clone()))?;
+    assert_ne!(reader.identity(), longer.identity());
+    bytes.pop();
     let path = std::env::temp_dir().join(format!("psx-media-{}.chd", std::process::id()));
     let mut file = File::create_new(&path)?;
     file.write_all(&bytes)?;
@@ -284,7 +286,6 @@ fn sdk_mount_keeps_chd_identity_and_drive_layout() -> io::Result<()> {
     let mut mounted = DiscImage::from_content(retroflux_sdk::PathContent {
         file,
         size: bytes.len() as u64,
-        content_id: expected.identity(),
     })?;
     assert_eq!(mounted.identity(), expected.identity());
     assert_eq!(mounted.tracks(), expected.tracks());
@@ -296,4 +297,67 @@ fn sdk_mount_keeps_chd_identity_and_drive_layout() -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// A source that counts what is read from it.
+struct Counted<R>(R, u64);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = self.0.read(bytes)?;
+        self.1 += count as u64;
+        Ok(count)
+    }
+}
+
+impl<R: Seek> Seek for Counted<R> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+fn id(image: &[u8]) -> [u8; 32] {
+    fingerprint(&mut Cursor::new(image), image.len() as u64, SAMPLES).unwrap()
+}
+
+#[test]
+fn a_large_disc_is_told_from_others_without_reading_all_of_it() -> io::Result<()> {
+    let mut image = vec![0; 100 << 20];
+    let size = image.len() as u64;
+
+    let mut source = Counted(Cursor::new(&image), 0);
+    let original = fingerprint(&mut source, size, SAMPLES)?;
+
+    assert!(source.1 <= 4 << 20, "read {} bytes", source.1);
+    assert_eq!(source.stream_position()?, 0);
+    assert_ne!(original, id(&image[1..]));
+    let volume_name = 16 * SECTOR_BYTES + 24 + 40;
+    let middle = (size - SAMPLE) / (SAMPLES - 1) * 31;
+    for at in [0, volume_name, middle as usize, image.len() - 1] {
+        image[at] = 1;
+        assert_ne!(original, id(&image), "changed at {at}");
+        image[at] = 0;
+    }
+    assert_eq!(original, id(&image));
+    Ok(())
+}
+
+#[test]
+fn every_byte_of_a_small_disc_counts() {
+    let mut image = vec![0; 4 << 20];
+    let original = id(&image);
+    for at in [123_456, image.len() - 1] {
+        image[at] = 1;
+        assert_ne!(original, id(&image));
+        image[at] = 0;
+    }
+}
+
+#[test]
+fn an_image_that_changes_its_length_is_refused() {
+    let image = vec![0; 40 << 20];
+    for size in [1 << 20, 36 << 20, 50 << 20] {
+        assert!(fingerprint(&mut Cursor::new(&image), size, SAMPLES).is_err());
+        assert!(fingerprint(&mut Cursor::new(&image[..1000]), size, SAMPLES).is_err());
+    }
 }

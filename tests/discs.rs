@@ -4,14 +4,9 @@ use retroflux_sdk::PathContent;
 use std::{fs, io, path::Path};
 
 fn content(path: &Path) -> PathContent {
-    let bytes = fs::read(path).unwrap();
-    let mut hash = blake3::Hasher::new();
-    hash.update(&[1]).update(&bytes);
-    PathContent {
-        file: fs::File::open(path).unwrap(),
-        size: bytes.len() as u64,
-        content_id: *hash.finalize().as_bytes(),
-    }
+    let file = fs::File::open(path).unwrap();
+    let size = file.metadata().unwrap().len();
+    PathContent { file, size }
 }
 
 fn data() -> Vec<u8> {
@@ -25,15 +20,12 @@ fn data() -> Vec<u8> {
 }
 
 #[test]
-fn raw_bin_uses_original_descriptor_and_whole_file_identity() -> io::Result<()> {
+fn raw_bin_uses_original_descriptor() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("one.BIN");
     let mut bytes = data();
     fs::write(&path, &bytes)?;
-    let input = content(&path);
-    let id = input.content_id;
-    let mut disc = DiscImage::from_content(input)?;
-    assert_eq!(disc.identity(), id);
+    let mut disc = DiscImage::from_content(content(&path))?;
     assert_eq!(disc.lead_out_lba(), 2);
     assert_eq!(disc.tracks()[0].kind, SectorType::Mode2Raw);
     assert_eq!(disc.read_sector(1)?.bytes[24], 5);
@@ -72,7 +64,6 @@ mod cue {
         fs::write(&path, SHEET)?;
         let mut disc = DiscImage::from_content(content(&path))?;
         let id = disc.identity();
-        assert_ne!(id, content(&path).content_id);
         assert_eq!(DiscImage::from_content(content(&path))?.identity(), id);
         assert_eq!(disc.tracks().len(), 3);
         assert_eq!(disc.tracks()[0].sectors, 2);
@@ -94,6 +85,30 @@ mod cue {
         let mut replaced = DiscImage::from_content(content(&path))?;
         assert_ne!(replaced.identity(), id);
         assert_eq!(replaced.read_sector(154)?.bytes[0], 9);
+        Ok(())
+    }
+
+    #[test]
+    fn a_sheet_reads_only_the_ends_of_its_music() -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("game.cue");
+        let sheet = "FILE data.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00\nFILE music.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00";
+        fs::write(&path, sheet)?;
+        fs::write(dir.path().join("data.bin"), data())?;
+        let music = fs::File::create(dir.path().join("music.bin"))?;
+        let size = 4000 * SECTOR_BYTES as u64;
+        music.set_len(size)?;
+        let id = || DiscImage::from_content(content(&path)).map(|disc| disc.identity());
+        let original = id()?;
+        // Not read, so a disc with many tracks starts quickly.
+        music.write_all_at(&[1], size / 2)?;
+        assert_eq!(id()?, original);
+        for at in [0, size - 1] {
+            music.write_all_at(&[1], at)?;
+            assert_ne!(id()?, original, "changed at {at}");
+            music.write_all_at(&[0], at)?;
+        }
         Ok(())
     }
 
@@ -167,7 +182,7 @@ mod cue {
         }
         fs::write(&path, format!("{head}INDEX 01 00:00:00"))?;
         let mut changed = content(&path);
-        changed.content_id[0] ^= 1;
+        changed.size += 1;
         assert!(DiscImage::from_content(changed).is_err());
         fs::write(&bin, [0; SECTOR_BYTES - 1])?;
         assert!(DiscImage::from_content(content(&path)).is_err());

@@ -11,7 +11,7 @@ pub(super) fn make(order: impl IntoIterator<Item = u8>) -> System {
     with_sectors(order.into_iter().map(|marker| {
         let mut bytes = sector();
         bytes[24] = marker;
-        (marker, vec![bytes])
+        vec![bytes]
     }))
 }
 
@@ -26,22 +26,19 @@ pub(super) fn sector() -> [u8; SECTOR_BYTES] {
 
 /// A console that loops, with these discs.
 #[cfg(test)]
-pub(super) fn with_sectors(
-    discs: impl IntoIterator<Item = (u8, Vec<[u8; SECTOR_BYTES]>)>,
-) -> System {
+pub(super) fn with_sectors(discs: impl IntoIterator<Item = Vec<[u8; SECTOR_BYTES]>>) -> System {
     use crate::{bus::Memory, media::DiscImage};
     use retroflux_sdk::PathContent;
     use std::io::{Seek, Write};
 
     let mut system = System::from_memory(Memory::with_program(&[0x1000_ffff, 0]));
-    for (marker, sectors) in discs {
+    for sectors in discs {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(sectors.as_flattened()).unwrap();
         file.rewind().unwrap();
         let disc = DiscImage::from_content(PathContent {
             file,
             size: (sectors.len() * SECTOR_BYTES) as u64,
-            content_id: [marker; 32],
         })
         .unwrap();
         system.bus.discs.push(disc);
