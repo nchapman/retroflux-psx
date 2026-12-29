@@ -107,6 +107,21 @@ revision. That revision accepts `chd|cue|bin|m3u` on macOS and Linux, and
 the GPU renderer: macOS and 64-bit Linux. The others draw enhanced pictures in
 software and offer no renderer option.
 
+## Audio qualification
+
+- **Hardware fidelity.** Check key delay, ADPCM history, interpolation and alternating reverb in `src/spu/tests.rs`. A reference match alone does not measure the physical SPU or output stage. Independent hardware captures are still needed.
+- **Signal integrity.** Verify that grouped synthesis matches single samples, including pending stereo pairs and fractional phase across restore. Compare the SPU-only drain separately from whole-machine CD playback.
+- **Playback quality.** Capture the 44,100 Hz guest output before host conversion. Check queue depth, underruns, drops and latency separately on desktop and handheld. Level-matched listening during pause, resume and rate changes is still needed.
+
+For an output-preserving change require identical sample counts, PCM digests
+and restored output, and no new steady-state allocations. The historical
+[paired calibration](https://github.com/nchapman/retroflux/blob/c3f47c0b7dec7b9ec516ce0c4f8c6b4bda75ba4e/docs/dsp.md#post-review-calibration)
+measured 142,771 ns p95 per 735-pair window (not a game frame) on `spu/cd`.
+Use that result as a reference, not a portable time limit. Recalibrate with
+identical builds on the test host, then alternate base and candidate.
+Investigate repeatable slowdowns outside the same-build noise on each
+workload. Record intentional sound changes against a separate audio baseline.
+
 ## Public checks
 
 Start with `mise run check`. The two lint reviews, `mise run lint:strict`
