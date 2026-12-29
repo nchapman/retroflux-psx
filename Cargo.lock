@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-psx"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "retroflux-psx-libretro"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "retroflux-libretro-export",

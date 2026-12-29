@@ -6,7 +6,7 @@ A Sony PlayStation emulator for Retroflux and libretro, ported from Beetle PSX t
 
 ## Quick start
 
-1. Download the [v0.2.1 ZIP](https://github.com/nchapman/retroflux-psx/releases/tag/v0.2.1) for your frontend's OS and CPU.
+1. Download the [v0.3.0 ZIP](https://github.com/nchapman/retroflux-psx/releases/tag/v0.3.0) for your frontend's OS and CPU.
    Verify it against `SHA256SUMS`. In RetroArch, extract the library to **Cores** and `retroflux_psx_libretro.info`
    to **Core Info**.
 2. Put your US BIOS `scph5501.bin` directly in the frontend's **System**
@@ -21,13 +21,13 @@ Other regions and fast boot aren't supported. The core needs a full file
 path; it can't launch from bytes or without content. Native SDK hosts supply
 firmware separately.
 
-**v0.2.1** also offers a [second digital pad](#controllers-and-second-card-playtesting-only)
-and a [second card](#second-memory-card). **Build `main`** for DualShock,
+The core also offers a [second digital pad](#controllers-and-second-card-playtesting-only)
+and a [second card](#second-memory-card). Version 0.3.0 adds DualShock,
 rumble and [multi-disc playlists](#multi-disc-games-playtesting-only).
 
 ## Controllers and second card (playtesting only)
 
-Set pad types before loading a game. On `main`, DualShock starts in analog
+Set pad types before loading a game. DualShock starts in analog
 mode and rumble requires host support. See [controller settings](docs/playtesting.md#controllers-and-second-card-playtesting-only)
 for both ports, analog switching and startup options.
 
@@ -36,7 +36,7 @@ for both ports, analog switching and startup options.
 **Back up your save and use a separate save directory before enabling slot 2.**
 Two cards double the raw save size from 128 to 256 KiB. Follow the
 [card migration instructions](docs/playtesting.md#second-memory-card) to preserve slot 1.
-Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with `main`.
+Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with v0.3.0.
 
 ## Enhanced graphics (playtesting only)
 
@@ -63,7 +63,7 @@ draws the next one. [How it works](PLAN.md#enhanced-pictures).
 
 ## Multi-disc games (playtesting only)
 
-On `main` for macOS and Linux, launch the `.m3u` playlist, not an individual
+On macOS and Linux, launch the `.m3u` playlist, not an individual
 image. Use the **Disc command** core option to open the tray and select the
 next disc. See [playlist format and disc swaps](docs/playtesting.md#multi-disc-games-playtesting-only).
 
@@ -81,7 +81,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/8ab5880435e65e5b7324205ec82e8747912081e8).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/1f078270a3d43083b900229e40a10fb12e00f94d).
 These steps need no BIOS, disc or reference core:
 
 ```sh
@@ -93,8 +93,8 @@ mise run build:export
 
 `check` verifies formatting, runs Clippy, builds docs and code, and runs
 the public tests. `build:export` writes the library to `target/release/`.
-Releases are also compiled around recorded play. For the same optimization,
-use Python 3.12+ and run `RETROFLUX_PGO=1 mise run build:export`.
+v0.3.0 uses the standard release build without profile-guided optimization.
+The existing play profiles need to be refreshed before opting back in.
 The native [SDK adapter](src/lib.rs) and [libretro export](libretro/) run the
 same [PlayStation machine](src/system.rs).
 

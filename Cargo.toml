@@ -19,7 +19,7 @@ retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev =
 retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "1f078270a3d43083b900229e40a10fb12e00f94d" }
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 publish = false
 license = "GPL-2.0-or-later"
