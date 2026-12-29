@@ -90,15 +90,15 @@ pub(super) fn open(dir: &File, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn verified_text(content: PathContent, kind: &str) -> io::Result<String> {
+pub(super) fn verified_text(content: PathContent, kind: &str) -> io::Result<(String, [u8; 32])> {
     let (text, id) = text(content.file, kind)?;
-    if text.len() as u64 != content.size || id != content.content_id {
+    if text.len() as u64 != content.size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{kind} changed during load"),
         ));
     }
-    Ok(text)
+    Ok((text, id))
 }
 
 pub(super) fn text(mut file: File, kind: &str) -> io::Result<(String, [u8; 32])> {

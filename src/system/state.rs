@@ -187,7 +187,6 @@ mod tests {
             let disc = DiscImage::from_content(PathContent {
                 file: fs::File::open(path)?,
                 size: sheet.len() as u64,
-                content_id,
             })?;
             let mut system = System::from_memory(Memory::with_program(&[]));
             system.bus.discs.push(disc);

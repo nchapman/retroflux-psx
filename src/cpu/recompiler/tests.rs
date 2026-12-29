@@ -784,6 +784,35 @@ fn the_scratchpad_takes_as_long_wherever_its_address_came_from() {
     }
 }
 
+#[test]
+fn uncached_ram_reads_the_same_and_takes_as_long() {
+    for steal in [0, 7] {
+        let mut start = cpu(&[(25, 0xa000_0000 | DATA), (26, 0x8000_0000 | DATA)]);
+        start.set_dma_cycle_steal(steal);
+        for (name, load) in [
+            ("lb", 0x8328_0003),
+            ("lbu", 0x9328_0003),
+            ("lh", 0x8728_0002),
+            ("lhu", 0x9728_0002),
+            ("lw", 0x8f28_0000),
+            ("lwl", 0x8b28_0001),
+            ("lwr", 0x9b28_0002),
+            ("lwc2", 0xcb28_0000),
+        ] {
+            let program = [
+                0x3c0a_89ab, // lui r10,0x89ab
+                0x354a_cdef, // ori r10,r10,0xcdef
+                0xaf4a_0000, // sw r10,0(r26)
+                load,
+                0x2529_0001, // addiu r9,r9,1
+                0x4809_4000, // mfc2 r9,r8
+            ];
+            compare(&program, &start, name);
+            assert_takes_as_long_from(&program, &start, &format!("{name}, steal {steal}"));
+        }
+    }
+}
+
 // As `cpu`, but where fetches go through the instruction cache.
 fn cached(registers: &[(usize, u32)]) -> Cpu {
     let mut cpu = cpu(registers);

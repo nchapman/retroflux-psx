@@ -80,7 +80,7 @@ regions and disc swaps are outside this gate. No prior saves or states at startu
 - **Host integration.** The original in-memory loader failed before frame 0:
   Crash's CHD is 464,272,975 bytes, above the 256 MiB limit. Keep bounded
   full-path CHD loading rather than raising the limit. Prove identical
-  whole-image identity and sector reads in both adapters. Exercise oversized
+  disc identity and sector reads in both adapters. Exercise oversized
   synthetic media, cross-hunk reads, truncation, invalid tracks and reopen.
   Check firmware name, size and digest before boot. Missing or altered firmware
   blocked reference preflight; enabling BIOS skip on the comparison side

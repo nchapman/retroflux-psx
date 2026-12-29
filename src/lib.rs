@@ -139,9 +139,10 @@ impl Core {
     /// Returns the mounted set identity used by snapshots and suitable for
     /// keying host saves. Keep different card layouts separate. An M3U binds
     /// every image in playlist order, independent of which disc is inserted.
-    /// A single image keeps its original identity.
+    /// A single image keeps its own identity.
     ///
-    /// For CUE media this covers the sheet and every referenced sibling BIN.
+    /// This covers the size and samples of a large image, not all of it. For CUE
+    /// media it covers the sheet and every referenced sibling BIN in that way.
     /// The SDK recording ID covers only the selected file; use it for recordings
     /// rather than substituting this disc identity.
     pub fn disc_id(&self) -> [u8; 32] {

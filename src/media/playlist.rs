@@ -16,7 +16,7 @@ const MAX_PATH_BYTES: usize = 2048;
 pub(super) fn open(content: PathContent, path: &Path) -> io::Result<Vec<DiscImage>> {
     let dir = siblings::directory(&content.file, path)
         .map_err(|e| io::Error::new(e.kind(), format!("cannot verify M3U directory: {e}")))?;
-    let text = siblings::verified_text(content, "M3U")?;
+    let (text, _) = siblings::verified_text(content, "M3U")?;
     if text.contains('\0') {
         return Err(invalid("M3U contains a NUL byte"));
     }
