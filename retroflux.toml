@@ -15,14 +15,14 @@ revision = "0.9.44.1 0e58788"
 sha256 = "534feef47358eeff193f8c257c0140b306120b52f9f5a5633af40e1ca4f98986"
 
 [modes.ntsc]
-content = "PS"
+content = "PlayStation"
 presets = "suites/gameplay/presets/ntsc.json"
 player = "model"
 # Only the interpreter has the timing of the reference.
 candidate_options = ["retroflux_psx_cpu=interpreter"]
 
 [modes.dualshock]
-content = "PS"
+content = "PlayStation"
 player = "model"
 candidate_options = [
     "retroflux_psx_cpu=interpreter",
