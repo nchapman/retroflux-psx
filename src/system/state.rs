@@ -185,7 +185,8 @@ mod tests {
             fs::write(dir.path().join("data.bin"), data)?;
             fs::write(dir.path().join("audio.bin"), [audio; SECTOR_BYTES])?;
             let disc = DiscImage::from_content(PathContent {
-                file: fs::File::open(path)?,
+                file: fs::File::open(&path)?,
+                source: path,
                 size: sheet.len() as u64,
             })?;
             let mut system = System::from_memory(Memory::with_program(&[]));
@@ -198,7 +199,7 @@ mod tests {
                 av: mode(320, 240, 2560, true),
             };
             let id = core.disc_id();
-            core.reset();
+            core.reset().unwrap();
             assert_eq!(core.disc_id(), id);
             Ok(id)
         };
@@ -239,7 +240,7 @@ mod tests {
         cards[CARD_SIZE + 8192] = 2;
         live.system.card_mut().copy_from_slice(&cards);
         let ptr = live.system.card().as_ptr();
-        live.reset();
+        live.reset().unwrap();
         live.system.step().unwrap();
         live.system.audio.push([123, -456]);
         let av = live.av_info();

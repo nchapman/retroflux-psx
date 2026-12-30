@@ -1,6 +1,11 @@
 use native_retroflux_psx::{Core, bus::BIOS_NAME, media::ChdDisc, system::System};
-use retroflux_sdk::{Button, Content, CoreError, Emulator, NativeSession, Step, StereoSample};
-use retroflux_test_host::{PixelFormat, TestHost};
+use retroflux_sdk::{
+    Button, Content, CoreError, Emulator, Load, NativeSession, Step, StereoSample,
+};
+use retroflux_test_host::{
+    PixelFormat, TestHost,
+    conformance::{Channel, Checks, Frame},
+};
 use std::path::{Path, PathBuf};
 
 #[test]
@@ -9,12 +14,18 @@ fn requires_a_full_path_disc() {
     assert_eq!(Core::INFO.extensions, ["chd", "cue", "bin", "m3u"]);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     assert_eq!(Core::INFO.extensions, ["chd", "bin"]);
-    let error = Core::load(Content::None).err().unwrap().to_string();
-    for hint in [".cue", ".bin", ".chd", ".m3u", BIOS_NAME, "512 KiB"] {
-        assert!(error.contains(hint), "{error}");
+    const { assert!(Core::NEED_FULLPATH && !Core::INFO.supports_no_content) };
+    for content in [Content::None, Content::Bytes(b"MComprHD")] {
+        let error = NativeSession::<Core>::load(content)
+            .err()
+            .unwrap()
+            .to_string();
+        for hint in ["full-path", ".bin", ".chd", BIOS_NAME, "512 KiB"] {
+            assert!(error.contains(hint), "{error}");
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(error.contains(".cue") && error.contains(".m3u"), "{error}");
     }
-    assert!(Core::load(Content::Bytes(b"MComprHD")).is_err());
-    assert!(NativeSession::<Core>::load(Content::Bytes(b"MComprHD")).is_err());
 }
 
 #[test]
@@ -30,7 +41,7 @@ fn firmware_is_checked_before_opening_the_disc() {
         (vec![(BIOS_NAME, &bad[1..])], "expected 524288 bytes"),
         (vec![(BIOS_NAME, bad.as_slice())], "BLAKE3 mismatch"),
     ] {
-        let error = NativeSession::<Core>::load_path(disc, &[], &files)
+        let error = NativeSession::<Core>::load(Load::path(disc).firmware(&files))
             .err()
             .unwrap();
         assert!(error.to_string().contains(reason), "{error}");
@@ -48,7 +59,9 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("invalid firmware filename")?;
-    let session = NativeSession::<Core>::load_path(&path, &[], &[(name, &bios)])?;
+    let files = [(name, bios.as_slice())];
+    let load = Load::path(&path).firmware(&files);
+    let session = NativeSession::<Core>::load(load)?;
     let av = session.av_info();
     assert_eq!((av.geometry.width, av.geometry.height), (320, 240));
     assert_eq!(
@@ -58,18 +71,13 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
     assert_eq!((av.frames_per_second, av.sample_rate_hz), (59.94, 44100.0));
     assert_eq!(session.state_bytes(), System::STATE_BYTES);
     assert_eq!(session.system_ram().len(), 2 * 1024 * 1024);
-    let mut host = TestHost::<Core>::from_session(
-        session,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    );
+    let mut host = TestHost::recording(session);
     let mut card = host.save_ram()?;
     assert_eq!(card.len(), 128 * 1024);
     assert_eq!(&card[..2], b"MC");
     card[8192] ^= 1;
     host.restore_save_ram(&card)?;
-    let mut system = System::load(name, &bios, ChdDisc::open(path)?)?;
+    let mut system = System::load(name, &bios, ChdDisc::open(&path)?)?;
     system.card_mut().copy_from_slice(&card);
     host.input.push(
         [
@@ -117,7 +125,10 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
     assert!(host.session().system_ram().iter().all(|&b| b == 0));
     host.run_frames(1)?;
     assert!(host.save_ram()? == card);
-    Ok(())
+    Checks::<Core>::new(load, &[Frame::default(); 3])
+        .memory(&[Channel::System, Channel::Save])
+        .with_state()
+        .cold()
 }
 
 fn assert_video(host: &mut TestHost<Core>, system: &System) {
@@ -152,6 +163,16 @@ fn bios_errors_identify_the_required_dump() {
 }
 
 #[test]
+fn disc_commands_are_the_only_live_option() {
+    let live: Vec<_> = Core::OPTIONS
+        .iter()
+        .filter(|o| !o.startup_only)
+        .map(|o| o.key)
+        .collect();
+    assert_eq!(live, ["retroflux_psx_disc"]);
+}
+
+#[test]
 fn second_socket_devices_are_independent_startup_opt_ins() {
     for (key, default, values) in [
         (
@@ -166,8 +187,8 @@ fn second_socket_devices_are_independent_startup_opt_ins() {
         ),
         ("retroflux_psx_card2", "disabled", &["disabled", "enabled"]),
     ] {
-        assert!(Core::STARTUP_ONLY_OPTIONS.contains(&key));
         let option = Core::OPTIONS.iter().find(|opt| opt.key == key).unwrap();
+        assert!(option.startup_only);
         assert_eq!(option.default, default);
         assert_eq!(option.values, values);
     }

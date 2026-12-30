@@ -7,7 +7,11 @@ use std::os::unix::fs::symlink;
 fn content(path: &Path) -> io::Result<PathContent> {
     let file = File::open(path)?;
     let size = file.metadata()?.len();
-    Ok(PathContent { file, size })
+    Ok(PathContent {
+        file,
+        size,
+        source: path.to_owned(),
+    })
 }
 
 fn bin(marker: u8) -> [u8; SECTOR_BYTES] {
@@ -61,6 +65,10 @@ fn only_a_verified_m3u_can_name_discs() -> io::Result<()> {
         let path = root.path().join(name);
         fs::write(&path, "# not a disc\ntrack.bin\n")?;
         assert!(open_set(content(&path)?).is_err(), "{name}");
+        // Source metadata never grants permission to open companions.
+        let mut descriptor = content(&path)?;
+        descriptor.source = root.path().join("set.m3u");
+        assert!(open_set(descriptor).is_err(), "{name}");
     }
     let list = root.path().join("set.m3u");
     fs::write(&list, "track.bin")?;

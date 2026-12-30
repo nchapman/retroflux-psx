@@ -47,18 +47,23 @@ fn run(host: &mut TestHost<Core>, axes: [[i16; 4]; 2]) -> Result<Checkpoint, Cor
     ];
     for (port, sticks) in axes.into_iter().enumerate() {
         for (i, value) in sticks.into_iter().enumerate() {
-            let axis = Control {
-                device: Device::Analog,
-                index: i as u32 / 2,
-                id: i as u32 % 2,
-            };
+            let axis = Control::analog(
+                [AnalogStick::Left, AnalogStick::Right][i / 2],
+                [AnalogAxis::X, AnalogAxis::Y][i % 2],
+            );
             controls.push(((port as u32, axis), value));
         }
     }
     host.input.push(controls.into_iter().collect());
+    let start = host.av.rumble().len();
     assert_eq!(host.run_frames(1)?, Step::Continue);
     // SAFETY: both instances are loaded and export callbacks remain registered.
     unsafe { retro_run() };
+    use retroflux_sdk::RumbleMotor::{Strong, Weak};
+    assert_eq!(
+        &host.av.rumble()[start..],
+        &[(0, Weak, 0), (0, Strong, 0), (1, Weak, 0), (1, Strong, 0)]
+    );
     let mut events = MOTORS.take();
     events.sort_unstable();
     assert_eq!(events, [(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 1, 0)]);

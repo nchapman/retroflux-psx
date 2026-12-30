@@ -10,9 +10,16 @@ use retroflux_sdk::PathContent;
 use std::io;
 use std::path::Path;
 
-pub(super) fn open(content: PathContent, path: &Path) -> io::Result<Vec<DiscImage>> {
-    let mut list = RelativeFile::verify(content.file, path)
+pub(super) fn open(content: PathContent) -> io::Result<Vec<DiscImage>> {
+    let mut list = RelativeFile::from_file(content.file)
         .map_err(|e| io::Error::new(e.kind(), format!("cannot verify M3U directory: {e}")))?;
+    if !list
+        .name
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"))
+    {
+        return Err(invalid("expected a verified M3U playlist"));
+    }
     let text = list
         .text(128 * 1024)
         .map_err(|e| io::Error::new(e.kind(), format!("M3U: {e}")))?;

@@ -2,18 +2,20 @@
 use super::System;
 use retroflux_sdk::{CoreError, CoreOption};
 
-pub(crate) const ISSUE: CoreOption = CoreOption {
-    key: "retroflux_psx_issue_cost",
-    description: "Lab: interpreter issue tick cost (%)",
-    default: "100",
-    values: &["100", "95", "105"],
-};
-pub(crate) const DRAW: CoreOption = CoreOption {
-    key: "retroflux_psx_draw_cost",
-    description: "Lab: interpreter GP0 command cost (%)",
-    default: "100",
-    values: &["100", "70", "130"],
-};
+pub(crate) const ISSUE: CoreOption = CoreOption::new(
+    "retroflux_psx_issue_cost",
+    "Lab: interpreter issue tick cost (%)",
+    "100",
+    &["100", "95", "105"],
+)
+.startup_only();
+pub(crate) const DRAW: CoreOption = CoreOption::new(
+    "retroflux_psx_draw_cost",
+    "Lab: interpreter GP0 command cost (%)",
+    "100",
+    &["100", "70", "130"],
+)
+.startup_only();
 
 impl System {
     pub(crate) fn configure_timing(&mut self, options: &[(&str, &str)]) -> Result<(), CoreError> {
@@ -91,8 +93,11 @@ mod tests {
     fn only_the_interpreter_accepts_nudges() {
         let mut core = mounted();
         for option in [ISSUE, DRAW] {
-            assert!(Core::OPTIONS.iter().any(|o| o.key == option.key));
-            assert!(Core::STARTUP_ONLY_OPTIONS.contains(&option.key));
+            assert!(
+                Core::OPTIONS
+                    .iter()
+                    .any(|o| o.key == option.key && o.startup_only)
+            );
             let configure = |value| [(CPU, "recompiler"), (option.key, value)];
             core.system.configure_timing(&configure("100")).unwrap();
             assert!(

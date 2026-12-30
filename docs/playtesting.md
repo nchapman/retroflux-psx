@@ -7,7 +7,9 @@ below run from the repository root after [installing the build tools](../README.
 
 On v0.2.1, only `retroflux_psx_pad2` and `retroflux_psx_card2` are available,
 each with `disabled` or `enabled`. The table shows all startup options on `main`.
-Set them in the frontend or pass key/value pairs to the SDK at load.
+Set them in the frontend or pass `Load::path(&disc).options(&choices).firmware(&files)`
+to `NativeSession::<Core>::load`. Use an absolute disc path, key/value pairs
+for `choices` and `[("scph5501.bin", bios.as_slice())]` for `files`.
 **Close and reload the content** after a change. Reset retains the pad types.
 
 | Startup key | Default | Other values |
@@ -122,7 +124,7 @@ sectors, additional indexes or POSTGAP. The disc including gaps must fit
 
 Keep the sheet and all its BINs in one directory as regular files, not
 links. Use plain filenames, not absolute paths or subdirectories. The
-pinned SDK passes a file handle only; the core verifies its directory via
+SDK path is metadata only. The core verifies the open handle’s directory via
 `F_GETPATH` on macOS or `/proc/self/fd` on Linux. If unavailable, use CHD.
 Do not edit mounted files. Snapshots bind to both the sheet and every BIN;
 the SDK recording ID alone covers only the selected file.

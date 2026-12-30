@@ -6,8 +6,11 @@ pub const BIOS_NAME: &str = "scph5501.bin";
 mod state;
 use retroflux_recompiler::CodeMap;
 pub(crate) use state::MemoryState;
-const BIOS_LEN: usize = 512 * 1024;
-const BIOS_DIGEST: &str = "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805";
+pub(crate) const BIOS_LEN: usize = 512 * 1024;
+pub(crate) const BIOS_DIGEST: [u8; 32] = [
+    0x94, 0xa8, 0x0b, 0x1c, 0xd8, 0x5a, 0xee, 0x38, 0xcf, 0xbe, 0xa0, 0x69, 0xf5, 0x59, 0x1c, 0xbf,
+    0x65, 0xb0, 0x93, 0x74, 0xc0, 0x07, 0x5d, 0x35, 0xdb, 0xc4, 0x95, 0x80, 0xc0, 0x1a, 0x18, 0x05,
+];
 const RAM_LEN: usize = 2 * 1024 * 1024;
 
 /// Physical memories and address configuration registers.
@@ -30,7 +33,7 @@ impl Memory {
         if bios.len() != BIOS_LEN {
             return Err("scph5501.bin: expected a 512 KiB (524288 byte) US BIOS");
         }
-        if blake3::hash(bios).to_hex().as_str() != BIOS_DIGEST {
+        if *blake3::hash(bios).as_bytes() != BIOS_DIGEST {
             return Err("scph5501.bin: BLAKE3 mismatch; supply an unmodified US SCPH-5501 dump");
         }
         Ok(Self::power(bios.into()))

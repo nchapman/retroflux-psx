@@ -69,6 +69,12 @@ def main():
     binary = target / 'release/examples/profile'
     work = []
     for suite in args.suite or ['ntsc', 'ntsc-wipeout']:
+        # Lab rejects an absent case. Search only the two public plans:
+        # the acceptance group also includes shared-psx with overlapping IDs.
+        if args.case is not None:
+            plan = ROOT / 'suites/gameplay/acceptance' / f'{suite}.json'
+            if not any(row['id'] == args.case for row in json.loads(plan.read_bytes())['cases']):
+                continue
         data = frozen_routes(suite, args.case)
         work.extend((data, case) for case in data['cases'])
     if not work:

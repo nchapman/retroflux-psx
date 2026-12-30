@@ -3,12 +3,12 @@ use super::*;
 use crate::gpu::enhanced::gles::foreign;
 use crate::gpu::{Drawer, Gles, MAX_SOFTWARE_SHIFT};
 use crate::{DISPLAY, with_drawer};
-use retroflux_core::graphics::Api;
-use retroflux_core::{VideoFrame, VideoSink};
 use retroflux_graphics::gles::GlesContext;
 use retroflux_libretro::{HardwareApi, OffscreenVideo};
+use retroflux_sdk::host::{VideoFrame, VideoSink};
 use retroflux_sdk::{
-    AvInfo, Content, CoreError, CoreInfo, Emulator, FrameContext, PixelFormat, Step, Video,
+    Api, AvInfo, Content, CoreError, CoreInfo, Emulator, FrameContext, LoadConfig, LoadContent,
+    PixelFormat, Step, Video,
 };
 use retroflux_test_host::{AudioCount, LatestAv, TestHost};
 use std::cell::{Cell, RefCell};
@@ -33,13 +33,15 @@ impl Emulator for Visitor {
     const VIDEO: Video = DISPLAY.video();
     const SAVE_RAM_BYTES: usize = <crate::Core as Emulator>::SAVE_RAM_BYTES;
 
-    fn load(_: Content<'_>) -> Result<Self, CoreError> {
+    fn load(_: LoadContent<'_>, _: LoadConfig<'_>) -> Result<Self, CoreError> {
         Ok(Self)
     }
     fn av_info(&self) -> AvInfo {
         MODE.get().unwrap_or(size(320, 240))
     }
-    fn reset(&mut self) {}
+    fn reset(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
     fn run_frame(&mut self, frame: &mut FrameContext<'_>) -> Result<Step, CoreError> {
         VISIT.take().unwrap()(frame)?;
         Ok(Step::Continue)

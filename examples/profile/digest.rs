@@ -2,8 +2,9 @@
 use std::cell::{Cell, RefCell};
 
 use native_retroflux_psx::Core;
-use retroflux_core::{AudioSink, AvInfo, AvSink, PixelFormat, StereoSample, VideoFrame, VideoSink};
 use retroflux_recording::Frame;
+use retroflux_sdk::host::{AudioSink, AvSink, VideoFrame, VideoSink};
+use retroflux_sdk::{AvInfo, PixelFormat, StereoSample};
 use retroflux_sdk::{CoreError, NativeSession};
 
 pub(super) fn replay_digest(

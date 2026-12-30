@@ -3,7 +3,7 @@
 
 use native_retroflux_psx::cpu::{Bus, Cpu};
 use retroflux_sdk::CoreError;
-use retroflux_test_host::bench::Report;
+use retroflux_test_host::bench;
 use std::time::Instant;
 
 const NAME: &str = "psx/cpu/integer-load-branch";
@@ -58,7 +58,7 @@ impl Bus for Memory {
     }
 }
 
-fn run(mut record: impl FnMut(u128)) -> String {
+fn run(mut record: impl FnMut(u128)) -> blake3::Hash {
     let mut cpu = Cpu::default();
     let mut bus = Memory { data: 3 };
     let mut hash = blake3::Hasher::new();
@@ -78,35 +78,17 @@ fn run(mut record: impl FnMut(u128)) -> String {
         }
         hash.update(&bus.data.to_le_bytes());
     }
-    hash.finalize().to_hex().to_string()
+    hash.finalize()
 }
 
 fn main() -> Result<(), CoreError> {
     let mut times = Vec::with_capacity(FRAMES);
     let timed = run(|ns| times.push(ns));
     let digest = run(|_| {});
-    if timed != EXPECTED || digest != EXPECTED {
+    if timed != digest || digest.to_hex().as_str() != EXPECTED {
         return Err(format!("{NAME}: expected {EXPECTED}, timed {timed}, replay {digest}").into());
     }
-    let (slowest, &slowest_ns) = times
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, t)| *t)
-        .ok_or("empty trial")?;
-    times.sort_unstable();
-    let percentile = |p: usize| times[(FRAMES * p).div_ceil(100) - 1];
-    Report {
-        name: NAME.into(),
-        frames: FRAMES,
-        elapsed_ns: times.iter().sum(),
-        digest,
-        p50_ns: percentile(50),
-        p95_ns: percentile(95),
-        p99_ns: percentile(99),
-        slowest_start: slowest + 1,
-        slowest_ns,
-    }
-    .print()
+    bench::summarize(NAME, &mut times, digest)?.print()
 }
 
 #[cfg(test)]
@@ -118,7 +100,7 @@ mod tests {
         let mut frames = 0;
         let digest = run(|_| frames += 1);
         assert_eq!(frames, FRAMES);
-        assert_eq!(digest, EXPECTED);
+        assert_eq!(digest.to_hex().as_str(), EXPECTED);
     }
 
     #[test]

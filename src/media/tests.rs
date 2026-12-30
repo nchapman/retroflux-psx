@@ -300,6 +300,7 @@ fn sdk_mount_keeps_chd_identity_and_drive_layout() -> io::Result<()> {
     let mut mounted = DiscImage::from_content(retroflux_sdk::PathContent {
         file,
         size: bytes.len() as u64,
+        source: std::path::absolute("fixture.chd")?,
     })?;
     assert_eq!(mounted.identity(), expected.identity());
     assert_eq!(mounted.tracks(), expected.tracks());

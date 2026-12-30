@@ -1,4 +1,4 @@
-//! The pinned export offers a write-only option, not disk-control callbacks.
+//! This core uses a write-only option, not disk-control callbacks.
 //! Treat it as a command, never as the source of truth about mounted media.
 use super::{Core, CoreError, System};
 

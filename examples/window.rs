@@ -5,13 +5,11 @@ mod common;
 use native_retroflux_psx::Core;
 use retroflux_recording::{Replay, content_id};
 use retroflux_sdk::{Button, CoreError, Step};
-use retroflux_test_host::{AudioCount, LatestAv, TestHost, VideoCount};
+use retroflux_test_host::{CountingHost, TestHost};
 use std::{env, fs, path::PathBuf, time::Instant};
 
-type Host = TestHost<Core, VideoCount, AudioCount, LatestAv>;
-
 fn play(
-    host: &mut Host,
+    host: &mut CountingHost<Core>,
     inputs: &mut Replay,
     frames: usize,
 ) -> Result<std::time::Duration, CoreError> {
@@ -49,7 +47,7 @@ fn main() -> Result<(), CoreError> {
     }
     let key = blake3::hash(&fs::read(&path)?);
     let file = cache.join(format!("{key}-{skip}.window"));
-    let mut host = common::counting_host()?;
+    let mut host = common::with_load(|load| TestHost::<Core>::load_counting(load))?;
     if file.try_exists()? {
         for _ in 0..skip {
             inputs.read_frame()?;

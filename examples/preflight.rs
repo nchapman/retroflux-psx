@@ -1,6 +1,6 @@
 //! Diagnose a frontend load without running a frame or reading any saves.
 use native_retroflux_psx::{Core, bus::BIOS_NAME};
-use retroflux_sdk::{CoreError, Emulator, NativeSession};
+use retroflux_sdk::{CoreError, Emulator, Load};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -38,16 +38,19 @@ fn check(disc: &Path, system: &Path) -> Result<(), CoreError> {
         return Err(hint.into());
     }
     file.take(size + 1).read_to_end(&mut bytes)?;
-    if *blake3::hash(&bytes).as_bytes() != Core::FIRMWARE_BLAKE3[0].1 {
+    if Some(*blake3::hash(&bytes).as_bytes()) != Core::FIRMWARE[0].blake3 {
         return Err(format!("{BIOS_NAME}: BLAKE3 mismatch; {hint}").into());
     }
     let disc = std::path::absolute(disc)?;
-    NativeSession::<Core>::load_path(&disc, &[], &[(BIOS_NAME, &bytes)]).map_err(|e| {
-        format!(
-            "{e}. Select a readable {} file (choose the CUE for multiple tracks)",
-            Core::INFO.extensions.join("/")
-        )
-    })?;
+    Load::path(&disc)
+        .firmware(&[(BIOS_NAME, &bytes)])
+        .build::<Core>()
+        .map_err(|e| {
+            format!(
+                "{e}. Select a readable {} file (choose the CUE for multiple tracks)",
+                Core::INFO.extensions.join("/")
+            )
+        })?;
     Ok(())
 }
 

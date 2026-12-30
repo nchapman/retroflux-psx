@@ -38,6 +38,7 @@ pub(super) fn with_sectors(discs: impl IntoIterator<Item = Vec<[u8; SECTOR_BYTES
         file.rewind().unwrap();
         let disc = DiscImage::from_content(PathContent {
             file,
+            source: std::path::absolute("fixture.bin").unwrap(),
             size: (sectors.len() * SECTOR_BYTES) as u64,
         })
         .unwrap();

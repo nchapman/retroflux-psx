@@ -6,7 +6,11 @@ use std::{fs, io, path::Path};
 fn content(path: &Path) -> PathContent {
     let file = fs::File::open(path).unwrap();
     let size = file.metadata().unwrap().len();
-    PathContent { file, size }
+    PathContent {
+        file,
+        size,
+        source: path.to_owned(),
+    }
 }
 
 fn data() -> Vec<u8> {

@@ -4,7 +4,8 @@
 use native_core::{Core, bus::BIOS_NAME};
 use retroflux_libretro_export::sys;
 use retroflux_sdk::{
-    AvInfo, Button, Control, CoreError, Device, NativeSession, Step, StereoSample,
+    AnalogAxis, AnalogStick, AvInfo, Button, Control, CoreError, Load, NativeSession, Step,
+    StereoSample,
 };
 
 mod controllers;
@@ -159,7 +160,11 @@ fn options() -> Vec<(&'static str, &'static str)> {
 }
 
 fn load(path: &Path, bios: &[u8]) -> Result<TestHost<Core>, CoreError> {
-    let session = NativeSession::<Core>::load_path(path, &options(), &[(BIOS_NAME, bios)])?;
+    let session = NativeSession::<Core>::load(
+        Load::path(path)
+            .options(&options())
+            .firmware(&[(BIOS_NAME, bios)]),
+    )?;
     let path = CString::new(path.to_str().unwrap())?;
     let game = sys::retro_game_info {
         path: path.as_ptr(),
@@ -173,12 +178,7 @@ fn load(path: &Path, bios: &[u8]) -> Result<TestHost<Core>, CoreError> {
     assert_eq!((av.geometry.width, av.geometry.height), (320, 240));
     assert_eq!(session.system_ram().len(), 2 << 20);
     FRONTEND_AV.set(Some(export_av()));
-    Ok(TestHost::from_session(
-        session,
-        Default::default(),
-        Default::default(),
-        Default::default(),
-    ))
+    Ok(TestHost::recording(session))
 }
 
 fn export_av() -> sys::retro_system_av_info {
@@ -432,7 +432,7 @@ fn recorded_branches(
 }
 
 fn change(host: &mut TestHost<Core>, value: &'static std::ffi::CStr) -> Result<(), CoreError> {
-    host.session()
+    host.session_mut()
         .set_option("retroflux_psx_disc", value.to_str().unwrap())?;
     DISC.set(Some(value));
     Ok(())
@@ -572,13 +572,16 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
             // SAFETY: no borrowed export state survives the replay.
             unsafe { retro_unload_game() };
         }
-        // A rejected state ends the export session until deinit. Test it last.
+        // A foreign disc must be rejected atomically on both adapters.
         if let Some(other) = std::env::var_os("PSX_OTHER_CHD") {
             let mut second = load(Path::new(&other), &bios)?;
             let cold = capture(&mut second)?;
             assert!(cold.card == initial.card);
-            step(&mut second, 1)?;
-            assert!(second.restore_state(&initial.export).is_err());
+            let before = step(&mut second, 1)?;
+            let control = step(&mut second, 2)?;
+            replay(&mut second, 1, &before, &[])?;
+            let error = second.restore_state(&initial.export).unwrap_err();
+            assert!(error.to_string().contains("wrong BIOS or disc"), "{error}");
             // SAFETY: valid storage from the other title, not aliased with the export.
             unsafe {
                 assert!(!retro_unserialize(
@@ -586,8 +589,11 @@ fn cross_restore_at_load_and_bios_mode_change() -> Result<(), CoreError> {
                     initial.native.len()
                 ));
             }
-            // SDK sessions fail closed after an unsuccessful restore.
-            assert!(second.capture_state().is_err());
+            let rejected = capture(&mut second)?;
+            assert!(rejected.native == before.native && rejected.card == before.card);
+            let continued = step(&mut second, 2)?;
+            assert!(continued.output == control.output && continued.av == control.av);
+            assert!(continued.native == control.native && continued.card == control.card);
             assert!(host.capture_state()? == restarted.native);
             assert!(host.save_ram()? == dirty);
             // SAFETY: the second title has finished and the snapshots are owned.

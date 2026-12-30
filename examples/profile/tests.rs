@@ -18,20 +18,56 @@ fn windows_are_one_based_and_never_truncated() {
     );
 }
 
+fn workload_data() -> Value {
+    json!({
+        "schema":"retroflux.workload.v2", "project":env!("CARGO_PKG_NAME"),
+        "cases":[{
+            "suite":"ntsc", "id":"probe", "group":"acceptance", "mode":"ntsc",
+            "candidate_options":["retroflux_psx_cpu=interpreter"], "reference_options":{},
+            "frames":5, "encoding":"raw", "recording":"/private/input",
+            "content":"/private/disc.chd", "zip_member":null,
+            "content_id":"a".repeat(64), "recording_checksum":"b".repeat(64),
+            "native":{"kind":"chd", "single_pad":true, "firmware":[{
+                "name":"scph5501.bin", "path":"/private/bios",
+                "pin":{"size":524288, "blake3":"c".repeat(64)}
+            }]}
+        }]
+    })
+}
+
 #[test]
 fn sampling_leaves_start_signal_unread_and_rejects_multiple_cases() {
     let options = parse("--mode sample").unwrap();
-    let mut data = json!({"project":env!("CARGO_PKG_NAME"), "cases":[{"frames":5}]});
+    let mut data = workload_data();
     let bytes = format!("{data}\n\n");
     let mut input = bytes.as_bytes();
-    assert_eq!(selection(&mut input, &options).unwrap(), data);
+    assert_eq!(selection(&mut input, &options).unwrap()[0].id, "probe");
     assert_eq!(input, b"\n");
-    data["cases"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"frames":3}));
-    assert!(selection(&mut format!("{data}\n").as_bytes(), &options).is_err());
     assert!(selection(&mut data.to_string().as_bytes(), &options).is_err());
+    let mut second = data["cases"][0].clone();
+    second["id"] = "second".into();
+    data["cases"].as_array_mut().unwrap().push(second);
+    assert!(selection(&mut format!("{data}\n").as_bytes(), &options).is_err());
+    let timing = parse("--mode time").unwrap();
+    assert!(selection(&mut format!("{data}\n").as_bytes(), &timing).is_ok());
+    data["cases"][1]["frames"] = 500_000.into();
+    assert!(selection(&mut format!("{data}\n").as_bytes(), &timing).is_err());
+}
+
+#[test]
+fn workload_rejects_unsupported_modes_options_and_windows() {
+    let timing = parse("--mode time --frames 5").unwrap();
+    for (key, value) in [
+        ("candidate_options", json!([])),
+        ("candidate_options", json!(["retroflux_psx_cpu=other"])),
+        ("mode", json!("dualshock")),
+        ("group", json!("compatibility")),
+        ("frames", json!(4)),
+    ] {
+        let mut data = workload_data();
+        data["cases"][0][key] = value;
+        assert!(selection(&mut format!("{data}\n").as_bytes(), &timing).is_err());
+    }
 }
 
 #[test]

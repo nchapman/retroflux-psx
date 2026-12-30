@@ -1,9 +1,9 @@
 //! Checks that enhancements change the picture and nothing else.
 use crate::{Screen, screen, step};
 use native_retroflux_psx::Core;
-use retroflux_core::{AudioSink, StereoSample, VideoFrame, VideoSink};
 use retroflux_recording::Frame;
-use retroflux_sdk::{CoreError, NativeSession};
+use retroflux_sdk::host::{AudioSink, VideoFrame, VideoSink};
+use retroflux_sdk::{CoreError, NativeSession, StereoSample};
 use retroflux_test_host::LatestAv;
 use serde_json::{Value, json};
 

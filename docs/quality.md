@@ -156,7 +156,9 @@ cargo test --release --locked -p retroflux-psx-libretro -- --ignored
 ```
 
 The first compares native output with direct machine execution and checks
-card ownership, restore, reset and counters. The [export test](../libretro/src/parity.rs)
+card ownership, restore, reset and counters. It also checks cold-boot
+repeatability with SDK conformance, including RAM, card and state.
+The [export test](../libretro/src/parity.rs)
 compares the two adapters and exercises cross-restore at load and around a
 BIOS display mode change, then checks reset and cold reload. It also reloads
 with two DualShock pads, varies each player's sticks independently and checks
@@ -191,8 +193,10 @@ PSX_DISC="$PSX_CHD" PSX_FRAMES=120 cargo test --release --locked -p retroflux-ps
 Keep `PSX_CHD` and `PSX_BIOS` set to the same private files for both runs.
 The [native benchmark](../examples/bench.rs) times the first 120 frames
 without pad input or warm-up, excluding load time. It reports per-frame
-percentiles and the slowest individual frame. A fresh untimed pass hashes
-video, audio, AV parameters and final system and save RAM, not a full state.
+percentiles and the slowest overlapping 60-frame window (one-based start).
+The SDK boots the same disc and firmware again with the interpreter for an
+untimed digest of video, audio, AV changes, final state and persistent memory.
+This digest is not comparable with the previous PSX-specific boot digest.
 
 ```sh
 mise run bench:native
@@ -205,7 +209,7 @@ SDK and committed lockfile. It copies `bench.rs` and `examples/common/mod.rs`
 into the base, builds separate release binaries and alternates trial order.
 Frame counts and digests must agree. A negative median paired change means
 less elapsed time. This checks repeatability, not hardware accuracy. The probe
-accepts no `--workload`; the native workload v1 format cannot supply the BIOS.
+accepts no `--workload`; use the frozen gameplay profiler below for recorded input.
 
 ## Standalone CPU benchmark
 
@@ -223,7 +227,9 @@ cached loop mixes integer operations, RAM loads and stores, load dependencies
 and alternating branch outcomes with useful delay slots. The timed run and
 a fresh replay must both match a pinned BLAKE3 digest of each window's PC,
 cycle count, general registers and data word. Hashing is outside the timed
-windows. This measures `Cpu::step` on a minimal bus, not boot or gameplay.
+windows. As in the boot benchmark, `slowest_ns` covers 60 consecutive
+frames, checking every possible start. This measures `Cpu::step` on a minimal
+bus, not boot or gameplay.
 
 ## CPU recompiler
 
@@ -503,7 +509,7 @@ it, play a game in RetroArch at 2× and 8×.
 ## Profiling frozen gameplay
 
 Use Python 3.11+ and the same trusted local configuration as `doctor`.
-Build the export first. Choose a fresh private directory for every capture.
+Choose a fresh private directory for every capture.
 Start with one case, then omit `--case` for a suite map. The profiler supports
 `ntsc` and `ntsc-wipeout`, not `shared-psx`. A full map replays every route multiple times.
 
@@ -522,17 +528,22 @@ estimate host cost, including inlined work attributed to its caller. The
 paired libretro benchmark above, not the native profiler, measures the gap
 to Beetle.
 
-- Lab workload v1 cannot carry a BIOS. The [PSX adapter](../tools/firmware_routes.py)
-  runs Lab doctor, reads the verified frozen lock and passes private paths
-  to Lab `profile capture --workload -` over stdin. The [native harness](../examples/profile.rs)
-  checks controller layout, frame count, recording checksum and disc identity. The core checks
-  the stock BIOS. Do not share captures, reports or sample files.
+- The [PSX adapter](../tools/firmware_routes.py) and enhanced replays use
+  `suite workload --v2 --reject-shutdown --json` with an explicit trusted
+  `--local` file. Lab verifies the selected inputs and rejects even a final
+  reference shutdown. Only pipe this private export to trusted local tools.
+  The [native harness](../examples/profile.rs) uses test-host to recheck the
+  single-pad recording, frame count, checksum, CHD and pinned firmware before
+  playback. The core requires the stock US BIOS. Keep files stable throughout
+  replay. Do not share workloads, captures, reports or sample files.
 - Timing measures release SDK steps with counting sinks. Input preparation,
   pre-roll and verification are outside the timer. Every timing and counter
   pass also replays the **whole** recording, hashing video, audio, AV events,
   final machine state, RAM and card. Paired trials alternate order and require
   matching digests. Only compare trusted revisions with compatible state,
-  SDK, dependencies and lockfile. Use the checkpoint probe for rapid iteration.
+  SDK, dependencies and lockfile. Lab builds the current harness against
+  both revisions. Bases predating test-host's `read_checked`, `load_checked`
+  or `profile` worker API cannot build it. Use the checkpoint probe for rapid iteration.
 - Instrumentation uses a separate `profile` build. [Counters](../src/profile.rs)
   are thread-local and drained per frame. `cpu.instructions` counts real
   dispatches including probe steps; `cpu.folded_instructions` counts skipped

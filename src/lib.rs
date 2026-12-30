@@ -45,41 +45,32 @@ use controller::TOGGLE_OPTIONS;
 #[cfg(feature = "hardware")]
 use retroflux_graphics::{gles::GlesContext, vulkan::VkContext};
 use retroflux_sdk::{
-    AvInfo, Button, Content, CoreError, CoreInfo, CoreOption, Emulator, Firmware,
-    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, PathContent, PixelFormat,
-    Renderers, Step, Video,
+    AvInfo, Button, CoreError, CoreInfo, CoreOption, Emulator, FirmwareRequirement, FrameContext,
+    Geometry, InputDescriptor, Joypad, LoadConfig, LoadContent, PixelFormat, Step, Video,
 };
 #[cfg(feature = "hardware")]
-use retroflux_sdk::{Output, RendererAccess};
+use retroflux_sdk::{Output, RendererAccess, Renderers};
 use system::System;
 
 // Beetle PSX input.c (see NOTICE-Beetle): descriptor order is the active-high
 // serial pad bitmap. Port two is optional for playtesting.
-const fn button(button: Button, description: &'static str) -> InputDescriptor {
-    InputDescriptor {
-        port: 0,
-        control: button.control(),
-        description,
-    }
-}
-
 const PAD: [InputDescriptor; 16] = [
-    button(Button::Select, "Select"),
-    button(Button::L3, "L3"),
-    button(Button::R3, "R3"),
-    button(Button::Start, "Start"),
-    button(Button::Up, "Up"),
-    button(Button::Right, "Right"),
-    button(Button::Down, "Down"),
-    button(Button::Left, "Left"),
-    button(Button::L2, "L2"),
-    button(Button::R2, "R2"),
-    button(Button::L, "L1"),
-    button(Button::R, "R1"),
-    button(Button::X, "Triangle"),
-    button(Button::A, "Circle"),
-    button(Button::B, "Cross"),
-    button(Button::Y, "Square"),
+    InputDescriptor::button(0, Button::Select, "Select"),
+    InputDescriptor::button(0, Button::L3, "L3"),
+    InputDescriptor::button(0, Button::R3, "R3"),
+    InputDescriptor::button(0, Button::Start, "Start"),
+    InputDescriptor::button(0, Button::Up, "Up"),
+    InputDescriptor::button(0, Button::Right, "Right"),
+    InputDescriptor::button(0, Button::Down, "Down"),
+    InputDescriptor::button(0, Button::Left, "Left"),
+    InputDescriptor::button(0, Button::L2, "L2"),
+    InputDescriptor::button(0, Button::R2, "R2"),
+    InputDescriptor::button(0, Button::L, "L1"),
+    InputDescriptor::button(0, Button::R, "R1"),
+    InputDescriptor::button(0, Button::X, "Triangle"),
+    InputDescriptor::button(0, Button::A, "Circle"),
+    InputDescriptor::button(0, Button::B, "Cross"),
+    InputDescriptor::button(0, Button::Y, "Square"),
 ];
 
 // Enumerate both physical sockets so a frontend can explicitly disconnect P2.
@@ -316,8 +307,6 @@ fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
     }
 }
 
-#[cfg(not(feature = "hardware"))]
-const DISPLAY: Renderers<gpu::Gpu> = Renderers::new().or_pixels(PixelFormat::Xrgb8888);
 // The SDK ranks these by what the frontend prefers. This order breaks ties.
 #[cfg(feature = "hardware")]
 const DISPLAY: Renderers<gpu::Gpu> = Renderers::new()
@@ -326,94 +315,107 @@ const DISPLAY: Renderers<gpu::Gpu> = Renderers::new()
     .or_pixels(PixelFormat::Xrgb8888);
 
 impl Emulator for Core {
+    #[cfg(not(feature = "hardware"))]
+    const VIDEO: Video = Video::software(PixelFormat::Xrgb8888);
+    #[cfg(feature = "hardware")]
     const VIDEO: Video = DISPLAY.video();
     const OPTIONS: &'static [CoreOption] = &[
-        CoreOption {
-            key: PAD1,
-            description: "Controller 1 (reload required)",
-            default: "digital",
-            values: &["digital", "dualshock"],
-        },
-        CoreOption {
-            key: PAD2,
-            description: "Controller 2 (enabled = digital, reload required)",
-            default: "disabled",
-            values: &["disabled", "enabled", "dualshock"],
-        },
-        CoreOption {
-            key: CARD2,
-            description: "Memory card 2 (use separate 256 KiB save, reload required)",
-            default: "disabled",
-            values: &["disabled", "enabled"],
-        },
+        CoreOption::new(
+            PAD1,
+            "Controller 1 (reload required)",
+            "digital",
+            &["digital", "dualshock"],
+        )
+        .labels(&["Digital", "DualShock"])
+        .startup_only(),
+        CoreOption::new(
+            PAD2,
+            "Controller 2 (enabled = digital, reload required)",
+            "disabled",
+            &["disabled", "enabled", "dualshock"],
+        )
+        .labels(&["Disabled", "Digital", "DualShock"])
+        .startup_only(),
+        CoreOption::new(
+            CARD2,
+            "Memory card 2 (use separate 256 KiB save, reload required)",
+            "disabled",
+            &["disabled", "enabled"],
+        )
+        .labels(&["Disabled", "Enabled"])
+        .startup_only(),
         TOGGLE_OPTIONS[0],
         TOGGLE_OPTIONS[1],
         TOGGLE_OPTIONS[2],
-        CoreOption {
-            key: RESOLUTION,
-            description: "Internal resolution (more demanding, reload required)",
-            default: "1x",
-            values: if cfg!(feature = "hardware") {
+        CoreOption::new(
+            RESOLUTION,
+            "Internal resolution (more demanding, reload required)",
+            "1x",
+            if cfg!(feature = "hardware") {
                 &["1x", "2x", "4x", "8x"]
             } else {
                 &["1x", "2x", "4x"]
             },
-        },
+        )
+        .startup_only(),
         #[cfg(feature = "hardware")]
-        CoreOption {
-            key: RENDERER,
-            description: "Renderer of enhanced pictures (auto = GPU if usable, reload required)",
-            default: "auto",
-            values: &["auto", "software"],
-        },
-        CoreOption {
-            key: GEOMETRY,
-            description: "Geometry correction (textures includes vertices, needs the slower interpreter, reload required)",
-            default: "disabled",
-            values: &["disabled", "vertices", "textures"],
-        },
-        CoreOption {
-            key: DEINTERLACING,
-            description: "Deinterlace enhanced pictures (reload required)",
-            default: "enabled",
-            values: &["enabled", "disabled"],
-        },
-        CoreOption {
-            key: CPU,
-            description: "CPU (interpreter = exact timing, much slower, reload required)",
-            default: "recompiler",
-            values: &["recompiler", "interpreter"],
-        },
+        CoreOption::new(
+            RENDERER,
+            "Renderer of enhanced pictures (auto = GPU if usable, reload required)",
+            "auto",
+            &["auto", "software"],
+        )
+        .labels(&["Automatic", "Software"])
+        .startup_only(),
+        CoreOption::new(
+            GEOMETRY,
+            "Geometry correction (textures includes vertices, needs the slower interpreter, reload required)",
+            "disabled",
+            &["disabled", "vertices", "textures"],
+        )
+        .labels(&["Disabled", "Vertices", "Vertices and textures"])
+        .startup_only(),
+        CoreOption::new(
+            DEINTERLACING,
+            "Deinterlace enhanced pictures (reload required)",
+            "enabled",
+            &["enabled", "disabled"],
+        )
+        .labels(&["Enabled", "Disabled"])
+        .startup_only(),
+        CoreOption::new(
+            CPU,
+            "CPU (interpreter = exact timing, much slower, reload required)",
+            "recompiler",
+            &["recompiler", "interpreter"],
+        )
+        .labels(&["Recompiler", "Interpreter"])
+        .startup_only(),
         #[cfg(feature = "timing-controls")]
         timing::ISSUE,
         #[cfg(feature = "timing-controls")]
         timing::DRAW,
-        CoreOption {
-            key: DISC,
-            description: "Disc command (open tray before changing)",
-            default: "1",
-            values: &[
+        CoreOption::new(
+            DISC,
+            "Disc command (open tray before changing)",
+            "1",
+            &[
                 "1", "open", "2", "3", "4", "5", "6", "7", "8", "empty", "status",
             ],
-        },
-    ];
-    const STARTUP_ONLY_OPTIONS: &'static [&'static str] = &[
-        PAD1,
-        PAD2,
-        CARD2,
-        RESOLUTION,
-        #[cfg(feature = "hardware")]
-        RENDERER,
-        GEOMETRY,
-        DEINTERLACING,
-        CPU,
-        #[cfg(feature = "timing-controls")]
-        timing::ISSUE.key,
-        #[cfg(feature = "timing-controls")]
-        timing::DRAW.key,
-        TOGGLE_OPTIONS[0].key,
-        TOGGLE_OPTIONS[1].key,
-        TOGGLE_OPTIONS[2].key,
+        )
+        .labels(&[
+            "Disc 1",
+            "Open tray",
+            "Disc 2",
+            "Disc 3",
+            "Disc 4",
+            "Disc 5",
+            "Disc 6",
+            "Disc 7",
+            "Disc 8",
+            "Close empty",
+            "Show status",
+        ]),
     ];
     const ATOMIC_RESTORE: bool = true;
     const INFO: CoreInfo = CoreInfo {
@@ -426,19 +428,8 @@ impl Emulator for Core {
         supports_no_content: false,
     };
     const NEED_FULLPATH: bool = true;
-    const FIRMWARE: &'static [FirmwareRequirement] = &[FirmwareRequirement {
-        name: BIOS_NAME,
-        size: 512 * 1024,
-        required: true,
-    }];
-    const FIRMWARE_BLAKE3: &'static [(&'static str, [u8; 32])] = &[(
-        BIOS_NAME,
-        [
-            0x94, 0xa8, 0x0b, 0x1c, 0xd8, 0x5a, 0xee, 0x38, 0xcf, 0xbe, 0xa0, 0x69, 0xf5, 0x59,
-            0x1c, 0xbf, 0x65, 0xb0, 0x93, 0x74, 0xc0, 0x07, 0x5d, 0x35, 0xdb, 0xc4, 0x95, 0x80,
-            0xc0, 0x1a, 0x18, 0x05,
-        ],
-    )];
+    const FIRMWARE: &'static [FirmwareRequirement] =
+        &[FirmwareRequirement::required(BIOS_NAME, bus::BIOS_LEN).blake3(bus::BIOS_DIGEST)];
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &PORTS;
     const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
     const STATE_BYTES: usize = System::STATE_BYTES;
@@ -455,25 +446,18 @@ impl Emulator for Core {
         Ok(())
     }
 
-    fn load(_: Content<'_>) -> Result<Self, CoreError> {
-        Err("select a full-path .chd, .cue or .m3u (macOS/Linux) or single-track .bin and supply scph5501.bin (US, 512 KiB) in the system directory".into())
-    }
-
-    fn load_path(
-        content: PathContent,
-        options: &[(&str, &str)],
-        firmware: Firmware<'_>,
-    ) -> Result<Self, CoreError> {
-        let bios = firmware
-            .get(BIOS_NAME)
+    fn load(content: LoadContent<'_>, config: LoadConfig<'_>) -> Result<Self, CoreError> {
+        let LoadContent::Path(content) = content else {
+            return Err("select a full-path .chd, .cue or .m3u (macOS/Linux) or single-track .bin and supply scph5501.bin (US, 512 KiB) in the system directory".into());
+        };
+        let options = config.options();
+        let bios = config
+            .firmware(BIOS_NAME)
             .ok_or("place scph5501.bin (US, 512 KiB) in the system directory")?;
         let discs =
             media::open_set(content).map_err(|e| format!("cannot mount PlayStation disc: {e}"))?;
         let mut system = System::load_configured(BIOS_NAME, bios, discs, socket2(options))?;
-        let setting = options
-            .iter()
-            .find(|(key, _)| *key == DISC)
-            .map_or("1", |(_, v)| *v);
+        let setting = config.option(DISC).ok_or("missing disc command")?;
         let disc_menu = disc_menu::Menu::boot(&mut system, setting)?;
         system
             .controllers()
@@ -559,8 +543,9 @@ impl Emulator for Core {
         })
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), CoreError> {
         self.system.reset();
+        Ok(())
     }
 }
 

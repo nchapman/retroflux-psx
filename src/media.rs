@@ -8,8 +8,6 @@ mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playlist;
 mod raw;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod siblings;
 pub use raw::DiscImage;
 #[cfg(test)]
 mod tests;
@@ -24,12 +22,8 @@ pub(crate) fn open_set(content: retroflux_sdk::PathContent) -> io::Result<Vec<Di
     // A missing descriptor path must not prevent self-contained CHD/BIN loads.
     // Never infer a playlist by retrying a failed disc or CUE parse as text.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Ok(path) = siblings::path(&content.file)
-        && path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"))
-    {
-        return playlist::open(content, &path);
+    if retroflux_disc::extension_hint(&content.file).is_ok_and(|ext| ext == "m3u") {
+        return playlist::open(content);
     }
     let disc = DiscImage::from_content(content);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

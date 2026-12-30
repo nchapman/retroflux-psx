@@ -1,21 +1,25 @@
 //! Host-side controller mapping. See Beetle PSX input.c and frontio.c (NOTICE-Beetle).
 
 use crate::{buttons, frontio::FrontIo};
-use retroflux_sdk::{Control, CoreOption, Device, FrameContext, InputDescriptor, RumbleMotor};
+use retroflux_sdk::{
+    AnalogAxis, AnalogStick, CoreOption, FrameContext, InputDescriptor, RumbleMotor,
+};
 
 // Option spellings and order follow Beetle's libretro_core_options.h.
 pub(crate) const TOGGLE_OPTIONS: &[CoreOption] = &[
-    CoreOption {
-        key: "retroflux_psx_analog_toggle",
-        description: "DualShock analog toggle (enabled starts digital, reload required)",
-        default: "disabled",
-        values: &["disabled", "enabled", "enabled-analog"],
-    },
-    CoreOption {
-        key: "retroflux_psx_analog_toggle_combo",
-        description: "DualShock analog toggle buttons (reload required)",
-        default: "l1+r1+select",
-        values: &[
+    CoreOption::new(
+        "retroflux_psx_analog_toggle",
+        "DualShock analog toggle (enabled starts digital, reload required)",
+        "disabled",
+        &["disabled", "enabled", "enabled-analog"],
+    )
+    .labels(&["Disabled", "Start digital", "Start analog"])
+    .startup_only(),
+    CoreOption::new(
+        "retroflux_psx_analog_toggle_combo",
+        "DualShock analog toggle buttons (reload required)",
+        "l1+r1+select",
+        &[
             "l1+l2+r1+r2+start+select",
             "l1+r1+select",
             "l1+r1+start",
@@ -27,13 +31,15 @@ pub(crate) const TOGGLE_OPTIONS: &[CoreOption] = &[
             "l2+r2+r3",
             "l3+r3",
         ],
-    },
-    CoreOption {
-        key: "retroflux_psx_analog_toggle_hold",
-        description: "DualShock analog toggle hold in seconds (reload required)",
-        default: "1",
-        values: &["0", "1", "2", "3", "4", "5"],
-    },
+    )
+    .startup_only(),
+    CoreOption::new(
+        "retroflux_psx_analog_toggle_hold",
+        "DualShock analog toggle hold in seconds (reload required)",
+        "1",
+        &["0", "1", "2", "3", "4", "5"],
+    )
+    .startup_only(),
 ];
 
 pub(crate) fn configure_toggle(io: &mut FrontIo, options: &[(&str, &str)]) {
@@ -64,24 +70,12 @@ pub(crate) fn configure_toggle(io: &mut FrontIo, options: &[(&str, &str)]) {
     );
 }
 
-const fn axis(index: u32, id: u32, description: &'static str) -> InputDescriptor {
-    InputDescriptor {
-        port: 0,
-        control: Control {
-            device: Device::Analog,
-            index,
-            id,
-        },
-        description,
-    }
-}
-
 // PSX wire order is right before left, unlike the host's stick numbering.
 pub(super) const STICKS: [InputDescriptor; 4] = [
-    axis(1, 0, "Right analog X"),
-    axis(1, 1, "Right analog Y"),
-    axis(0, 0, "Left analog X"),
-    axis(0, 1, "Left analog Y"),
+    InputDescriptor::analog(0, AnalogStick::Right, AnalogAxis::X, "Right analog X"),
+    InputDescriptor::analog(0, AnalogStick::Right, AnalogAxis::Y, "Right analog Y"),
+    InputDescriptor::analog(0, AnalogStick::Left, AnalogAxis::X, "Left analog X"),
+    InputDescriptor::analog(0, AnalogStick::Left, AnalogAxis::Y, "Left analog Y"),
 ];
 
 fn position(value: i16) -> u8 {

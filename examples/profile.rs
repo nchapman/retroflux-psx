@@ -1,18 +1,17 @@
 //! Firmware-backed native capture. Implements the Retroflux Lab profile
 //! protocol used by retroflux-snes 4a19639, including the sampler handshake.
 use native_retroflux_psx::Core;
-use retroflux_core::{AudioSink, AvInfo, AvSink, Host, Session, VideoSink};
 use retroflux_libretro::{HardwareApi, OffscreenVideo};
-use retroflux_recording::{Frame, Replay, content_id};
-use retroflux_sdk::{CoreError, Emulator, NativeSession, Step};
+use retroflux_recording::Frame;
+use retroflux_sdk::host::{AudioSink, AvSink, Host, VideoSink};
+use retroflux_sdk::{AvInfo, CoreError, Emulator, Load, NativeSession, Step};
+use retroflux_test_host::profile as worker;
 use retroflux_test_host::{AudioCount, LatestAv, VideoCount};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs,
     io::{self, BufRead, Write},
     ops::Range,
-    path::Path,
     time::Instant,
 };
 
@@ -22,7 +21,7 @@ mod digest;
 mod parity;
 #[path = "profile/workload.rs"]
 mod workload;
-use workload::{field, selection};
+use workload::selection;
 
 struct Options {
     mode: String,
@@ -72,8 +71,8 @@ impl Options {
         };
         let first = number("--first")?.unwrap_or(1);
         let frames = number("--frames")?;
-        let repeat = number("--repeat")?.unwrap_or(1);
-        if !flags.is_empty() || repeat > 1000 || (repeat > 1 && mode != "sample") {
+        let repeat = worker::repeats(number("--repeat")?.unwrap_or(1))?;
+        if !flags.is_empty() || (repeat > 1 && mode != "sample") {
             return Err("invalid profile options".into());
         }
         Ok(Self {
@@ -87,12 +86,7 @@ impl Options {
     }
 
     fn window(&self, total: usize) -> Result<Range<usize>, CoreError> {
-        let start = self.first - 1;
-        let end = self.frames.map_or(Some(total), |n| start.checked_add(n));
-        match end {
-            Some(end) if start < end && end <= total => Ok(start..end),
-            _ => Err("requested interval outside frozen recording".into()),
-        }
+        worker::window(self.first, self.frames, total)
     }
 }
 
@@ -169,21 +163,15 @@ struct Player {
 }
 
 struct ReplayWindow<'a> {
-    disc: &'a Path,
-    bios: &'a [u8],
+    load: Load<'a>,
     script: &'a [Frame],
-    options: &'a [(&'a str, &'a str)],
     range: Range<usize>,
 }
 
 impl ReplayWindow<'_> {
-    fn load(&self, options: &[(&str, &str)]) -> Result<NativeSession<Core>, CoreError> {
-        NativeSession::load_path(self.disc, options, &[("scph5501.bin", self.bios)])
-    }
-
     fn open(&self) -> Result<Player, CoreError> {
         let mut player = Player {
-            session: self.load(self.options)?,
+            session: NativeSession::load(self.load)?,
             video: screen(VideoCount::default()),
         };
         for pad in &self.script[..self.range.start] {
@@ -230,23 +218,14 @@ impl ReplayWindow<'_> {
         Err("counters require the profile feature".into())
     }
 
-    fn sample(&self, repeat: usize, mut input: impl BufRead) -> Result<(), CoreError> {
+    fn sample(&self, repeat: usize, input: impl BufRead) -> Result<(), CoreError> {
         let mut player = self.open()?;
-        println!("READY");
-        io::stdout().flush()?;
-        let mut signal = [0];
-        input.read_exact(&mut signal)?;
-        if signal != *b"\n" {
-            return Err("invalid sampling signal".into());
-        }
-        for pass in 0..repeat {
+        worker::sample(input, io::stdout().lock(), repeat, self.range.end, |pass| {
             if pass != 0 {
                 player = self.open()?;
             }
-            profile_window(&mut player, &self.script[self.range.clone()])?;
-        }
-        println!("DONE");
-        Ok(())
+            profile_window(&mut player, &self.script[self.range.clone()])
+        })
     }
 }
 
@@ -288,40 +267,41 @@ fn with_cpu(chosen: &[(String, String)]) -> Vec<(&str, &str)> {
 fn main() -> Result<(), CoreError> {
     let options = Options::parse(std::env::args().skip(1))?;
     let mut input = io::stdin().lock();
-    let data = selection(&mut input, &options)?;
+    let cases = selection(&mut input, &options)?;
     let [core, against] = [&options.core, &options.against].map(|list| with_cpu(list));
-    let bios = fs::read(field(&data, "bios")?)?;
-    for case in data["cases"].as_array().ok_or("missing routes")? {
-        let disc = Path::new(field(case, "content")?);
-        let script = workload::script(case, disc)?;
+    for case in cases {
+        let workload::Boot { disc, bios, script } = workload::load(&case)?;
+        let firmware = [(workload::BIOS, bios.as_slice())];
+        let load = Load::path(&disc).firmware(&firmware).options(&core);
         let window = ReplayWindow {
-            disc,
-            bios: &bios,
+            load,
             script: &script,
-            options: &core,
             range: options.window(script.len())?,
         };
         if options.mode == "sample" {
             return window.sample(options.repeat, input);
         }
         if options.mode == "picture" {
-            let image = parity::picture(window.load(&core)?, &script[..window.range.end])?;
+            let image = parity::picture(NativeSession::load(load)?, &script[..window.range.end])?;
             io::stdout().write_all(&image)?;
             return Ok(());
         }
         if options.mode == "parity" {
             let script = &script[..window.range.end];
-            let row = parity::compare(window.load(&against)?, window.load(&core)?, script)?;
+            let row = parity::compare(
+                NativeSession::load(load.options(&against))?,
+                NativeSession::load(load)?,
+                script,
+            )?;
             println!("{row}");
             continue;
         }
         let mut row = window.measure(&options.mode)?;
-        row["name"] = format!("{}/{}", field(case, "suite")?, field(case, "id")?).into();
+        row["name"] = format!("{}/{}", case.suite, case.id).into();
         row["first"] = options.first.into();
-        row["digest"] = digest::replay_digest(window.load(&core)?, &script)?.into();
-        for key in ["content_id", "recording_checksum"] {
-            row[key] = case[key].clone();
-        }
+        row["digest"] = digest::replay_digest(NativeSession::load(load)?, &script)?.into();
+        row["content_id"] = case.content_id.into();
+        row["recording_checksum"] = case.recording_checksum.into();
         println!("{row}");
     }
     Ok(())
