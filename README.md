@@ -130,7 +130,7 @@ throughput without a BIOS or disc.
 
 ## Verification
 
-The export matched the pinned Beetle PSX software reference on all 20
+The export matched the pinned Beetle PSX software reference on the original 20
 [frozen gameplay routes](suites/gameplay/README.md#frozen-coverage): 114,720
 frames of video, audio, AV metadata, system RAM (2 MiB) and save RAM. This
 covers those single-disc US CHDs and recorded inputs, not every game or
@@ -148,7 +148,8 @@ required BIOS. Metadata generation is not a conformance test.
 follow the [gameplay guide](suites/gameplay/README.md). Review every path in
 your untracked `retroflux.local.toml` against the [example](retroflux.local.example.toml)
 before authorizing native code. After `build:export`, `mise run doctor` checks
-local readiness; `mise run verify` rebuilds and replays the acceptance suites.
+local readiness; `mise run verify` rebuilds and replays all 60 routes, including
+40 in [shared-psx](suites/gameplay/README.md#shared-gameplay-acceptance).
 Only a full comparison on every required channel can establish gameplay parity.
 
 Keep firmware, disc images, saves, recordings, binaries, captures, local

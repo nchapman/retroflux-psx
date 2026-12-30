@@ -13,10 +13,11 @@ A reference self-match proves reproducibility, not parity with this emulator.
 
 ## Required Lab and reference
 
-The project launcher builds [Lab `8ab5880`](https://github.com/nchapman/retroflux/commit/8ab5880435e65e5b7324205ec82e8747912081e8)
+The project launcher builds [Lab `655818a`](https://github.com/nchapman/retroflux/commit/655818ac76ba708111c8a20aeb2397050bbb9985)
 with multiplayer analog recording, rumble comparison and support for Beetle's
 controller list. Every **stock acceptance** case connects a digital P1 and
-disconnects P2. Keep `single_pad` enabled for those suites.
+disconnects P2. Keep `single_pad` for `ntsc` and `ntsc-wipeout`;
+`shared-psx` instead pins controller IDs explicitly.
 
 The macOS ARM64 reference is **Beetle PSX**, not PSX HW, from the
 [official nightly directory](https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/).
@@ -27,7 +28,7 @@ the Beetle reference binary, BIOS and game data are not distributed here.
 
 ## Frozen coverage
 
-Both NTSC-U suites are required: `ntsc` (19 games) and `ntsc-wipeout`
+The original NTSC-U suites remain required: `ntsc` (19 games) and `ntsc-wipeout`
 (1 game). Together they cover 20 distinct games, 21 observed milestones
 and 114,720 frames. Both use the same 59 stock reference options and check
 `video,audio,av,system,save` from load. A reference self-match is not
@@ -40,6 +41,49 @@ disables all seven in its own plan. Its recording preserves the original
 time. At frame 5,700 the racer approaches the FEISAR banner on lap one.
 For future titles, check resolved per-game options before recording: native
 CD speed alone does not turn off Fast I/O.
+
+## Shared gameplay acceptance
+
+`mise run verify` requires 60 gameplay routes: the 20 above plus 40 in
+`shared-psx`. The original suites retain their RAM comparisons and save gates.
+The shared routes compare video, audio and AV metadata from power-on.
+They are not neutral boot tests. Keep the explicit digital P1 and disconnected P2 layout on both cores.
+
+With trusted `retroflux.local.toml` paths and the private inputs installed,
+rebuild and replay the pilot by suite **and** case (IDs can repeat):
+
+```sh
+mise run build:export
+mise run lab -- --local retroflux.local.toml suite run --suite shared-psx --case crash-bandicoot
+```
+
+Use `--fast` instead of `--case crash-bandicoot` for the fast subset. Neither
+replaces full verification. Lab exits 0 for a match, 1 for differences and
+2 for blocked or invalid runs; the highest status wins across suites.
+
+### Restore shared-psx on a new checkout
+
+From the port root, set `ROM_LIBRARY` to the absolute path of the exact
+approved library. Use a **new** ignored workspace only. Copy the recordings
+and approved review; link only the media directory. No new recording is needed.
+
+```sh
+(
+  set -eu
+  umask 077
+  src=../retroflux/regressions/psx
+  dest=.retroflux/gameplay/shared-psx
+  mkdir -p .retroflux/gameplay
+  mkdir "$dest"
+  cp -R "$src/recordings" "$dest/recordings"
+  cp "$src/baseline.json" "$dest/review.json"
+  ln -s "${ROM_LIBRARY:?}" "$dest/roms"
+  mise run lab -- --local retroflux.local.toml suite freeze --suite shared-psx
+)
+```
+
+Project freeze enforces the committed `--expect-lock-sha256` pin. Stop on
+any mismatch; never repin or overwrite an existing workspace.
 
 ## Two-DualShock compatibility
 
@@ -151,8 +195,8 @@ to install and pin the reviewed inputs.
 ## Verify
 
 Check `mise run lab -- suite list` and `mise run doctor:public` without
-private assets. Acceptance requires both `ntsc` and `ntsc-wipeout`, not
-just the pilot. The `dualshock` suite is a separate compatibility check.
+private assets. Acceptance requires `ntsc`, `ntsc-wipeout` and `shared-psx`,
+not just the pilot. The `dualshock` suite is a separate compatibility check.
 
 For each suite, obtain the matching private bundle from the recording owner:
 

@@ -54,3 +54,10 @@ plan = "suites/gameplay/acceptance/ntsc-wipeout.json"
 pins = "suites/gameplay/acceptance/ntsc-wipeout.sha256"
 workspace = "gameplay/ntsc-wipeout"
 saves = { minimum_routes = 1 }
+
+[suites.shared-psx]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/shared-psx.json"
+workspace = "gameplay/shared-psx"
+pins = "suites/gameplay/acceptance/shared-psx.sha256"

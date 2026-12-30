@@ -1,0 +1,913 @@
+{
+  "version": 1,
+  "reference_options": [
+    "beetle_psx_cpu_freq_scale=100%",
+    "beetle_psx_enable_8mb_ram=disabled",
+    "beetle_psx_gpu_overclock=1x(native)",
+    "beetle_psx_gte_overclock=disabled",
+    "beetle_psx_cd_access_method=sync",
+    "beetle_psx_cd_fastload=2x(native)",
+    "beetle_psx_skip_bios=disabled",
+    "beetle_psx_override_bios=disabled",
+    "beetle_psx_region=ntsc-u",
+    "beetle_psx_internal_resolution=1x(native)",
+    "beetle_psx_dither_mode=1x(native)",
+    "beetle_psx_pgxp_mode=disabled",
+    "beetle_psx_pgxp_2d_tol=disabled",
+    "beetle_psx_pgxp_nclip=disabled",
+    "beetle_psx_pgxp_texture=disabled",
+    "beetle_psx_pgxp_depth_buffer=disabled",
+    "beetle_psx_display_internal_fps=disabled",
+    "beetle_psx_display_osd=enabled",
+    "beetle_psx_analog_calibration=disabled",
+    "beetle_psx_analog_toggle=disabled",
+    "beetle_psx_analog_toggle_combo=l1+r1+select",
+    "beetle_psx_analog_toggle_hold=1",
+    "beetle_psx_enable_multitap_port1=disabled",
+    "beetle_psx_enable_multitap_port2=disabled",
+    "beetle_psx_gun_input_mode=lightgun",
+    "beetle_psx_gun_cursor=cross",
+    "beetle_psx_crosshair_color_p1=red",
+    "beetle_psx_crosshair_color_p2=blue",
+    "beetle_psx_mouse_sensitivity=100%",
+    "beetle_psx_negcon_response=linear",
+    "beetle_psx_negcon_deadzone=0%",
+    "beetle_psx_use_mednafen_memcard0_method=libretro",
+    "beetle_psx_enable_memcard1=disabled",
+    "beetle_psx_shared_memory_cards=disabled",
+    "beetle_psx_memcard_left_index=0",
+    "beetle_psx_memcard_right_index=1",
+    "beetle_psx_line_render=disabled",
+    "beetle_psx_widescreen_hint=disabled",
+    "beetle_psx_widescreen_mode_type=auto",
+    "beetle_psx_spu_silent_voice=disabled",
+    "beetle_psx_cpu_dynarec=disabled",
+    "beetle_psx_dynarec_invalidate=full",
+    "beetle_psx_dynarec_op_cycles=2",
+    "beetle_psx_dynarec_eventcycles=128",
+    "beetle_psx_dynarec_spu_samples=1",
+    "beetle_psx_dynarec_spgp_opt=disabled",
+    "beetle_psx_compatibility_settings=enabled",
+    "beetle_psx_core_timing_fps=auto_toggle",
+    "beetle_psx_deinterlacer=weave",
+    "beetle_psx_frame_duping=disabled",
+    "beetle_psx_pal_video_timing_override=disabled",
+    "beetle_psx_aspect_ratio=corrected",
+    "beetle_psx_crop_overscan=smart",
+    "beetle_psx_image_crop=disabled",
+    "beetle_psx_image_offset=disabled",
+    "beetle_psx_initial_scanline=0",
+    "beetle_psx_last_scanline=239",
+    "beetle_psx_initial_scanline_pal=0",
+    "beetle_psx_last_scanline_pal=287"
+  ],
+  "cases": [
+    {
+      "id": "crash-bandicoot",
+      "content": "roms/Crash Bandicoot (USA).chd",
+      "recording": "recordings/crash-bandicoot.rfr",
+      "goal": "Move along the beach and jump or spin to smash crates and defeat nearby crabs; stay on solid ground and avoid hazards to keep your lives.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5202,
+          "label": "Crash runs up the beach toward the stone steps, past the first crates."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "fast": true
+    },
+    {
+      "id": "ridge-racer",
+      "content": "roms/Ridge Racer (USA).chd",
+      "recording": "recordings/ridge-racer.rfr",
+      "goal": "Keep the car rolling on the road: hold throttle, steer gently between the walls, and ease off or brake before corners. Terrain is solid, so hugging the road is what keeps you alive and driving.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 3074,
+          "label": "The car drives under a red overpass alongside the right barrier."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "metal-slug-x",
+      "content": "roms/Metal Slug X (USA).chd",
+      "recording": "recordings/metal-slug-x.rfr",
+      "goal": "Enter the first stage, move through the level, and jump or attack to get past an obstacle or enemy.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5800,
+          "label": "The player jumps over a soldier in the village."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "tony-hawk-2",
+      "content": "roms/Tony Hawk's Pro Skater 2 (USA).chd",
+      "recording": "recordings/tony-hawk-2.rfr",
+      "goal": "Skate the nearby flat ground, stay upright, and keep performing ollies, manuals, or grinds without bailing.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5406,
+          "label": "The skater falls onto the ramp with his legs in the air."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "spyro-the-dragon",
+      "content": "roms/Spyro the Dragon (USA).chd",
+      "recording": "recordings/spyro-the-dragon.rfr",
+      "goal": "Enter the first stage, move through the level, and jump or attack to get past an obstacle or enemy.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6032,
+          "label": "Spyro runs across the stone path."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "doom",
+      "content": "roms/Doom (USA) (Rev 1).chd",
+      "recording": "recordings/doom.rfr",
+      "goal": "From the beginning of Entryway, stay alive while finding the nearby doorway and switch; use it to open the way rather than trying to complete the level.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 4664,
+          "label": "The player turns to face a green barrel beside a gray wall."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "twisted-metal-2",
+      "content": "roms/Twisted Metal 2 (USA).chd",
+      "recording": "recordings/twisted-metal-2.rfr",
+      "goal": "Drive around the visible arena, keep moving to survive, and fire at nearby vehicles or objects to interact with the battle.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 4240,
+          "label": "The burning car drives along the graffiti-covered channel wall."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "rayman",
+      "content": "roms/Rayman (USA).chd",
+      "recording": "recordings/rayman.rfr",
+      "goal": "Walk along the visible forest path and jump over the nearby small pit or obstacles without falling or touching hazards.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6720,
+          "label": "Rayman jumps above a red flower beside a trail of blue orbs."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "einhander",
+      "content": "roms/Einhander (USA).chd",
+      "recording": "recordings/einhander.rfr",
+      "goal": "Stay alive in the visible side-scrolling stage by steering your fighter around enemy fire while firing the machine gun at nearby targets.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5936,
+          "label": "The blue fighter moves to the upper right above a formation of enemy ships."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "frogger",
+      "content": "roms/Frogger (USA).chd",
+      "recording": "recordings/frogger.rfr",
+      "goal": "Hop up across the road avoiding cars. Time jumps across logs.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 8946,
+          "label": "Frogger reaches the middle of the road between passing cars."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "wipeout-xl",
+      "content": "roms/Wipeout XL (USA).chd",
+      "recording": "recordings/wipeout-xl.rfr",
+      "goal": "Hold b! to accelerate and steer gently with the d-pad to stay on the track. Fly over weapon grids, then press a! to fire or b!, r2!, or l2! to dodge mine trails on the road ahead.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5777,
+          "label": "The blue craft races into a left bend on the first lap."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "mortal-kombat-trilogy",
+      "content": "roms/Mortal Kombat Trilogy (USA) (Rev 1).chd",
+      "recording": "recordings/mortal-kombat-trilogy.rfr",
+      "goal": "Reach the VS Battle screen, let the fight begin, and stay alive by moving, jumping, crouching or blocking while landing a punch or kick.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6572,
+          "label": "Noob Saibot crouches to the right of Jade."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "mega-man-x4",
+      "content": "roms/Mega Man X4 (USA).chd",
+      "recording": "recordings/mega-man-x4.rfr",
+      "goal": "Stay alive in the opening area and learn to interact: walk on the platform, face an enemy or wall, fire shots, then dash-jump to clear a gap.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5936,
+          "label": "X runs right toward a rolling enemy on the platform."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "marvel-vs-capcom",
+      "content": "roms/Marvel vs. Capcom - Clash of Super Heroes (USA).chd",
+      "recording": "recordings/marvel-vs-capcom.rfr",
+      "goal": "Keep your fighter alive in the match by moving away from the opponent, blocking high or low, and tapping a punch or kick to strike back with a visible hit.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5618,
+          "label": "Ryu backs away from his opponent toward the left edge of the arena."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "crash-bandicoot-2",
+      "content": "roms/Crash Bandicoot 2 - Cortex Strikes Back (USA).chd",
+      "recording": "recordings/crash-bandicoot-2.rfr",
+      "goal": "Enter the first stage, move through the level, and jump or attack to get past an obstacle or enemy.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 7100,
+          "label": "Crash runs right toward the glowing red portal in the warp room."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "bust-a-move-2",
+      "content": "roms/Bust-A-Move 2 - Arcade Edition (USA).chd",
+      "recording": "recordings/bust-a-move-2.rfr",
+      "goal": "Stay alive by keeping bubbles from sinking below the bottom line: aim and shoot the current bubble, match three or more bubbles of the same color, and clear groups before the wall drops.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5406,
+          "label": "A green bubble extends the central column toward the launcher."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "bloody-roar-2",
+      "content": "roms/Bloody Roar II (USA).chd",
+      "recording": "recordings/bloody-roar-2.rfr",
+      "goal": "Stay alive in a fight: move away while holding r to guard, back off, and make a few attacks or enter Beast mode.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6201,
+          "label": "The left fighter guards against a close-range punch."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "rampage-world-tour",
+      "content": "roms/Rampage - World Tour (USA).chd",
+      "recording": "recordings/rampage-world-tour.rfr",
+      "goal": "Keep your monster alive: move beside a nearby visible building, strike it, then step away before enemy fire reaches you.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6519,
+          "label": "The ape runs right past houses and a parked car."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "quake-2",
+      "content": "roms/Quake II (USA).chd",
+      "recording": "recordings/quake-2.rfr",
+      "goal": "Stay alive by moving and using cover, then interact with nearby doors and switches to keep progressing through the level.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5194,
+          "label": "The player turns away from the metal wall to face the lit tunnel."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "tekken-2",
+      "content": "roms/Tekken 2 (USA) (Rev 1).chd",
+      "recording": "recordings/tekken-2.rfr",
+      "goal": "Enter a real one-player bout, close distance and land attacks on the opponent.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 9000,
+          "label": "Paul knocks Jun airborne with a fiery hit."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "fighting-force",
+      "content": "roms/Fighting Force (USA) (Rev 2).chd",
+      "recording": "recordings/fighting-force.rfr",
+      "goal": "Enter the first stage, move through the level, and jump or attack to get past an obstacle or enemy.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 8875,
+          "label": "Hawk walks right between two men in black on the street."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "pac-man-world",
+      "content": "roms/Pac-Man World - 20th Anniversary (USA).chd",
+      "recording": "recordings/pac-man-world.rfr",
+      "goal": "Enter the first stage, move through the level, and jump or attack to get past an obstacle or enemy.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5538,
+          "label": "Pac-Man jumps beside the raised stone ledge."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "darkstalkers-3",
+      "content": "roms/Darkstalkers 3 (USA).chd",
+      "recording": "recordings/darkstalkers-3.rfr",
+      "goal": "In the first fight, step away from your opponent and hold backward to keep a guard up. Throw a light punch when there is a safe gap, then move or crouch again to survive the exchange.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5300,
+          "label": "The fighter on the left extends a low kick toward her opponent."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "hydro-thunder",
+      "content": "roms/Hydro Thunder (USA).chd",
+      "recording": "recordings/hydro-thunder.rfr",
+      "goal": "Keep the boat on open water near the start line: steer around obstacles and boats while staying afloat and moving.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5565,
+          "label": "The speedboat turns toward the grassy bank, throwing up white spray."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "jumping-flash",
+      "content": "roms/Jumping Flash! (USA).chd",
+      "recording": "recordings/jumping-flash.rfr",
+      "goal": "Stay alive by landing on solid ground without falling off, and interact by shooting or collecting nearby jetpods while keeping Robbit moving and jumping.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6466,
+          "label": "Robbit looks down at the paths below during a high jump."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "intelligent-qube",
+      "content": "roms/I.Q - Intelligent Qube (USA).chd",
+      "recording": "recordings/intelligent-qube.rfr",
+      "goal": "Mark a grid square in a rolling cube's path with b, then press b! again as that cube rolls over it to destroy it, while you stand clear so you stay alive.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6095,
+          "label": "The marked floor tile turns red in front of the rolling green cubes."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "duke-nukem-total-meltdown",
+      "content": "roms/Duke Nukem - Total Meltdown (USA).chd",
+      "recording": "recordings/duke-nukem-total-meltdown.rfr",
+      "goal": "Stay alive by moving and shooting nearby enemies and interacting with items or switches.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6360,
+          "label": "Duke turns toward the orange canisters by the rooftop fence."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "croc",
+      "content": "roms/Croc - Legend of the Gobbos (USA).chd",
+      "recording": "recordings/croc.rfr",
+      "goal": "Walk forward and tail-attack nearby crates or enemies to interact, and use short jumps to avoid hazards so Croc stays alive.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 4717,
+          "label": "Croc runs off the stone path onto the grass."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "mega-man-8",
+      "content": "roms/Mega Man 8 (USA).chd",
+      "recording": "recordings/mega-man-8.rfr",
+      "goal": "Stay alive in the test stage: run past obstacles, jump gaps, and shoot nearby enemies.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 3869,
+          "label": "Mega Man jumps up beside the palm tree."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "guilty-gear",
+      "content": "roms/Guilty Gear (USA) (Rev 1).chd",
+      "recording": "recordings/guilty-gear.rfr",
+      "goal": "Stay in the fight: walk back to block, keep distance, then hit with jab, kick, slash or Heavy Slash; survive the round.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5777,
+          "label": "Sol blocks a sword thrust with a blue guard flash."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "mr-driller",
+      "content": "roms/Mr. Driller (USA).chd",
+      "recording": "recordings/mr-driller.rfr",
+      "goal": "Stay alive by drilling blocks and collecting nearby air capsules; interact with the playfield by moving and drilling.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5459,
+          "label": "Mr. Driller digs through the pink blocks to the yellow layer."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "rollcage",
+      "content": "roms/Rollcage (USA).chd",
+      "recording": "recordings/rollcage.rfr",
+      "goal": "Start the race and keep the car moving and stable while interacting with your weapon pickups and opponents.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6307,
+          "label": "The car accelerates down the coastal track in sixth place with the speedometer at 209."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "battle-arena-toshinden",
+      "content": "roms/Battle Arena Toshinden (USA).chd",
+      "recording": "recordings/battle-arena-toshinden.rfr",
+      "goal": "Stay alive and interact by blocking or dodging while landing light weapon and kick attacks on the nearby opponent.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 5989,
+          "label": "The pink-clad fighter lunges into a close-range sword clash."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "x-men-vs-street-fighter",
+      "content": "roms/X-Men vs. Street Fighter (USA).chd",
+      "recording": "recordings/x-men-vs-street-fighter.rfr",
+      "goal": "Stay alive in a Battle match: back away or hold away/low to guard, jump to evade, and land a quick punch or kick to interact with the nearby opponent.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 6625,
+          "label": "The player blocks a blue projectile at the left edge of the arena."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "thunder-force-5",
+      "content": "roms/Thunder Force V - Perfect System (USA).chd",
+      "recording": "recordings/thunder-force-5.rfr",
+      "goal": "Stay alive in the first stage: steer the ship through open space with left/right/up/down while firing with b; nearby enemies or targets give a visible way to interact.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 4611,
+          "label": "The ship fires to the right as an enemy explodes over the ocean."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "twisted-metal",
+      "content": "roms/Twisted Metal (USA).chd",
+      "recording": "recordings/twisted-metal.rfr",
+      "goal": "Drive out onto the arena, keep away from rivals, and let other cars founder to death first.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 3816,
+          "label": "Sweet Tooth drives past an explosion beside a crate in the arena."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "tetris-plus",
+      "content": "roms/Tetris Plus (USA).chd",
+      "recording": "recordings/tetris-plus.rfr",
+      "goal": "Move and rotate falling tetrominoes to complete horizontal lines, clear them to keep the stack low, and survive as pieces fall.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 7623,
+          "label": "A red bar falls above the stack of purple and blue blocks."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "wwf-wrestlemania-arcade",
+      "content": "roms/WWF WrestleMania - The Arcade Game (USA).chd",
+      "recording": "recordings/wwf-wrestlemania-arcade.rfr",
+      "goal": "Get into ring range, keep blocking or backing away from the opponent, then land a quick punch or kick to stay in control instead of chasing a pin.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 4284,
+          "label": "Razor Ramon kicks Doink in the ring."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "darkstalkers",
+      "content": "roms/Darkstalkers - The Night Warriors (USA).chd",
+      "recording": "recordings/darkstalkers.rfr",
+      "goal": "Enter a real one-player bout, close distance and land attacks on the opponent.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 8040,
+          "label": "Demitri lies knocked down at the right edge of the arena as Anakaris stands nearby."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    },
+    {
+      "id": "r-types",
+      "content": "roms/R-Types (USA).chd",
+      "recording": "recordings/r-types.rfr",
+      "goal": "Steer under player control while firing, dodge incoming fire and hit enemies.",
+      "compare": "video,audio,av",
+      "milestones": [
+        {
+          "frame": 7839,
+          "label": "The ship advances to the right and fires between two vertical chains of enemies."
+        }
+      ],
+      "reference_controllers": [
+        "1=1",
+        "2=0"
+      ],
+      "candidate_controllers": [
+        "1=1",
+        "2=0"
+      ]
+    }
+  ],
+  "firmware": {
+    "scph5501.bin": {
+      "size": 524288,
+      "blake3": "94a80b1cd85aee38cfbea069f5591cbf65b09374c0075d35dbc49580c01a1805"
+    }
+  }
+}

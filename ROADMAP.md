@@ -64,7 +64,7 @@ change the reference pins to make an enhancement pass.
 **Port Beetle PSX into Rust. This is not a clean-room project.** Read the
 [pinned upstream source](suites/gameplay/README.md) for device behavior,
 timing and quirks. Follow [the port policy](AGENTS.md) for provenance and
-licensing. Use the [20 frozen US single-disc routes](suites/gameplay/README.md#frozen-coverage)
+licensing. Use the [60 frozen gameplay routes](suites/gameplay/README.md#frozen-coverage)
 to find the first divergence and probe specific uncertainties. No game-specific
 output patches or recorded-state shortcuts.
 
@@ -92,7 +92,8 @@ regions and disc swaps are outside this gate. No prior saves or states at startu
   A disposable one-byte mutation read back and did not leak to another worker.
   These are observations, not values to hardcode; compare exact AV metadata,
   not rounded numbers. Verify slot presence independently over serial I/O.
-- **Exact gameplay.** Match `video,audio,av,system,save` from load through
+- **Exact gameplay.** Match `video,audio,av` on `shared-psx` and
+  `video,audio,av,system,save` on `ntsc` and `ntsc-wipeout` from load through
   every step, including BIOS, display transitions, disc handoff and playback.
   Reference VRAM was unavailable at load; test candidate GPU readback and
   rendering independently. Crash's jump at 4,200 and respawn at 4,680 locate

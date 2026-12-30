@@ -504,8 +504,8 @@ it, play a game in RetroArch at 2× and 8×.
 
 Use Python 3.11+ and the same trusted local configuration as `doctor`.
 Build the export first. Choose a fresh private directory for every capture.
-Start with one case, then omit `--case` for a suite map. Both acceptance
-suites are supported. A full map replays every route multiple times.
+Start with one case, then omit `--case` for a suite map. The profiler supports
+`ntsc` and `ntsc-wipeout`, not `shared-psx`. A full map replays every route multiple times.
 
 ```sh
 mise run profile -- --suite ntsc --case "$CASE" --trials 1 --output target/profiles/map

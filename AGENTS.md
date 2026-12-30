@@ -32,11 +32,12 @@ Build the candidate at the path in `retroflux.local.toml` before comparing.
 With trusted local paths and a frozen suite, run:
 
 ```sh
-mise run lab -- --local retroflux.local.toml doctor
-mise run lab -- --local retroflux.local.toml suite run --suite NAME --case ID
+mise run build:export
+mise run doctor
+mise run lab -- --local retroflux.local.toml suite run --suite shared-psx --case crash-bandicoot
 ```
 
-Use the suite and case IDs from the plan. Start at power-on. Find the first
+Always specify both IDs: `shared-psx` can repeat case IDs from `ntsc`. Start at power-on. Find the first
 difference, add a failing test, fix the machine behavior and replay. Never
 special-case a game, weaken comparisons or change pins to make a test pass.
 
@@ -44,7 +45,7 @@ special-case a game, weaken comparisons or change pins to make a test pass.
 
 - `mise run check` passes. Check native/export parity and required reset,
   state and save behavior separately.
-- `mise run lab -- --local retroflux.local.toml verify` matches **every** frozen
+- `mise run verify` matches **every** frozen
   acceptance case on every agreed channel through the final frame. A fast
   subset or reference self-match is not candidate parity.
 - Report revision, lock digest and matched/differing/blocked counts. Give the
