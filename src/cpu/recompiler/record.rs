@@ -351,10 +351,11 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
     }
 
     // Whether the instruction that the block goes on to depends on the old
-    // value of a register that is still being loaded.
+    // value of a register that is still being loaded. If we cannot see the
+    // instruction, even a fetch exception can leave that load in flight.
     fn would_notice(&mut self, pc: u32) -> bool {
         self.landing()
-            .is_some_and(|(reg, _)| self.issue_word(pc).is_some_and(|word| may_read(word, reg)))
+            .is_some_and(|(reg, _)| self.issue_word(pc).is_none_or(|word| may_read(word, reg)))
     }
 
     // `None` if generated code cannot do this access. `partial` ones transfer

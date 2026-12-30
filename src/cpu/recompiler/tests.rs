@@ -1009,6 +1009,60 @@ fn the_target_of_a_computed_jump_sees_a_load_in_the_slot_land_late() {
 }
 
 #[test]
+fn an_unrecordable_target_keeps_the_delay_of_a_slot_load() {
+    // The jump target is constant, but we cannot look ahead there. Either
+    // the cache is off or the fetch itself traps before the load lands.
+    for target in [0x8000_0080, 3] {
+        let mut board = Board::new();
+        board.place(0, &[42]);
+        board.place(
+            PROGRAM,
+            &[
+                0x3c01_0000 | (target >> 16),    // lui r1,hi
+                0x3421_0000 | (target & 0xffff), // ori r1,r1,lo
+                0x0020_0008,                     // jr r1
+                0x8c02_0000,                     // lw r2,0(zero)
+            ],
+        );
+        // Both the aligned target and the exception handler read r2 twice.
+        board.place(0x80, &[0x2443_0001, 0x2444_0001]);
+        let run = |mut engine: Option<&mut Recompiler>| {
+            let mut cpu = cpu(&[]);
+            let mut bus = board.copy();
+            for _ in 0..7 {
+                if cpu.pc == 0x8000_0088 {
+                    break;
+                }
+                if let Some(jit) = &mut engine {
+                    let deadline = cpu.cycles + 1;
+                    jit.run(&mut cpu, &mut bus, deadline);
+                } else {
+                    cpu.step(&mut bus);
+                }
+            }
+            assert_eq!(cpu.pc, 0x8000_0088);
+            assert!(cpu.load.is_none());
+            assert_eq!(&cpu.registers.gpr[2..5], &[42, 1, 43], "target {target:x}");
+            if target == 3 {
+                assert_eq!((cpu.cop0[8], cpu.cop0[13], cpu.cop0[14]), (3, 16, 3));
+            } else {
+                assert_eq!(cpu.cop0[13], 0);
+            }
+            cpu.cycles
+        };
+        let cycles = run(None);
+        let (Some(mut generated), Some(mut recorded)) = (eager(), patient(u32::MAX)) else {
+            continue;
+        };
+        assert_eq!(run(Some(&mut generated)), cycles);
+        assert!(generated.stats().runs > 0);
+        assert_eq!(run(Some(&mut recorded)), cycles);
+        assert!(recorded.stats().recorded > 0);
+        assert_eq!(recorded.stats().runs, 0);
+    }
+}
+
+#[test]
 fn random_programs_take_as_long() {
     let mut r = Random(0x1234_5678_9abc_def1);
     for from_cache in [false, true] {
