@@ -3,19 +3,19 @@ members = ["libretro"]
 resolver = "3"
 
 [workspace.dependencies]
-retroflux-disc = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-worker = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-recompiler = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-graphics = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
-retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "d2020c65ac817a35f01d93a6a6b7f651e44a7f77" }
+retroflux-disc = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-worker = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-dsp = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-cpu = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-recompiler = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-state = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-trace = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-libretro-export = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-graphics = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-libretro = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-sdk = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-recording = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
+retroflux-test-host = { git = "https://github.com/nchapman/retroflux.git", rev = "3612d95d0fe3bdc1345219abd0ced47f3206eb5c" }
 
 [workspace.package]
 version = "0.3.0"

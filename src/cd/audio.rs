@@ -197,7 +197,7 @@ impl State for Audio {
         for pair in &self.samples {
             w.write(pair)?;
         }
-        w.bytes(&[0; MAX_PAIRS * 4][self.samples.len() * 4..])
+        w.zeros((MAX_PAIRS - self.samples.len()) * <[i16; 2]>::SIZE)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {

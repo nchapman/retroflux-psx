@@ -665,7 +665,7 @@ fn write_frame(w: &mut Writer<'_>, width: usize, height: usize, pixels: &[u32]) 
         }
         w.bytes(&bytes[..row.len() * 3])?;
     }
-    super::state::pad(w, (MAX_PIXELS - pixels.len()) * 3)
+    w.zeros((MAX_PIXELS - pixels.len()) * 3)
 }
 
 fn read_frame(r: &mut Reader<'_>, surface: bool) -> Result<(usize, usize, Vec<u32>)> {

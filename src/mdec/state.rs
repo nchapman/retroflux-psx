@@ -16,7 +16,7 @@ fn write_queue(w: &mut Writer<'_>, queue: &VecDeque<u32>, capacity: usize) -> Re
     for word in queue {
         w.write(word)?;
     }
-    w.bytes(&[0; PIXEL_WORDS * 4][..(capacity - queue.len()) * 4])
+    w.zeros((capacity - queue.len()) * u32::SIZE)
 }
 
 fn read_queue(r: &mut Reader<'_>, capacity: usize) -> Result<VecDeque<u32>> {

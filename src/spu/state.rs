@@ -47,9 +47,7 @@ impl State for Spu {
         for pair in self.output.iter() {
             w.write(pair)?;
         }
-        w.bytes(
-            &[0; MAX_PENDING * SAMPLE_BYTES][..(MAX_PENDING - self.output.len()) * SAMPLE_BYTES],
-        )
+        w.zeros((MAX_PENDING - self.output.len()) * SAMPLE_BYTES)
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {

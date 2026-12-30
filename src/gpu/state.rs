@@ -6,16 +6,6 @@ use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 const FIFO_WORDS: usize = 16 + 3;
 const VRAM_WORDS: usize = 1024 * 512;
 
-pub(super) fn pad(w: &mut Writer<'_>, mut bytes: usize) -> Result<()> {
-    const ZERO: [u8; 4096] = [0; 4096];
-    while bytes != 0 {
-        let n = bytes.min(ZERO.len());
-        w.bytes(&ZERO[..n])?;
-        bytes -= n;
-    }
-    Ok(())
-}
-
 pub(super) fn padding(r: &mut Reader<'_>, bytes: usize) -> Result<()> {
     let offset = r.position();
     if r.bytes(bytes)?.iter().any(|&v| v != 0) {
@@ -50,7 +40,7 @@ impl State for Pending {
                 w.write(vertex)?;
             }
         }
-        pad(w, end - w.position())
+        w.zeros(end - w.position())
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
@@ -110,7 +100,7 @@ impl State for Gpu {
         for word in &self.fifo {
             w.write(word)?;
         }
-        pad(w, (FIFO_WORDS - self.fifo.len()) * 4)?;
+        w.zeros((FIFO_WORDS - self.fifo.len()) * u32::SIZE)?;
         w.write(&self.credit)?;
         w.write(&self.dma)?;
         w.write(&self.irq)?;

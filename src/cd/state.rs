@@ -158,7 +158,7 @@ impl State for Drive {
             w.write(irq)?;
             w.write(response)?;
         } else {
-            w.bytes(&[0; 1 + Response::SIZE])?;
+            w.zeros(1 + Response::SIZE)?;
         }
         w.write(&(self.tray as u8))?;
         w.write(&self.startup_in)?;
@@ -180,7 +180,7 @@ impl State for Drive {
             w.bytes(raw)?;
         }
         for _ in self.pipe.len()..2 {
-            w.bytes(&[0; 2352])?;
+            w.zeros(2352)?;
         }
         w.write(&self.header.is_some())?;
         w.bytes(&self.header.unwrap_or_default())?;
