@@ -73,6 +73,9 @@ and approved review; link only the media directory. No new recording is needed.
   umask 077
   src=../retroflux/regressions/psx
   dest=.retroflux/gameplay/shared-psx
+  test -d "${ROM_LIBRARY:?}"
+  test -d "$src/recordings"
+  test -f "$src/baseline.json"
   mkdir -p .retroflux/gameplay
   mkdir "$dest"
   cp -R "$src/recordings" "$dest/recordings"
