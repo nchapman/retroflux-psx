@@ -13,7 +13,7 @@ A reference self-match proves reproducibility, not parity with this emulator.
 
 ## Required Lab and reference
 
-The project launcher builds [Lab `e91c68f`](https://github.com/nchapman/retroflux/commit/e91c68f448d71c53546eaaa2ecba8bff889a851d)
+The project launcher builds [Lab `d612c4b`](https://github.com/nchapman/retroflux/commit/d612c4bbbdd13d221fee7f29b2a8a39e7bcfe4d0)
 with multiplayer analog recording, rumble comparison and support for Beetle's
 controller list. Every **stock acceptance** case connects a digital P1 and
 disconnects P2. Keep `single_pad` for `ntsc` and `ntsc-wipeout`;
