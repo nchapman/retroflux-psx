@@ -31,7 +31,6 @@ pub(super) fn mount(mut sheet: RelativeFile, expected_size: Option<u64>) -> io::
     })?;
 
     let mut tracks = Vec::new();
-    let mut file_indices = Vec::new();
     let mut lead_out = 0;
     for (i, t) in cue.sheet.tracks.iter().enumerate() {
         if cue.sheet.files[t.file].format != "BINARY"
@@ -43,7 +42,9 @@ pub(super) fn mount(mut sheet: RelativeFile, expected_size: Option<u64>) -> io::
                 "expected BINARY CUE tracks with INDEX 00/01 only, no FLAGS or POSTGAP",
             ));
         }
-        if file_indices.last() != Some(&t.file) && t.index_zero.unwrap_or(t.index_one) != 0 {
+        if (i == 0 || cue.sheet.tracks[i - 1].file != t.file)
+            && t.index_zero.unwrap_or(t.index_one) != 0
+        {
             return Err(invalid("each BIN must start at 00:00:00"));
         }
         if i == 0 && t.pregap.frames != 0 {
@@ -69,7 +70,6 @@ pub(super) fn mount(mut sheet: RelativeFile, expected_size: Option<u64>) -> io::
                 ));
             }
         };
-        file_indices.push(t.file);
         tracks.push(Track {
             number: t.number,
             kind,
@@ -77,7 +77,6 @@ pub(super) fn mount(mut sheet: RelativeFile, expected_size: Option<u64>) -> io::
             sectors: cue.sectors[i],
             pregap: t.pregap.frames,
             stored_pregap: t.pregap.stored,
-            file_start: t.index_one,
         });
         lead_out += t.pregap.frames + cue.sectors[i];
         if lead_out > layout::MAX_FRAMES {
@@ -97,8 +96,7 @@ pub(super) fn mount(mut sheet: RelativeFile, expected_size: Option<u64>) -> io::
         hash.update(&fingerprint(file, size, if i == 0 { SAMPLES } else { 2 })?);
     }
     Ok(Raw {
-        files: cue.files,
-        file_indices,
+        source: super::Source::Cue(Box::new(cue)),
         tracks,
         lead_out,
         identity: *hash.finalize().as_bytes(),

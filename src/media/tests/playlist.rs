@@ -25,6 +25,51 @@ fn bin(marker: u8) -> [u8; SECTOR_BYTES] {
 const SHEET: &str = "FILE track.bin BINARY\nTRACK 01 MODE2/2352\nINDEX 01 00:00:00";
 
 #[test]
+fn padded_chd_and_split_cue_deliver_the_same_sectors() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let mut image = fixture(&[DATA, AUDIO], 3);
+    let mut data = File::create(dir.join("track.bin"))?;
+    let mut audio = File::create(dir.join("audio.bin"))?;
+    for (i, frame) in image[HUNK..]
+        .as_chunks_mut::<{ FRAME_BYTES as usize }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if i < 5 {
+            frame[..SECTOR_BYTES].copy_from_slice(&bin(i as u8));
+            data.write_all(&frame[..SECTOR_BYTES])?;
+        } else if i >= 8 {
+            // Physical frames 5..8 are padding. Audio starts with a stored INDEX 00.
+            audio.write_all(&[0xab, i as u8, 0xef, 0xcd])?;
+            audio.write_all(&[0; SECTOR_BYTES - 4])?;
+        }
+    }
+    fs::write(dir.join("disc.chd"), image)?;
+    fs::write(
+        dir.join("disc.cue"),
+        format!(
+            "{SHEET}\nFILE audio.bin BINARY\nTRACK 02 AUDIO\nINDEX 00 00:00:00\nINDEX 01 00:00:01"
+        ),
+    )?;
+    let list = dir.join("set.m3u");
+    fs::write(&list, "disc.chd\ndisc.cue")?;
+    let mut set = open_set(content(&list)?)?;
+    assert_eq!(set[0].tracks(), set[1].tracks());
+    for lba in [8, 5, 4, 6, 0, 1, 2, 3, 7] {
+        assert_eq!(set[0].read_sector(lba)?, set[1].read_sector(lba)?);
+    }
+    audio.set_len(SECTOR_BYTES as u64)?;
+    assert_eq!(
+        set[1].read_sector(6).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(set[0].read_sector(5)?, set[1].read_sector(5)?);
+    Ok(())
+}
+
+#[test]
 fn mixed_set_preserves_order_handles_and_single_disc_identities() -> io::Result<()> {
     let root = tempfile::tempdir()?;
     let sub = root.path().join("_hidden/multi-disc");

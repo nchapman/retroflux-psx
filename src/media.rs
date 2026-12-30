@@ -67,7 +67,6 @@ pub struct Track {
     pub pregap: u32,
     /// Whether the pregap has physical sectors in the image.
     pub stored_pregap: bool,
-    file_start: u32,
 }
 
 /// One recorded sector, independent of the hunk cache.
@@ -170,7 +169,9 @@ impl<R: Read + Seek + Send + 'static> ChdDisc<R> {
     /// `InvalidInput` denotes a virtual pregap or LBA beyond the program area.
     /// Host read and decode failures never return substitute sectors.
     pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
-        let (track, frame) = locate(&self.tracks, lba)?;
+        let track = locate(&self.tracks, lba)?;
+        let physical = &self.image.tracks()[usize::from(track.number - 1)];
+        let frame = physical.data_start() + lba - track.start_lba;
         // Start lazily: mounting a borrowed stream needs no worker, and
         // profiling keeps all codec work on the measured thread.
         #[cfg(not(feature = "profile"))]
@@ -195,7 +196,7 @@ impl<R: Read + Seek + Send + 'static> ChdDisc<R> {
     }
 }
 
-fn locate(tracks: &[Track], lba: u32) -> io::Result<(Track, u32)> {
+fn locate(tracks: &[Track], lba: u32) -> io::Result<Track> {
     let track = *tracks
         .iter()
         .find(|t| lba < t.start_lba + t.sectors)
@@ -206,7 +207,7 @@ fn locate(tracks: &[Track], lba: u32) -> io::Result<(Track, u32)> {
             "unrecorded pregap",
         ));
     }
-    Ok((track, track.file_start + lba - track.start_lba))
+    Ok(track)
 }
 
 fn sector(track: Track, lba: u32, bytes: [u8; SECTOR_BYTES]) -> Sector {

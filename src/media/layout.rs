@@ -61,7 +61,6 @@ pub(super) fn read(
             sectors: t.sectors(),
             pregap,
             stored_pregap: t.pregap.stored_frames() != 0,
-            file_start: t.data_start(),
         };
         lba = track.start_lba + track.sectors;
         if lba > MAX_FRAMES {

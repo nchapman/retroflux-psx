@@ -21,9 +21,14 @@ enum Backend {
     Raw(Raw),
 }
 
+enum Source {
+    Bin(File),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Cue(Box<retroflux_disc::Cue>),
+}
+
 struct Raw {
-    files: Vec<File>,
-    file_indices: Vec<usize>,
+    source: Source,
     tracks: Vec<Track>,
     lead_out: u32,
     identity: [u8; 32],
@@ -84,8 +89,7 @@ impl DiscImage {
         let sectors = frame_count(size)?;
         let identity = fingerprint(&mut file, size, SAMPLES)?;
         Ok(Self(Backend::Raw(Raw {
-            files: vec![file],
-            file_indices: vec![0],
+            source: Source::Bin(file),
             tracks: vec![Track {
                 number: 1,
                 kind: SectorType::Mode2Raw,
@@ -93,7 +97,6 @@ impl DiscImage {
                 sectors,
                 pregap: 0,
                 stored_pregap: false,
-                file_start: 0,
             }],
             lead_out: sectors,
             identity,
@@ -150,11 +153,20 @@ impl DiscImage {
         match &mut self.0 {
             Backend::Chd(d) => d.read_sector(lba),
             Backend::Raw(d) => {
-                let (track, frame) = locate(&d.tracks, lba)?;
-                let file = &mut d.files[d.file_indices[usize::from(track.number - 1)]];
-                file.seek(SeekFrom::Start(u64::from(frame) * SECTOR_BYTES as u64))?;
+                let track = locate(&d.tracks, lba)?;
                 let mut bytes = [0; SECTOR_BYTES];
-                file.read_exact(&mut bytes)?;
+                match &mut d.source {
+                    Source::Bin(file) => {
+                        file.seek(SeekFrom::Start(u64::from(lba) * SECTOR_BYTES as u64))?;
+                        file.read_exact(&mut bytes)?;
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    Source::Cue(cue) => cue.read_sector(
+                        usize::from(track.number - 1),
+                        lba as i32 - track.start_lba as i32,
+                        &mut bytes,
+                    )?,
+                }
                 Ok(sector(track, lba, bytes))
             }
         }
