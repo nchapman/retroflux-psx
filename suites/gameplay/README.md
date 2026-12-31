@@ -13,7 +13,7 @@ A reference self-match proves reproducibility, not parity with this emulator.
 
 ## Required Lab and reference
 
-The project launcher builds [Lab `c86a574`](https://github.com/nchapman/retroflux/commit/c86a574b6047672bc5b430201db75924fea4866c)
+The project launcher builds [Lab `89f5a67`](https://github.com/nchapman/retroflux-sdk/commit/89f5a67b81629aa1133f30fd260a24df1c7f2566)
 with multiplayer analog recording, rumble comparison and support for Beetle's
 controller list. Every **stock acceptance** case connects a digital P1 and
 disconnects P2. Keep `single_pad` for `ntsc` and `ntsc-wipeout`;
@@ -71,7 +71,7 @@ and approved review; link only the media directory. No new recording is needed.
 (
   set -eu
   umask 077
-  src=../retroflux/regressions/psx
+  src=../retroflux-sdk/regressions/psx
   dest=.retroflux/gameplay/shared-psx
   test -d "${ROM_LIBRARY:?}"
   test -d "$src/recordings"
