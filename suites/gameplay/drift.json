@@ -5,7 +5,7 @@
     {"route": "ntsc/bloodyroar", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2105."},
     {"route": "ntsc/crash-bandicoot", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2618."},
     {"route": "ntsc/devildice", "why": "Not explained. From power-on only the recompiler drifts. But an interpreter with issue cost 101 that takes over at frame 1700 drifts as much, also first off at frame 3017."},
-    {"route": "ntsc/tekken3", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4259."},
+    {"route": "ntsc/tekken3", "why": "The game chooses the opponent by timing, and small timing errors give the interpreter others too. The recompiler gets the same one, but the fight goes another way. First off at frame 4259."},
     {"route": "ntsc/thps", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3190."},
     {"route": "ntsc/twisted", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5388."},
     {"route": "shared-psx/bloody-roar-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3846."},
@@ -16,10 +16,10 @@
     {"route": "shared-psx/hydro-thunder", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4545."},
     {"route": "shared-psx/jumping-flash", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5170."},
     {"route": "shared-psx/tony-hawk-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4954."},
-    {"route": "shared-psx/twisted-metal", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3152."},
-    {"route": "shared-psx/twisted-metal-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3025."},
+    {"route": "shared-psx/twisted-metal", "why": "The game chooses the opponent by timing, and small timing errors give the interpreter others too. First off at frame 3152."},
+    {"route": "shared-psx/twisted-metal-2", "why": "The game chooses the opponents by timing, and small timing errors give the interpreter others too. First off at frame 3025."},
     {"route": "shared-psx/wipeout-xl", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4096."},
-    {"route": "shared-psx/wwf-wrestlemania-arcade", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3114."},
+    {"route": "shared-psx/wwf-wrestlemania-arcade", "why": "The game chooses the opponent by timing, and small timing errors give the interpreter others too. First off at frame 3114."},
     {"route": "shared-psx/x-men-vs-street-fighter", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5033."}
   ]
 }

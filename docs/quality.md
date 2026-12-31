@@ -279,9 +279,15 @@ On December 31, 2026 (`382221d`), it met the first two:
 | Interpreter, drawing cost 105% | 40 | 0 | 88.6% |
 
 No timing error upsets 28 of the routes, and the recompiler passes all of those
-but Devil Dice. There, a 1% error that starts midway drifts just as far. Nobody
-has yet played the four stuck games (Tekken 3, Twisted Metal, Twisted Metal 2
-and WWF WrestleMania) on the recompiler to see whether anything is wrong.
+but Devil Dice. There, a 1% error that starts midway drifts just as far.
+
+The four stuck routes are Tekken 3, Twisted Metal, Twisted Metal 2 and WWF
+WrestleMania. These games choose opponents by timing: small timing errors give
+the interpreter other opponents too. The recorded presses then belong to another
+fight, and the replay never gets to the recorded end. On the recompiler, Tekken 3
+has the same opponent, but the fight goes another way. Pictures every 150 or 300
+frames show all four playing on with nothing visibly broken. We did not listen
+to the sound or play them by hand.
 
 #### When to fix a difference
 
