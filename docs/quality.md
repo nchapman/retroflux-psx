@@ -298,6 +298,45 @@ Compare repeated candidate and baseline timings on the same host. Confirm
 that generated code is available; unsupported hosts can fall back to the
 interpreter. Never attribute the whole speed difference to one shortcut.
 
+#### Limits
+
+The interpreter is the accurate mode and has to match Beetle on every frame.
+The recompiler only has to stay close to the interpreter:
+
+- What it may do differently is listed at the top of
+  [recompiler.rs](../src/cpu/recompiler.rs). Any other difference is a bug.
+- A window may be outside the controls by at most 0.001.
+- Windows that are further out are listed in
+  [fast-timing.json](../suites/gameplay/fast-timing.json), each with a limit of
+  its own. Those limits are just above what we measured, so they catch
+  regressions. They do not say that the difference is right. Most of these
+  windows are **not explained** yet.
+
+`mise run verify:fast` builds both exports and checks all 200 windows, which
+takes about seven minutes on an M-series Mac. It exits 1 if a window is over its
+limit and 2 if one could not run. While working on one game, run
+`tools/fast_timing.py --case NAME` on exports that are already built. Raise a
+limit or add a window only once you know why it moved.
+
+Being outside does not prove that the timing is wrong. Some games turn a few
+cycles into another choice. Twisted Metal 2 (6601) and Tekken 3 (2401) do: move
+the recorded buttons by a few frames, and the interpreter too leaves the
+screen at once or loads another sector. The controls keep the buttons where
+they are, so they do not show that.
+
+Four windows that are inside show what the shortcuts do. We compared every
+device write over 300 frames, except bank selects of the drive:
+
+| Window | Writes | Largest shift in cycles | From |
+| --- | --- | --- | --- |
+| Wipeout 1500 | Same order | 110 | CPU stops for a transfer in one go, late interrupts |
+| Wipeout 4500 | Same order | 237 | The same |
+| Driller 2100 | Order parts after 129 frames | 9,236 before that | The estimate of drawing time, 6% over for one list |
+| RayCrisis 4500 | Order parts after 65 frames | 6,580 before that | Sound transfers that end a block early (about 770), then transfers that run ahead |
+
+These are deliberate: they are on the list in `recompiler.rs`, and neither the
+picture nor the sound leaves the controls.
+
 #### Shortcut accounting
 
 The [recompiler inventory](../src/cpu/recompiler.rs) also lists

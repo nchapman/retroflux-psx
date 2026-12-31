@@ -1,0 +1,15 @@
+{
+  "tolerance": 0.001,
+  "windows": {"ntsc": 188, "ntsc-wipeout": 12},
+  "known": [
+    {"case": "twisted", "first": 6601, "limit": 0.2, "why": "Leaves a waiting screen on a press that the interpreter misses. Moving the press by a few frames makes either one leave it or miss it."},
+    {"case": "tekken3", "first": 2401, "limit": 0.135, "why": "The game picks what to load from its timing, so another sector is read and the next screen comes a frame sooner."},
+    {"case": "jetmoto", "first": 3001, "limit": 0.035, "why": "Not explained. Sound only."},
+    {"case": "rtype", "first": 3001, "limit": 0.025, "why": "Not explained. Picture only."},
+    {"case": "tekken3", "first": 3601, "limit": 0.01, "why": "Not explained."},
+    {"case": "tekken3", "first": 4201, "limit": 0.01, "why": "Not explained. Sound only."},
+    {"case": "thps", "first": 4801, "limit": 0.003, "why": "Not explained. Sound only."},
+    {"case": "jetmoto", "first": 1801, "limit": 0.002, "why": "Not explained. One picture more than the controls show."},
+    {"case": "twisted", "first": 5401, "limit": 0.002, "why": "Not explained. One picture fewer than the controls show."}
+  ]
+}

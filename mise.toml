@@ -47,6 +47,16 @@ description = "Build the release candidate and replay all acceptance suites with
 depends = ["build:export"]
 run = "sh tools/lab.sh --local retroflux.local.toml verify"
 
+[tasks."verify:fast"]
+description = "Fail if the recompiler strays further from the interpreter than agreed (all NTSC routes)"
+depends = ["build:export"]
+run = """
+cargo build --release --locked -p retroflux-psx-libretro --features timing-controls --target-dir target/controls
+case $(uname) in Darwin) ext=dylib ;; *) ext=so ;; esac
+lib=libretroflux_psx_libretro.$ext
+python3 -B tools/fast_timing.py --exact "target/controls/release/$lib" --candidate "target/release/$lib"
+"""
+
 [tasks.test]
 description = "Run workspace tests with all features, excluding opt-in BIOS tests"
 depends = ["lock"]
@@ -143,5 +153,5 @@ run = [
     "cargo test --locked --example expand_card",
     "cargo test --locked --example profile",
     "cargo test --locked --features profile --example profile",
-    "python3 -B -m unittest discover -s tools -p 'test_firmware_routes.py'",
+    "python3 -B -m unittest discover -s tools -p 'test_*.py'",
 ]
