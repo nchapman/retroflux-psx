@@ -8,6 +8,7 @@
     {"case": "rtype", "first": 3001, "limit": 0.025, "why": "Not explained. Picture only."},
     {"case": "tekken3", "first": 3601, "limit": 0.01, "why": "Not explained."},
     {"case": "tekken3", "first": 4201, "limit": 0.01, "why": "Not explained. Sound only."},
+    {"case": "thps", "first": 4201, "limit": 0.04, "why": "Sound only. Began when sound transfers stopped ending a block early. What tips the game is not traced, but the interpreter with issue cost 99 is as far outside (0.0389)."},
     {"case": "thps", "first": 4801, "limit": 0.003, "why": "Not explained. Sound only."},
     {"case": "jetmoto", "first": 1801, "limit": 0.002, "why": "Not explained. One picture more than the controls show."},
     {"case": "twisted", "first": 5401, "limit": 0.002, "why": "Not explained. One picture fewer than the controls show."}

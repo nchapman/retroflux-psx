@@ -33,8 +33,8 @@
 //! - Transfers run ahead by up to 4096 clocks, and sound and disc data arrive at
 //!   once. Empty entries of a list pass even while the GPU draws. A program that
 //!   changes a list while the GPU goes through it can get a different picture.
-//! - A sound or disc transfer in blocks ends, and interrupts, as its last block
-//!   starts.
+//! - The words of a sound or disc transfer move a block at a time, except the
+//!   last word. It keeps to its time, and so does the interrupt at the end.
 //! - Interrupts can be late by the rest of a block, and reading a timer takes a
 //!   clock less.
 //! - GPU commands issue without waiting for the time that drawing takes, which

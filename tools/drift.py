@@ -102,7 +102,15 @@ def routes(suites):
     return found
 
 
-def play(player, route, command, logs, running):
+def take_over(command, frames):
+    """The same runs, but each from the interpreter's state after each frame."""
+    first = command.index('--run')
+    runs = [run.split(':', 1) for run in command[first + 1::2]]
+    return command[:first] + [part for name, options in runs for frame in frames
+                              for part in ('--run', f'{name}@{frame}:{options}')]
+
+
+def play(player, route, command, logs, running, expected=RUNS):
     if logs:
         folder = logs / route
         folder.mkdir(parents=True, exist_ok=True)
@@ -118,7 +126,7 @@ def play(player, route, command, logs, running):
     if process.returncode:
         raise RuntimeError(f'{route} is blocked: {errors.strip()[-400:]}')
     scores = {row['run']: row['score'] for row in map(json.loads, output.splitlines())}
-    if list(scores) != RUNS:
+    if list(scores) != expected:
         raise RuntimeError(f'{route} has runs {list(scores)}')
     return scores
 
@@ -148,14 +156,36 @@ def play_all(player, found, logs, jobs):
     return dict(sorted(results.items()))
 
 
+def trace(player, route, command, logs, frames):
+    """Print how each run plays that takes over after each frame."""
+    command = take_over(command, frames)
+    names = [part.split(':', 1)[0] for part in command[command.index('--run') + 1::2]]
+    scores = play(player, route, command, logs, set(), ['self', *names])
+    for name in names:
+        result = 'passes' if passes(scores[name]) else 'DRIFTS'
+        print(f'{name}: {result} ({describe(scores[name])})', flush=True)
+
+
+def frame_list(text):
+    frames = [int(part) for part in text.split(',')]
+    if min(frames) < 1 or len(set(frames)) != len(frames):
+        raise ValueError(text)
+    return frames
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--player', required=True, help='the `aligned` example, built with timing-controls')
     parser.add_argument('--route', action='append', help='only this SUITE/CASE (repeatable)')
     parser.add_argument('--logs', type=Path, help='write where each frame belongs to this private directory')
+    parser.add_argument('--takeover', type=frame_list, metavar='FRAMES',
+                        help='for one route: start from the interpreter after each of these '
+                             'frames (comma-separated), to find where a drift begins')
     parser.add_argument('--output', type=Path, help='write all scores as JSON')
     parser.add_argument('--jobs', type=int, default=6)
     args = parser.parse_args()
+    if args.takeover and (len(args.route or ()) != 1 or args.output):
+        parser.error('--takeover needs exactly one --route, and no --output')
     known = json.loads(KNOWN.read_text())
     try:
         found = routes(known['routes'])
@@ -165,7 +195,11 @@ def main():
         if args.route:
             found = {route: found[route] for route in args.route}
         logs = args.logs and args.logs.resolve()
-        results = play_all(str(Path(args.player).resolve()), found, logs, args.jobs)
+        player = str(Path(args.player).resolve())
+        if args.takeover:
+            trace(player, args.route[0], found[args.route[0]], logs, args.takeover)
+            return 0
+        results = play_all(player, found, logs, args.jobs)
         if args.output:
             args.output.write_text(json.dumps(results, indent=1) + '\n')
     except (OSError, KeyError, TypeError, ValueError, RuntimeError,

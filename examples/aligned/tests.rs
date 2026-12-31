@@ -114,6 +114,13 @@ fn presses_come_earlier_for_a_machine_that_loads_faster() {
 }
 
 #[test]
+fn a_run_may_take_over_after_a_frame() {
+    assert_eq!(start("recompiler").unwrap(), 0);
+    assert_eq!(start("recompiler@1140").unwrap(), 1140);
+    assert!(start("recompiler@soon").is_err());
+}
+
+#[test]
 fn a_game_that_misses_the_press_is_not_like_the_reference() {
     let game = Game {
         deaf: true,

@@ -429,8 +429,11 @@ impl Transfer {
             // The decoder sets the pace.
             MDEC_IN | MDEC_OUT => self.clocks > 0,
             _ if self.list_done() => self.clocks > 0,
-            // Nothing waits for these, so they must not end long before time.
-            CD | SPU if self.control & 0x700 != 0 => self.remaining != 0 || self.clocks > 0,
+            // Nothing waits for these, so a program that starts the next one as
+            // this ends would get ahead. The last word keeps to its time.
+            CD | SPU if self.control & 0x700 != 0 => {
+                self.clocks > 0 || (self.remaining != 0 && !self.at_last_word())
+            }
             _ => {
                 self.clocks > -i64::from(AHEAD)
                     && (self.remaining != 0
@@ -439,6 +442,10 @@ impl Transfer {
                         || self.at_empty_node(bus))
             }
         }
+    }
+
+    fn at_last_word(&self) -> bool {
+        self.remaining == 1 && (self.control & BLOCK == 0 || self.block >> 16 == 0)
     }
 
     /// Whether a list goes on with a node that has nothing for the GPU, which

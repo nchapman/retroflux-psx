@@ -1,6 +1,7 @@
 //! Replays a recording with the exact CPU, then with others, each press on the
 //! frame where the game is ready for it. Prints a line of JSON for each run.
-//! `tools/drift.py` runs this; see docs/quality.md.
+//! A run named NAME@FRAME takes over from the exact CPU after that frame, which
+//! shows where a difference starts. `tools/drift.py` runs this; see docs/quality.md.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -27,7 +28,7 @@ struct Arguments {
 
 impl Arguments {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, CoreError> {
-        const FLAGS: [&str; 7] = [
+        const FLAGS: [&str; 8] = [
             "--disc",
             "--bios",
             "--recording",
@@ -35,6 +36,7 @@ impl Arguments {
             "--checksum",
             "--reference",
             "--log",
+            "--pictures",
         ];
         let (mut flags, mut runs) = (BTreeMap::new(), Vec::new());
         while let Some(flag) = args.next() {
@@ -64,13 +66,50 @@ fn options(list: &str) -> Result<Vec<(&str, &str)>, CoreError> {
         .collect()
 }
 
+/// The frame that a run starts after: zero is power-on.
+fn start(name: &str) -> Result<usize, CoreError> {
+    match name.split_once('@') {
+        Some((_, frame)) => Ok(frame.parse()?),
+        None => Ok(0),
+    }
+}
+
 /// The last picture. A frame without a new one shows it again.
 #[derive(Default)]
-struct Screen(Picture);
+struct Screen {
+    picture: Picture,
+    /// The same as PPM, if asked for.
+    full: Option<Vec<u8>>,
+}
 
 impl VideoSink for Screen {
     fn submit_frame(&mut self, frame: VideoFrame<'_>) {
-        self.0 = Picture::new(&frame);
+        self.picture = Picture::new(&frame);
+        if let Some(full) = &mut self.full {
+            *full = format!("P6 {} {} 255\n", frame.width, frame.height).into_bytes();
+            for line in frame.data.chunks(frame.pitch) {
+                for [b, g, r, _] in &line.as_chunks().0[..frame.width as usize] {
+                    full.extend([r, g, b]);
+                }
+            }
+        }
+    }
+}
+
+/// Frames to write as pictures, and the directory for them.
+struct Shots<'a> {
+    folder: Option<&'a Path>,
+    frames: Vec<usize>,
+}
+
+impl Shots<'_> {
+    fn take(&self, machine: &Machine, name: &str, frame: usize) -> Result<(), CoreError> {
+        if let (Some(folder), Some(full)) = (self.folder, &machine.0.video.full)
+            && self.frames.contains(&frame)
+        {
+            std::fs::write(folder.join(format!("{name}-{frame}.ppm")), full)?;
+        }
+        Ok(())
     }
 }
 
@@ -89,14 +128,20 @@ impl AvSink for Notices {
     }
 }
 
+type Snapshot = (Vec<u8>, Vec<u8>);
+
 struct Machine(TestHost<Core, Screen, AudioCount, Notices>);
 
 impl Machine {
-    fn boot(load: Load<'_>, choices: &str) -> Result<Self, CoreError> {
+    fn boot(load: Load<'_>, choices: &str, shots: &Shots<'_>) -> Result<Self, CoreError> {
         let session = NativeSession::load(load.options(&options(choices)?))?;
+        let screen = Screen {
+            full: (!shots.frames.is_empty()).then(Vec::new),
+            ..Screen::default()
+        };
         Ok(Self(TestHost::from_session(
             session,
-            Screen::default(),
+            screen,
             AudioCount::default(),
             Notices::default(),
         )))
@@ -110,7 +155,17 @@ impl Machine {
         if let Some(notice) = self.0.av.0.take() {
             return Err(notice.into());
         }
-        Ok(self.0.video.0.clone())
+        Ok(self.0.video.picture.clone())
+    }
+
+    /// The machine and its memory card, which is not part of a state.
+    fn save(&mut self) -> Result<Snapshot, CoreError> {
+        Ok((self.0.capture_state()?, self.0.save_ram()?))
+    }
+
+    fn restore(&mut self, (state, card): &Snapshot) -> Result<(), CoreError> {
+        self.0.restore_save_ram(card)?;
+        self.0.restore_state(state)
     }
 }
 
@@ -142,28 +197,61 @@ fn main() -> Result<(), CoreError> {
     let load = Load::path(&disc).firmware(&firmware);
     let script = script(&args, &disc)?;
 
+    let mut starts = BTreeMap::new();
+    for (name, _) in &args.runs {
+        let frame = start(name)?;
+        if frame >= script.len() {
+            return Err("a run starts after the recording".into());
+        }
+        starts.insert(frame, None);
+    }
+    let shots = Shots {
+        folder: args.flags.get("--log").map(Path::new),
+        frames: match args.flags.get("--pictures") {
+            Some(list) => list.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            None => Vec::new(),
+        },
+    };
+
     let exact = args.get("--reference")?;
-    let mut machine = Machine::boot(load, exact)?;
-    let reference = script
-        .iter()
-        .map(|pad| machine.step(*pad))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut machine = Machine::boot(load, exact, &shots)?;
+    let mut reference = Vec::with_capacity(script.len());
+    for (i, pad) in script.iter().enumerate() {
+        reference.push(machine.step(*pad)?);
+        shots.take(&machine, "reference", i + 1)?;
+        if let Some(state) = starts.get_mut(&(i + 1)) {
+            *state = Some(machine.save()?);
+        }
+    }
     drop(machine);
 
     let run = |name: &str, choices: &str, input| -> Result<Score, CoreError> {
-        let mut machine = Machine::boot(load, choices)?;
-        let mut log = match args.flags.get("--log") {
-            Some(directory) => {
-                let path = Path::new(directory).join(format!("{name}.jsonl"));
+        let mut machine = Machine::boot(load, choices, &shots)?;
+        let first = start(name)?;
+        if let Some(Some(state)) = starts.get(&first) {
+            machine.restore(state)?;
+        }
+        let mut log = match shots.folder {
+            Some(folder) => {
+                let path = folder.join(format!("{name}.jsonl"));
                 Some(BufWriter::new(File::create(path)?))
             }
             None => None,
         };
+        let mut frame = 0;
         let score = replay(
             &script,
             &reference,
             input,
-            |pad| machine.step(pad),
+            |pad| -> Result<Picture, CoreError> {
+                frame += 1;
+                if frame <= first {
+                    return Ok(reference[frame - 1].clone());
+                }
+                let picture = machine.step(pad)?;
+                shots.take(&machine, name, frame)?;
+                Ok(picture)
+            },
             |row| {
                 if let Some(log) = &mut log {
                     writeln!(log, "{}", json!(row))?;
@@ -183,7 +271,10 @@ fn main() -> Result<(), CoreError> {
     for (name, choices) in &args.runs {
         run(name, choices, Input::Follow)?;
     }
-    run("mute", exact, Input::Mute)?;
+    // Runs that take over only look for the start of a known difference.
+    if starts.keys().all(|&frame| frame == 0) {
+        run("mute", exact, Input::Mute)?;
+    }
     Ok(())
 }
 

@@ -332,7 +332,7 @@ device write over 300 frames, except bank selects of the drive:
 | Wipeout 1500 | Same order | 110 | CPU stops for a transfer in one go, late interrupts |
 | Wipeout 4500 | Same order | 237 | The same |
 | Driller 2100 | Order parts after 129 frames | 9,236 before that | The estimate of drawing time, 6% over for one list |
-| RayCrisis 4500 | Order parts after 65 frames | 6,580 before that | Sound transfers that end a block early (about 770), then transfers that run ahead |
+| RayCrisis 4500 | Order parts after 65 frames | 6,580 before that | Sound transfers that ended a block early (about 770, fixed since), then transfers that run ahead |
 
 These are deliberate: they are on the list in `recompiler.rs`, and neither the
 picture nor the sound leaves the controls.
@@ -409,6 +409,16 @@ python3 -B tools/drift.py --player target/controls/release/examples/aligned \
 
 The logs have a line for each frame: the reference frame that it belongs to,
 how different the two are and which buttons are held.
+
+To find where a drift begins, add `--takeover 700,1100,1140`. The recompiler and
+each timing error then start from the interpreter's state after each of those
+frames. If the recompiler drifts from one frame and not from a later one, what
+it does differently lies between them. Compare RAM there next. Timing errors
+that start midway can also upset a route that they leave alone from power-on, so
+try a few frames before you trust that a suspect is one.
+
+This is how we found that sound transfers ended a block too early. A game that
+starts the next transfer as one ends loaded faster, and Metal Slug X drifted.
 
 This does not replace `verify`, which holds the interpreter to Beetle on every
 frame.

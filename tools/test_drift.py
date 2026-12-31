@@ -89,5 +89,19 @@ class PlayTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 30)
 
 
+class TakeoverTests(unittest.TestCase):
+    def test_every_run_takes_over_after_every_frame(self):
+        command = ['--disc', 'd', '--run', 'recompiler:cpu=r', '--run', 'issue99:cpu=i,cost=99']
+        self.assertEqual(drift.take_over(command, [7, 9]), [
+            '--disc', 'd', '--run', 'recompiler@7:cpu=r', '--run', 'recompiler@9:cpu=r',
+            '--run', 'issue99@7:cpu=i,cost=99', '--run', 'issue99@9:cpu=i,cost=99'])
+
+    def test_frames_are_positive_and_listed_once(self):
+        self.assertEqual(drift.frame_list('700,1100'), [700, 1100])
+        for text in ('', '0', '-3', 'x', '5,5'):
+            with self.assertRaises(ValueError):
+                drift.frame_list(text)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -500,7 +500,48 @@ fn a_loose_sound_transfer_goes_on_after_each_block() {
     let quiet = dma.quiet_clocks(0, false, &bus);
     assert!(quiet >= 16 * 48 - 64);
     dma.advance(quiet, &mut bus);
+    // The last word, which ends the transfer, keeps to its time.
+    assert_eq!(bus.spu.len(), 31);
+    let quiet = dma.quiet_clocks(0, false, &bus);
+    assert!(quiet >= 15 * 48 - EVENT_CLOCKS);
+    dma.advance(quiet, &mut bus);
     assert_eq!(bus.spu.len(), 32);
+    assert_eq!(dma.channels[SPU].transfer.control & START, 0);
+}
+
+#[test]
+fn loose_sound_and_disc_transfers_end_when_exact_ones_do() {
+    let end = |loose, index, mode, block| {
+        let mut dma = Dma::default();
+        let mut bus = Bus {
+            loose,
+            ..Bus::default()
+        };
+        bus.ram.extend((0..256).map(|i| (4 * i, i)));
+        dma.write(DPCR, 0x0888_8888);
+        dma.write(DICR, MASTER_IRQ | 1u32 << (16 + index));
+        start(&mut dma, &mut bus, index, 0, block, mode);
+        let mut clocks = 0;
+        while !dma.irq() {
+            dma.advance(EVENT_CLOCKS, &mut bus);
+            clocks += EVENT_CLOCKS;
+            assert!(clocks < 1 << 20, "never ends");
+        }
+        (clocks, bus.spu, bus.cd)
+    };
+    for (index, mode, block) in [
+        (SPU, BLOCK | FROM_RAM, 0x1_0010),
+        (SPU, BLOCK | FROM_RAM, 0x8_0010),
+        (SPU, BLOCK | FROM_RAM, 0x4_0001),
+        (CD, BLOCK, 0x1_0080),
+        (CD, CHOP, 0x80),
+    ] {
+        assert_eq!(
+            end(true, index, mode, block),
+            end(false, index, mode, block),
+            "channel {index}, mode {mode:x}, block {block:x}"
+        );
+    }
 }
 
 #[test]

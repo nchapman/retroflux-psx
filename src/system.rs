@@ -1146,12 +1146,7 @@ mod tests {
                 clocks
             };
             let (exact, loose) = (end(false), end(true));
-            // The words of the last block arrive together.
-            let early = 48 * words;
-            assert!(
-                loose <= exact + 128 && loose + early + 128 >= exact,
-                "{loose}, not {exact}"
-            );
+            assert!(loose.abs_diff(exact) <= 128, "{loose}, not {exact}");
         }
     }
 
