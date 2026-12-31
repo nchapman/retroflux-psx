@@ -742,6 +742,10 @@ impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
     fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
         self.bus.devices.memory.parts()
     }
+
+    fn now(&self) -> u64 {
+        self.now
+    }
 }
 
 impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {

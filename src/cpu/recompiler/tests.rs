@@ -107,6 +107,10 @@ impl Compiled for Board {
     fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
         (&mut self.ram, &mut self.scratch, Some(&mut self.map))
     }
+
+    fn now(&self) -> u64 {
+        0
+    }
 }
 
 // Uncached, so that both sides pay the same for every fetch.
@@ -1059,6 +1063,45 @@ fn an_unrecordable_target_keeps_the_delay_of_a_slot_load() {
         assert_eq!(run(Some(&mut recorded)), cycles);
         assert!(recorded.stats().recorded > 0);
         assert_eq!(recorded.stats().runs, 0);
+    }
+}
+
+#[test]
+fn a_load_hides_time_past_a_branch_that_is_taken() {
+    let add = 0x2508_0001; // addiu r8,r8,1
+    let turns = 0x2409_0014; // li r9,20
+    let next = 0x2529_ffff; // addiu r9,r9,-1
+    let base = bases()[0].0 as u32;
+    let load = 0x8c0a_0000 | base << 21; // lw r10,0(base)
+    let back = |words: u32| 0x1520_0000 | (0x1_0000 - words - 1); // bne r9,r0
+    // Let the last load end before a line that has to be fetched, which the block
+    // before cannot know of.
+    let check = |mut program: Vec<u32>, name| {
+        program.extend([0; 6]);
+        assert_cached_takes_as_long(&program, name);
+    };
+    for after in 0..6 {
+        // The load is followed by the branch, then by the start of the loop.
+        let mut program = vec![turns];
+        program.extend(vec![add; after]);
+        program.extend([next, load, 0, back(after as u32 + 3), 0]);
+        check(program, "before the branch");
+        // In the slot it has yet to land.
+        let mut program = vec![turns];
+        program.extend(vec![add; after]);
+        program.extend([next, back(after as u32 + 1), load]);
+        check(program, "in the slot");
+        // Another load that follows it takes less.
+        let mut program = vec![turns, 0x8f4b_0004]; // lw r11,4(r26)
+        program.extend(vec![add; after]);
+        program.extend([next, back(after as u32 + 2), load]);
+        check(program, "before another load");
+        // The start of the loop needs what was loaded, which ends it early.
+        let mut program = vec![turns, 0];
+        program.push(0x014a_5821); // addu r11,r10,r10
+        program.extend(vec![add; after]);
+        program.extend([next, load, 0, back(after as u32 + 4), 0]);
+        check(program, "until it is used");
     }
 }
 

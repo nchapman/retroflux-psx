@@ -160,7 +160,8 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         let mut count = 0;
         loop {
             if count >= MAX_INSTRUCTIONS && !self.would_notice(self.pc) {
-                return self.finish(Sym::Imm(self.pc));
+                let cost = self.cost_before(self.pc);
+                return self.builder.exit(Sym::Imm(self.pc), cost, self.landing());
             }
             if self.state.pending.is_none() {
                 rest = self.here();
@@ -341,13 +342,73 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         }
         match target.known() {
             Some(target) => {
-                self.builder
-                    .exit_if(taken, target, self.state.cost, self.landing());
+                let cost = self.cost_before(target);
+                self.builder.exit_if(taken, target, cost, self.landing());
             }
             // Only unconditional jumps compute where they go.
             None => self.finish(target),
         }
         true
+    }
+
+    // What the block costs if it goes on to `target`. A load can hide the first
+    // instructions there too, which the next block charges for in full. Assumes
+    // that they are cached, as they are when this is a loop.
+    fn cost_before(&mut self, target: u32) -> u32 {
+        let cost = self.state.cost;
+        if target >= 0xa000_0000 {
+            return cost;
+        }
+        // A load right after another takes less, wherever that one was.
+        let follows = self.state.pending.is_some()
+            && self
+                .issue_word(target)
+                .is_some_and(|word| matches!(word >> 26, 32..=38 | 50));
+        let mut hidden = if follows { FIRST } else { 0 };
+        // Record them to see how long that lasts, then forget them again.
+        let here = self.here();
+        let retry = self.retry;
+        let mut origins = Vec::new();
+        let mut fetches = Vec::new();
+        self.pc = target;
+        let mut in_slot = false;
+        while self.hides_more() {
+            let Some(word) = self.issue_word(self.pc) else {
+                break;
+            };
+            let overlap = &mut self.state.overlap[self.state.active];
+            if *overlap != 0 {
+                *overlap -= 1;
+                hidden += 1;
+                let origin = self.state.origin[self.state.active];
+                origins.extend((origin != 0).then_some(origin));
+                fetches.extend(self.state.fetched);
+            }
+            self.retry = Some((self.pc, cost));
+            if ends_overlap(word) || in_slot {
+                break;
+            }
+            match execute(self, word) {
+                Step::Next => {}
+                // The slot runs either way, but what follows it may differ.
+                Step::Branch(..) => in_slot = true,
+                Step::Refuse => break,
+            }
+            self.pc += 4;
+        }
+        self.go_back(here);
+        self.retry = retry;
+        // As in this block, unless the load was from the scratchpad or a line
+        // has to be filled first.
+        self.hidden.extend(origins);
+        self.exposed.extend(fetches);
+        cost.saturating_sub(hidden)
+    }
+
+    // Whether a load hides the next cycles, or will once it lands.
+    fn hides_more(&self) -> bool {
+        self.state.overlap[self.state.active] != 0
+            || self.state.pending.is_some_and(|load| load.latency != 0)
     }
 
     // Whether the instruction that the block goes on to depends on the old
@@ -893,6 +954,12 @@ fn replaces_operand(word: u32) -> bool {
         1 => word >> 17 & 15 == 8 && rs == 31,
         _ => false,
     }
+}
+
+// Loads, and what may wait for the geometry unit or the interpreter. Nothing
+// before one of these hides what comes after.
+fn ends_overlap(word: u32) -> bool {
+    matches!(word >> 26, 16..=19 | 32..=38 | 48..=51)
 }
 
 fn may_read(word: u32, reg: usize) -> bool {

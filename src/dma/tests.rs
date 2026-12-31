@@ -444,6 +444,34 @@ fn a_loose_list_waits_for_the_drawing_that_it_asked_for() {
 }
 
 #[test]
+fn a_loose_list_passes_empty_nodes_while_the_gpu_draws() {
+    const NODES: u32 = 1000;
+    let mut dma = Dma::default();
+    let mut bus = loose_bus();
+    bus.ram.extend((0..NODES).map(|i| (4 * i, 4 * (i + 1))));
+    bus.ram
+        .extend([(4 * NODES, 1 << 24 | ADDRESS), (4 * NODES + 4, 7)]);
+    bus.gpu_busy = 10 * AHEAD;
+    dma.write(DPCR, 0x800);
+    start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+    let mut clocks = 0;
+    while dma.channels[GPU].transfer.base != 4 * NODES {
+        let quiet = dma.quiet_clocks(0, false, &bus);
+        assert!(quiet < 2 * AHEAD, "waits {quiet} for the GPU");
+        dma.advance(quiet, &mut bus);
+        clocks += quiet;
+    }
+    assert!(clocks <= 10 * NODES);
+    // What the last node has for the GPU must wait.
+    dma.advance(AHEAD, &mut bus);
+    assert!(bus.gpu.is_empty());
+    assert!(dma.quiet_clocks(0, false, &bus) >= bus.gpu_busy);
+    bus.gpu_busy = 0;
+    dma.advance(2 * AHEAD, &mut bus);
+    assert_eq!(bus.gpu, [(4 * NODES + 4, 7)]);
+}
+
+#[test]
 fn only_loose_transfers_that_hold_the_bus_halt_the_cpu() {
     for (index, mode, halts) in [
         (GPU, BLOCK | FROM_RAM, true),

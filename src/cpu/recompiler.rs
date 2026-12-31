@@ -4,7 +4,8 @@
 //! Load delays, branch slots and overlapping loads are resolved while
 //! recording, so they cost nothing later. What differs from the interpreter:
 //!
-//! - The time that a load hides ends with the block.
+//! - A load hides time past the end of its block only where the next block is
+//!   known, and as if that code were cached.
 //! - Where that time spans a miss in the instruction cache, it can be a few
 //!   cycles off: after a load from the scratchpad, if the block is left before
 //!   the end of it, or if the line after that one is there.
@@ -30,8 +31,8 @@
 //! - A counter of dots gets them at the end of a line, when a program looks, or
 //!   a few cycles after they should have interrupted.
 //! - Transfers run ahead by up to 4096 clocks, and sound and disc data arrive at
-//!   once. A program that changes a list while the GPU goes through it can get
-//!   a different picture.
+//!   once. Empty entries of a list pass even while the GPU draws. A program that
+//!   changes a list while the GPU goes through it can get a different picture.
 //! - Interrupts can be late by the rest of a block, and reading a timer takes a
 //!   clock less.
 //! - GPU commands issue without waiting for the time that drawing takes, which
@@ -66,6 +67,11 @@ pub(crate) trait Compiled: BatchBus {
     /// RAM, the scratchpad, and what is compiled, which is there while
     /// recompiling.
     fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>);
+
+    /// The cycle that the devices are at. A block takes every load to hide as
+    /// much as one from RAM. After a fast device that is too much, and would put
+    /// the CPU behind it.
+    fn now(&self) -> u64;
 }
 
 /// Work that generated code hands back, packed into one number.
@@ -139,7 +145,8 @@ impl<B: Compiled> Machine for Session<'_, B> {
 
     fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> Option<u32> {
         let now = clock.now();
-        self.cpu.cycles = now;
+        // See `Compiled::now`. Whatever this adds is charged below.
+        self.cpu.cycles = now.max(self.bus.now());
         let target = if note & 0x80 != 0 {
             LoadTarget::Coprocessor
         } else {
@@ -162,7 +169,7 @@ impl<B: Compiled> Machine for Session<'_, B> {
         if controls_transfers(address) {
             return None;
         }
-        self.cpu.cycles = clock.now();
+        self.cpu.cycles = clock.now().max(self.bus.now());
         let cached = self.cpu.cache_enabled();
         self.cpu.write_data(self.bus, address, width, value);
         // Every block after this one takes as long as fetches do now.
@@ -287,9 +294,10 @@ impl Recompiler {
         if (left.pc, left.now) == (pc, now) {
             return false;
         }
+        let devices = bus.now();
         cpu.pc = left.pc;
         cpu.next = left.pc.wrapping_add(4);
-        cpu.cycles = left.now;
+        cpu.cycles = left.now.max(devices);
         cpu.stop_overlap();
         left.next == Next::Run
     }

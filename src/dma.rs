@@ -263,7 +263,13 @@ impl Dma {
                 continue;
             }
             let mut wait = 1 + t.clocks.unsigned_abs() as u32;
-            if index == GPU && t.remaining == 0 && t.control & FROM_RAM != 0 && !t.list_done() {
+            // One that is not as far ahead as it may be has stopped for the GPU.
+            if index == GPU
+                && t.remaining == 0
+                && t.control & FROM_RAM != 0
+                && !t.list_done()
+                && (t.control & LIST == 0 || t.clocks > -i64::from(AHEAD))
+            {
                 wait = wait.max(elapsed + bus.gpu_busy_clocks());
             }
             if t.busy() && t.remaining == 0 && !t.list_done() {
@@ -418,7 +424,7 @@ impl Transfer {
     }
 
     /// Whether loose timing goes on with this transfer.
-    fn runs_ahead(&self, index: usize, bus: &impl DmaBus) -> bool {
+    fn runs_ahead(&self, index: usize, bus: &mut impl DmaBus) -> bool {
         match index {
             // The decoder sets the pace.
             MDEC_IN | MDEC_OUT => self.clocks > 0,
@@ -427,9 +433,21 @@ impl Transfer {
             CD | SPU if self.control & 0x700 != 0 => self.remaining != 0 || self.clocks > 0,
             _ => {
                 self.clocks > -i64::from(AHEAD)
-                    && (self.remaining != 0 || index != GPU || bus.gpu_busy_clocks() < AHEAD)
+                    && (self.remaining != 0
+                        || index != GPU
+                        || bus.gpu_busy_clocks() < AHEAD
+                        || self.at_empty_node(bus))
             }
         }
+    }
+
+    /// Whether a list goes on with a node that has nothing for the GPU, which
+    /// need not wait for it. Some games clear the screen and then pass
+    /// thousands of these.
+    fn at_empty_node(&self, bus: &mut impl DmaBus) -> bool {
+        self.control & LIST != 0
+            && self.base & 0x80_0000 == 0
+            && bus.ram_read(self.base & RAM_MASK & !3) >> 24 == 0
     }
 
     fn ready(&self, index: usize, bus: &impl DmaBus) -> bool {
