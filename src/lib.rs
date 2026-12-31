@@ -45,8 +45,9 @@ use controller::TOGGLE_OPTIONS;
 #[cfg(feature = "hardware")]
 use retroflux_graphics::{gles::GlesContext, vulkan::VkContext};
 use retroflux_sdk::{
-    AvInfo, Button, CoreError, CoreInfo, CoreOption, Emulator, FirmwareRequirement, FrameContext,
-    Geometry, InputDescriptor, Joypad, LoadConfig, LoadContent, PixelFormat, Step, Video,
+    AvInfo, Button, CoreError, CoreInfo, CoreOption, DiscControl, DiscDrive, Emulator,
+    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, LoadConfig, LoadContent,
+    PixelFormat, Step, Video,
 };
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Output, RendererAccess, Renderers};
@@ -428,11 +429,16 @@ impl Emulator for Core {
         supports_no_content: false,
     };
     const NEED_FULLPATH: bool = true;
+    const DISC_CONTROL: DiscControl = DiscControl::Fixed;
     const FIRMWARE: &'static [FirmwareRequirement] =
         &[FirmwareRequirement::required(BIOS_NAME, bus::BIOS_LEN).blake3(bus::BIOS_DIGEST)];
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &PORTS;
     const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
     const STATE_BYTES: usize = System::STATE_BYTES;
+
+    fn disc_drive(&mut self) -> Option<&mut dyn DiscDrive> {
+        Some(self)
+    }
 
     fn serialize(&self, bytes: &mut [u8]) -> Result<(), CoreError> {
         Ok(self.system.serialize(bytes)?)

@@ -3,7 +3,8 @@ Emulation Module), libretro/beetle-psx-libretro, revision
 0e58788ab10521f18a96c5b0a956589044a7c6c1:
 https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1
 
-Reference sources: libretro.c (memory map and system control),
+Reference sources: libretro.c (memory map, system control and disc
+selection at startup and runtime),
 mednafen/psx/{psx_mem.h,irq.c,timer.c,frontio.c,sio.c,dma.c} and the interpreter
 in mednafen/psx/{cpu.c,cpu.h,cpu_run.h} (Copyright (C) 2011-2016 Mednafen Team).
 Other reference sources: input.c, rhi/rhi_intf.c, mednafen/psx/{gpu*,gte.c,

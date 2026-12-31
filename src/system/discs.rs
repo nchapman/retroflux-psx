@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 //! Mounted set and lid transitions. See Beetle PSX libretro.c CDSelect,
 //! disk_set_eject_state and MainStateAction at the revision in NOTICE-Beetle.
 
 use super::System;
+use crate::Core;
 use crate::cd::Tray;
 #[cfg(test)]
 use crate::media::SECTOR_BYTES;
+use retroflux_sdk::{CoreError, DiscDrive, DiscImage};
 
 #[cfg(test)]
 pub(super) fn make(order: impl IntoIterator<Item = u8>) -> System {
@@ -187,8 +190,69 @@ impl System {
                 Tray::Loaded
             }
         };
+        self.bus.open_empty = tray == Tray::Open && self.empty_tray();
         self.bus.devices.cd.set_tray(tray);
         self.bus.interrupts.set(4, self.bus.devices.cd.irq());
+        Ok(())
+    }
+}
+
+// Beetle PSX libretro.c:3868,5028 (NOTICE-Beetle). The SDK implements the
+// libretro.h startup path check and maps an out-of-list index to None.
+impl DiscDrive for Core {
+    fn ejected(&self) -> bool {
+        self.tray_open()
+    }
+
+    fn selected(&self) -> Option<u32> {
+        (!self.system.empty_tray() && !self.system.bus.open_empty)
+            .then_some(u32::from(self.system.bus.selected))
+    }
+
+    fn count(&self) -> u32 {
+        self.disc_count() as u32
+    }
+
+    fn image(&self, index: u32) -> Option<DiscImage<'_>> {
+        let path = self.system.bus.discs.get(index as usize)?.path.as_deref();
+        Some(DiscImage {
+            path: path.and_then(|p| p.to_str()),
+            label: path.and_then(|p| p.file_stem()?.to_str()),
+        })
+    }
+
+    fn set_ejected(&mut self, open: bool) -> Result<(), CoreError> {
+        if open != self.ejected() {
+            let number = self.selected().map_or(0, |i| i as u8 + 1);
+            self.system.change_disc((!open).then_some(number))?;
+            self.disc_menu.drive_changed();
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, index: Option<u32>) -> Result<(), CoreError> {
+        if !self.ejected() || index.is_some_and(|i| i >= self.count()) {
+            return Err("Open tray and valid disc selection required.".into());
+        }
+        if let Some(i) = index {
+            self.system.bus.selected = i as u8;
+        }
+        self.system.bus.open_empty = index.is_none();
+        self.disc_menu.drive_changed();
+        Ok(())
+    }
+
+    fn set_initial(&mut self, index: u32) -> Result<(), CoreError> {
+        if index >= self.count() {
+            return Err("Disc number is outside this playlist.".into());
+        }
+        // Supersede any boot option or pre-frame lid cycle, including spin-up.
+        let bus = &mut self.system.bus;
+        bus.devices.cd = Default::default();
+        bus.interrupts.set(4, bus.devices.cd.irq());
+        bus.open_empty = false;
+        self.system.boot_disc(index as u8 + 1);
+        self.disc_menu.drive_changed();
         Ok(())
     }
 }

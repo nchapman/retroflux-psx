@@ -33,6 +33,10 @@ pub(super) fn open(content: PathContent) -> io::Result<Vec<DiscImage>> {
         .map(|(i, entry)| {
             open_disc(&list, entry)
                 .and_then(validated)
+                .map(|mut disc| {
+                    disc.path = content.source.parent().map(|dir| dir.join(entry));
+                    disc
+                })
                 .map_err(|e| io::Error::new(e.kind(), format!("M3U disc {}: {e}", i + 1)))
         })
         .collect()

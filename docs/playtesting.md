@@ -86,19 +86,28 @@ or its subdirectories. A single leading `/` means the playlist directory,
 not the filesystem root. No `..`, links, URLs or nested playlists. All images
 must load before boot. For multi-track BINs, list the CUE, not track 1.
 
-Use the **Disc command** core option (SDK key `retroflux_psx_disc`), not the
-frontend's disk-control menu. It defaults to `1` and also works for a single
-image. At a swap prompt:
+Use the frontend's **disk controls** for playlists and single images:
 
-1. Select `open` and resume so the game sees the open tray.
-2. Select the one-based disc number and resume. Allow one emulated second
-   for spin-up. To close without a disc, choose `empty` instead. Changing
-   discs without opening first leaves the drive alone.
+1. Eject and resume so the game sees the open tray.
+2. Select the next image (or no disc, to close empty). Opening alone keeps
+   the previous selection. The list is fixed: append and replace are unavailable.
+3. Close the tray and resume. Allow one emulated second for spin-up.
+
+Native SDK hosts call `set_disc_ejected(true)`, `select_disc(Some(index))`
+(zero-based, or `None` for no disc), then `set_disc_ejected(false)`. Before
+execution, `set_initial_disc(index, path)` overrides the boot option without
+cycling the lid. The SDK checks the remembered path against the loaded slot
+and falls back to disc 1 on mismatch. Paths are metadata, not saved state.
+
+For hosts without disk controls, the **Disc command** core option
+(`retroflux_psx_disc`) defaults to `1`. Choose `open`, resume, then choose
+the one-based disc number or `empty` to close. Changing discs without
+opening first leaves the drive alone.
 
 The set shares one host save buffer. Keep launching the same playlist;
 opening an image directly may select a different save. Snapshots require the
 same images in the same order and restore the tray, selection and motor timer.
-The menu shows the last **command**, not the drive state. After restore, the
+The option shows the last **command**, not the drive state. After restore, the
 core reports a differing drive state on hosts that support messages. Select
 `status` to check the drive without moving the tray, then choose the desired
 command again. A separate [Final Fantasy VII probe](quality.md#final-fantasy-vii-probe)

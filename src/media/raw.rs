@@ -14,7 +14,11 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// A mounted image retaining the original SDK file or verified BIN handles.
-pub struct DiscImage(Backend);
+pub struct DiscImage {
+    backend: Backend,
+    // Host metadata only. Reads always use the mounted handles.
+    pub(crate) path: Option<std::path::PathBuf>,
+}
 
 enum Backend {
     Chd(Box<ChdDisc>),
@@ -40,7 +44,10 @@ fn mode_two(header: &[u8; 16]) -> bool {
 
 impl From<ChdDisc> for DiscImage {
     fn from(disc: ChdDisc) -> Self {
-        Self(Backend::Chd(Box::new(disc)))
+        Self {
+            backend: Backend::Chd(Box::new(disc)),
+            path: None,
+        }
     }
 }
 
@@ -49,7 +56,14 @@ impl DiscImage {
     ///
     /// # Errors
     /// Rejects unsupported layouts, unsafe references and incomplete media.
-    pub fn from_content(mut content: PathContent) -> io::Result<Self> {
+    pub fn from_content(content: PathContent) -> io::Result<Self> {
+        let path = content.source.clone();
+        let mut disc = Self::mount(content)?;
+        disc.path = Some(path);
+        Ok(disc)
+    }
+
+    fn mount(mut content: PathContent) -> io::Result<Self> {
         let metadata = content.file.metadata()?;
         if !metadata.is_file() || metadata.len() != content.size {
             return Err(invalid("expected an unchanged regular disc file"));
@@ -79,16 +93,23 @@ impl DiscImage {
                     "expected CHD v5 or a raw MODE2/2352 BIN with sector sync; select the local .cue for audio or multi-track images",
                 ));
             }
-            cue::mount(sheet, Some(content.size)).map(|raw| Self(Backend::Raw(raw)))
+            cue::mount(sheet, Some(content.size)).map(Self::raw)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
     }
 
+    fn raw(raw: Raw) -> Self {
+        Self {
+            backend: Backend::Raw(raw),
+            path: None,
+        }
+    }
+
     fn single_bin(mut file: File, size: u64) -> io::Result<Self> {
         let sectors = frame_count(size)?;
         let identity = fingerprint(&mut file, size, SAMPLES)?;
-        Ok(Self(Backend::Raw(Raw {
+        Ok(Self::raw(Raw {
             source: Source::Bin(file),
             tracks: vec![Track {
                 number: 1,
@@ -100,7 +121,7 @@ impl DiscImage {
             }],
             lead_out: sectors,
             identity,
-        })))
+        }))
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -116,14 +137,14 @@ impl DiscImage {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn open_cue(sheet: retroflux_disc::RelativeFile) -> io::Result<Self> {
-        cue::mount(sheet, None).map(|raw| Self(Backend::Raw(raw)))
+        cue::mount(sheet, None).map(Self::raw)
     }
 
     /// What tells this disc from others, for saved states: the size and samples
     /// of the image, or of a sheet's text and every BIN that it names. For
     /// recordings, use the SDK's content ID instead.
     pub fn identity(&self) -> [u8; 32] {
-        match &self.0 {
+        match &self.backend {
             Backend::Chd(d) => d.identity(),
             Backend::Raw(d) => d.identity,
         }
@@ -131,7 +152,7 @@ impl DiscImage {
 
     /// Tracks in ascending disc order.
     pub fn tracks(&self) -> &[Track] {
-        match &self.0 {
+        match &self.backend {
             Backend::Chd(d) => d.tracks(),
             Backend::Raw(d) => &d.tracks,
         }
@@ -139,7 +160,7 @@ impl DiscImage {
 
     /// First LBA after the final track.
     pub fn lead_out_lba(&self) -> u32 {
-        match &self.0 {
+        match &self.backend {
             Backend::Chd(d) => d.lead_out_lba(),
             Backend::Raw(d) => d.lead_out,
         }
@@ -150,7 +171,7 @@ impl DiscImage {
     /// # Errors
     /// Returns an error for virtual gaps, out-of-range LBAs or host I/O failures.
     pub fn read_sector(&mut self, lba: u32) -> io::Result<Sector> {
-        match &mut self.0 {
+        match &mut self.backend {
             Backend::Chd(d) => d.read_sector(lba),
             Backend::Raw(d) => {
                 let track = locate(&d.tracks, lba)?;

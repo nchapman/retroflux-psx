@@ -48,6 +48,7 @@ struct Output {
 thread_local! {
     static DIRECTORY: Cell<*const c_char> = const { Cell::new(ptr::null()) };
     static FRONTEND_AV: Cell<Option<sys::retro_system_av_info>> = const { Cell::new(None) };
+    static DRIVE: Cell<Option<sys::retro_disk_control_callback>> = const { Cell::new(None) };
     static DISC: Cell<Option<&'static std::ffi::CStr>> = const { Cell::new(None) };
     static PAD: Cell<u16> = const { Cell::new(0) };
     static OUTPUT: RefCell<Output> = RefCell::default();
@@ -57,6 +58,10 @@ unsafe extern "C" fn environment(cmd: u32, data: *mut c_void) -> bool {
     // SAFETY: command-specific ABI payloads, borrowed for this callback only.
     unsafe {
         match cmd {
+            sys::RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE => {
+                DRIVE.set(Some(*data.cast::<sys::retro_disk_control_callback>()));
+                true
+            }
             sys::RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE if DISC.get().is_some() => {
                 data.cast::<bool>().write(true);
                 true
@@ -454,10 +459,20 @@ fn drive_controls(path: &Path, bios: &[u8], second: bool) -> Result<(), CoreErro
     let mut card = initial.card.clone();
     card[8192] ^= 1;
     set_card(&mut host, &card)?;
-    change(&mut host, c"open")?;
+    let drive = DRIVE.get().expect("registered disc controls");
+    host.session_mut().set_disc_ejected(true)?;
+    // SAFETY: loaded export on its owner thread, between frames.
+    unsafe { assert!(drive.set_eject_state.unwrap()(true)) };
     let open = step(&mut host, 1)?;
     let still_open = step(&mut host, 2)?;
-    change(&mut host, c"empty")?;
+    host.session_mut().select_disc(None)?;
+    host.session_mut().set_disc_ejected(false)?;
+    // SAFETY: same live export. The count represents no disc in libretro.
+    unsafe {
+        let count = drive.get_num_images.unwrap()();
+        assert!(drive.set_image_index.unwrap()(count));
+        assert!(drive.set_eject_state.unwrap()(false));
+    }
     let empty = step(&mut host, 3)?;
     let still_empty = step(&mut host, 4)?;
     change(&mut host, c"open")?;

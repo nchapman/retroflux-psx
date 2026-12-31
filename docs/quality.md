@@ -12,7 +12,8 @@ machine states. The [media backend](../src/media.rs) supplies sectors; the
 On macOS or Linux, keep `PSX_CHD` and `PSX_BIOS` set as in the
 [opt-in BIOS tests](#opt-in-bios-tests). Set `PSX_M3U` to the absolute path
 of a supported playlist with at least two entries. The export test exercises
-tray control during boot. To also replay an in-game handoff, set:
+standard SDK and libretro eject and empty-close operations during boot,
+then reinserts via the compatibility option. To also replay an in-game handoff, set:
 
 - `PSX_HANDOFF_RECORDING`: a single-pad `.rfr` recorded against that playlist.
   The recording identifies the M3U bytes, not its members. Verify the disc

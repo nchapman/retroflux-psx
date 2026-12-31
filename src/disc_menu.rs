@@ -1,4 +1,4 @@
-//! This core uses a write-only option, not disk-control callbacks.
+//! Compatibility option for hosts without standard disc controls.
 //! Treat it as a command, never as the source of truth about mounted media.
 use super::{Core, CoreError, System};
 
@@ -83,6 +83,11 @@ impl Menu {
         })
     }
 
+    pub(super) fn drive_changed(&mut self) {
+        self.notice = None;
+        self.stale = self.last != Command::Status;
+    }
+
     pub(super) fn restored(&mut self, system: &System) {
         let actual = Command::actual(system);
         self.notice = (actual != self.last).then(|| actual.status());
@@ -99,7 +104,7 @@ impl Menu {
     pub(super) fn select(&mut self, system: &mut System, value: &str) -> Result<(), CoreError> {
         let command = Command::parse(value)?;
         // Unrelated frontend updates resend the whole menu. Don't undo a
-        // restore. Status re-arms even the same command without touching media.
+        // restore or SDK operation. Status re-arms the same command.
         if self.stale && self.last == command {
             return Ok(());
         }

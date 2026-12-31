@@ -91,6 +91,8 @@ fn mixed_set_preserves_order_handles_and_single_disc_identities() -> io::Result<
     for (disc, path) in set.iter().zip([&chd, &cue, &raw]) {
         let single = open_set(content(path)?)?;
         assert_eq!(single.len(), 1);
+        assert_eq!(disc.path.as_ref(), Some(path));
+        assert_eq!(disc.path, single[0].path);
         assert_eq!(disc.identity(), single[0].identity());
         assert_eq!(disc.tracks(), single[0].tracks());
     }

@@ -158,3 +158,82 @@ fn a_player_who_wants_the_recompiler_hears_when_it_cannot_run() {
     assert_eq!(crate::choose_cpu(&mut core.system, &recompiler), None);
     assert!(!core.system.recompile(true));
 }
+
+#[test]
+fn sdk_disc_selection_survives_reset_and_restore_even_when_empty() {
+    let mut core = mounted();
+    let drive = core.disc_drive().expect("PSX exposes its drive");
+    assert_eq!(Core::DISC_CONTROL, retroflux_sdk::DiscControl::Fixed);
+    assert_eq!(drive.count(), 2);
+    assert_eq!(drive.selected(), Some(0));
+    assert_eq!(drive.image(0).unwrap().label, Some("fixture"));
+    assert!(drive.image(2).is_none());
+    assert!(drive.select(Some(1)).is_err());
+    assert!(drive.set_initial(2).is_err());
+    drive.set_ejected(true).unwrap();
+    assert!(drive.select(Some(u32::MAX)).is_err());
+    assert_eq!(drive.selected(), Some(0));
+    let mut state = vec![0; Core::STATE_BYTES];
+    for selection in [Some(1), None] {
+        core.disc_drive().unwrap().select(selection).unwrap();
+        assert_eq!(core.inserted_disc(), None);
+        core.serialize(&mut state).unwrap();
+        core.disc_drive().unwrap().select(Some(0)).unwrap();
+        core.disc_drive().unwrap().set_ejected(false).unwrap();
+        core.unserialize(&state).unwrap();
+        core.reset().unwrap();
+        core.set_option(DISC, "1").unwrap();
+        let drive = core.disc_drive().unwrap();
+        assert!(drive.ejected());
+        assert_eq!(drive.selected(), selection);
+        drive.set_ejected(false).unwrap();
+        assert!(core.disc_menu.notice.is_none());
+        assert_eq!(core.inserted_disc(), selection.map(|_| 2));
+        let drive = core.disc_drive().unwrap();
+        drive.set_ejected(true).unwrap();
+        assert_eq!(drive.selected(), selection);
+    }
+}
+
+#[test]
+fn initial_disc_keeps_controller_and_interrupt_state_consistent() {
+    let mut core = mounted();
+    // Exercise the drive directly, bypassing the session's startup cutoff.
+    let bus = &mut core.system.bus;
+    bus.devices.cd.write(3, 0x20);
+    bus.devices.cd.write(0, 1);
+    bus.devices.cd.write(2, 0x10);
+    assert!(bus.devices.cd.irq());
+    bus.interrupts.set(4, true);
+    core.disc_drive().unwrap().set_initial(1).unwrap();
+    let mut state = vec![0; Core::STATE_BYTES];
+    core.serialize(&mut state).unwrap();
+    core.unserialize(&state).unwrap();
+}
+
+#[test]
+fn sdk_initial_disc_supersedes_boot_command_without_a_lid_event() {
+    let mut cold = mounted();
+    cold.disc_menu = crate::disc_menu::Menu::boot(&mut cold.system, "2").unwrap();
+    let mut expected = vec![0; Core::STATE_BYTES];
+    cold.serialize(&mut expected).unwrap();
+    let mut actual = vec![0; Core::STATE_BYTES];
+    for value in ["open", "empty", "1", "8"] {
+        let mut core = mounted();
+        core.disc_menu = crate::disc_menu::Menu::boot(&mut core.system, value).unwrap();
+        core.disc_drive().unwrap().set_initial(1).unwrap();
+        core.set_option(DISC, value).unwrap();
+        assert_eq!(core.inserted_disc(), Some(2));
+        assert!(core.disc_menu.notice.is_none());
+        core.serialize(&mut actual).unwrap();
+        assert!(actual == expected, "boot command {value}");
+    }
+    // A host may also manipulate the drive before the first frame.
+    let mut core = mounted();
+    let drive = core.disc_drive().unwrap();
+    drive.set_ejected(true).unwrap();
+    drive.set_ejected(false).unwrap();
+    drive.set_initial(1).unwrap();
+    core.serialize(&mut actual).unwrap();
+    assert!(actual == expected);
+}

@@ -23,8 +23,8 @@ change the reference pins to make an enhancement pass.
 - [x] Load bounded M3U playlists and expose tray and disc selection to both hosts.
 - [x] Model single-disc eject, closed empty trays, no-disc responses, spin-up
   and disc handoff. Report drive status independently of the command menu.
-- [ ] Integrate the SDK’s standard disc controls with the PSX tray model.
-  The current interface uses the `retroflux_psx_disc` core option.
+- [x] Integrate the SDK’s fixed disc controls with the PSX tray model.
+  Keep `retroflux_psx_disc` for hosts without disk controls.
 - [x] Share saves across a set. Bind states to the set, active disc and tray.
 - [x] Cross-restore an open tray and disc 2 spin-up on both hosts during boot
   with a real two-disc playlist (`PSX_M3U` in the private export test).

@@ -6,6 +6,9 @@ use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
 const VERSION: u16 = 9;
+// Old open trays always retained a selection. Only the new open, empty
+// state needs a spare bit in the eight-slot index.
+const OPEN_EMPTY: u8 = 0x80;
 const DIGEST: usize = 32;
 const HEADER: usize = PROFILE.len() + 2 + 1 + 2 * DIGEST;
 
@@ -45,7 +48,7 @@ impl System {
         let d = &bus.devices;
         w.bytes(PROFILE)?;
         w.version(VERSION)?;
-        w.write(&bus.selected)?;
+        w.write(&(bus.selected | if bus.open_empty { OPEN_EMPTY } else { 0 }))?;
         w.bytes(d.memory.firmware_id().as_bytes())?;
         w.bytes(&self.disc_id())?;
         d.memory.snapshot().encode(&mut w)?;
@@ -89,7 +92,9 @@ impl System {
             return Err(invalid("wrong system configuration"));
         }
         r.version(VERSION)?;
-        let selected = r.read::<u8>()?;
+        let slot = r.read::<u8>()?;
+        let selected = slot & !OPEN_EMPTY;
+        let open_empty = slot & OPEN_EMPTY != 0;
         if usize::from(selected) >= self.bus.discs.len().max(1) {
             return Err(invalid("disc index outside mounted set"));
         }
@@ -112,6 +117,9 @@ impl System {
         let mdec = r.read::<Mdec>()?;
         let cd = r.read::<Drive>()?;
         r.finish()?;
+        if open_empty && cd.tray() != crate::cd::Tray::Open {
+            return Err(invalid("cleared open selection requires an open tray"));
+        }
         if cd.tray() != crate::cd::Tray::Loaded && self.bus.discs.is_empty() {
             return Err(invalid("tray changes require mounted media"));
         }
@@ -149,6 +157,7 @@ impl System {
         // The decoded drive already contains the tray/seek timers. Re-inserting
         // through the live control path would restart spin-up and raise an IRQ.
         bus.selected = selected;
+        bus.open_empty = open_empty;
         bus.devices.cd = cd;
         self.restart_recompiler();
         Ok(())
@@ -305,6 +314,7 @@ mod tests {
         for (offset, bit) in [
             (PROFILE.len(), 1),
             (PROFILE.len() + 2, 1),
+            (PROFILE.len() + 2, OPEN_EMPTY),
             (HEADER - DIGEST, 1),
             (HEADER - 2 * DIGEST, 1),
             (irq, 8),

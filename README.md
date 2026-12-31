@@ -64,8 +64,9 @@ draws the next one. [How it works](PLAN.md#enhanced-pictures).
 ## Multi-disc games (playtesting only)
 
 On macOS and Linux, launch the `.m3u` playlist, not an individual
-image. Use the **Disc command** core option to open the tray and select the
-next disc. See [playlist format and disc swaps](docs/playtesting.md#multi-disc-games-playtesting-only).
+image. Use the frontend’s disk controls to open the tray, select the next
+image and close the tray. The **Disc command** option remains available for
+hosts without disk controls. See [playlist format and disc swaps](docs/playtesting.md#multi-disc-games-playtesting-only).
 
 ## Playtesting and diagnosing load failures
 
@@ -81,7 +82,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/d612c4bbbdd13d221fee7f29b2a8a39e7bcfe4d0).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux/commit/c86a574b6047672bc5b430201db75924fea4866c).
 These steps need no BIOS, disc or reference core:
 
 ```sh
