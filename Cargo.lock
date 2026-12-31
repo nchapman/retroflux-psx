@@ -803,6 +803,7 @@ dependencies = [
  "retroflux-trace",
  "retroflux-worker",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "wide",

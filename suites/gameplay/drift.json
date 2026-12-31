@@ -1,0 +1,28 @@
+{
+  "routes": {"ntsc": 19, "ntsc-wipeout": 1, "shared-psx": 40},
+  "known": [
+    {"route": "ntsc-wipeout/wipeout", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5467."},
+    {"route": "ntsc/bloodyroar", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2105."},
+    {"route": "ntsc/crash-bandicoot", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 2618."},
+    {"route": "ntsc/devildice", "why": "Not explained. Only the recompiler drifts. First off at frame 3017."},
+    {"route": "ntsc/tekken3", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4259."},
+    {"route": "ntsc/thps", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3077."},
+    {"route": "ntsc/twisted", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5388."},
+    {"route": "shared-psx/bloody-roar-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3846."},
+    {"route": "shared-psx/crash-bandicoot", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3120."},
+    {"route": "shared-psx/crash-bandicoot-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5693."},
+    {"route": "shared-psx/doom", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3479."},
+    {"route": "shared-psx/duke-nukem-total-meltdown", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4735."},
+    {"route": "shared-psx/hydro-thunder", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4545."},
+    {"route": "shared-psx/jumping-flash", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5170."},
+    {"route": "shared-psx/metal-slug-x", "why": "Not explained. Only the recompiler drifts. First off at frame 3677."},
+    {"route": "shared-psx/rampage-world-tour", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4170."},
+    {"route": "shared-psx/spyro-the-dragon", "why": "Not explained. Only the recompiler drifts. First off at frame 2274."},
+    {"route": "shared-psx/tony-hawk-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4847."},
+    {"route": "shared-psx/twisted-metal", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3152."},
+    {"route": "shared-psx/twisted-metal-2", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3025."},
+    {"route": "shared-psx/wipeout-xl", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 4096."},
+    {"route": "shared-psx/wwf-wrestlemania-arcade", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 3114."},
+    {"route": "shared-psx/x-men-vs-street-fighter", "why": "Not explained. Small timing errors make the interpreter drift too. First off at frame 5033."}
+  ]
+}

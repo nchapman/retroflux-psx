@@ -70,7 +70,12 @@ retroflux-cpu = { workspace = true, features = ["record"] }
 retroflux-test-host.workspace = true
 # Opens a GPU for tests and replay tools.
 retroflux-libretro = { workspace = true, features = ["gles", "vulkan"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[example]]
+name = "aligned"
+required-features = ["timing-controls"]
 
 [lints]
 workspace = true

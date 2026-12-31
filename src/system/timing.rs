@@ -6,14 +6,14 @@ pub(crate) const ISSUE: CoreOption = CoreOption::new(
     "retroflux_psx_issue_cost",
     "Lab: interpreter issue tick cost (%)",
     "100",
-    &["100", "95", "105"],
+    &["100", "95", "105", "99", "101"],
 )
 .startup_only();
 pub(crate) const DRAW: CoreOption = CoreOption::new(
     "retroflux_psx_draw_cost",
     "Lab: interpreter GP0 command cost (%)",
     "100",
-    &["100", "70", "130"],
+    &["100", "70", "130", "95", "105"],
 )
 .startup_only();
 

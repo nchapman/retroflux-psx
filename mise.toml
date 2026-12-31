@@ -57,6 +57,14 @@ lib=libretroflux_psx_libretro.$ext
 python3 -B tools/fast_timing.py --exact "target/controls/release/$lib" --candidate "target/release/$lib"
 """
 
+[tasks."verify:drift"]
+description = "Fail if a game newly plays differently on the recompiler, with presses timed to the game (60 routes)"
+depends = ["lock"]
+run = """
+cargo build --release --locked --features timing-controls --example aligned --target-dir target/controls
+python3 -B tools/drift.py --player target/controls/release/examples/aligned
+"""
+
 [tasks.test]
 description = "Run workspace tests with all features, excluding opt-in BIOS tests"
 depends = ["lock"]
@@ -153,5 +161,6 @@ run = [
     "cargo test --locked --example expand_card",
     "cargo test --locked --example profile",
     "cargo test --locked --features profile --example profile",
+    "cargo test --locked --features timing-controls --example aligned",
     "python3 -B -m unittest discover -s tools -p 'test_*.py'",
 ]

@@ -366,6 +366,53 @@ cargo test --locked --lib --features timing-controls system::timing
 cargo test --locked --lib -- random_programs_take_as_long loose_drawing loose_palette
 ```
 
+### Checking whole games on the recompiler
+
+`verify:fast` restarts from an exact state every 600 frames, so it cannot show
+where a game ends up. Replaying a whole recording on the recompiler does not
+show it either: once loading takes a frame more, every later press is early.
+`mise run verify:drift` handles that. [align.rs](../examples/aligned/align.rs)
+compares each picture with those of the interpreter to find out how far the
+game is, and gives each press when the game is where it was recorded. It knows
+nothing about the PlayStation, so other cores can use it too.
+
+A run **passes** if all of these hold:
+
+- At most 1% of its pictures are off, by the mean color or in the worst of 48
+  areas. The mean alone misses a fighter who stands elsewhere.
+- It is never more than 7 frames ahead or behind.
+- It gets to the end, and no press had to be repeated or given up.
+
+We chose these limits after seeing the first results. They sort routes and are
+not a measure of accuracy. Sound is not compared.
+
+Each route also runs on the interpreter without changes (which has to match
+itself on every frame), with four small timing errors, and without any presses.
+That gives four groups:
+
+| Group | Meaning |
+| --- | --- |
+| Clean | The recompiler passes. |
+| Suspect | The recompiler drifts, and no timing error makes the interpreter drift. Look here first. |
+| Fragile | A timing error makes the interpreter drift too. The recompiler may still have a bug, but this route cannot tell. |
+| No evidence | No timing error changes a picture, or the route passes without its presses. |
+
+The 60 routes take about 16 minutes on an M-series Mac. It prints each route as it finishes, and exits 1 if one drifts that
+[drift.json](../suites/gameplay/drift.json) does not list, or 2 if one could
+not run. Being listed does not make a drift right, and a listed route can get
+worse without failing. For one game, use the player that the task built:
+
+```sh
+python3 -B tools/drift.py --player target/controls/release/examples/aligned \
+  --route ntsc/devildice --logs .retroflux/drift
+```
+
+The logs have a line for each frame: the reference frame that it belongs to,
+how different the two are and which buttons are held.
+
+This does not replace `verify`, which holds the interpreter to Beetle on every
+frame.
+
 ## Checking CPU code generation
 
 Run `cargo rustc --offline --locked --release --lib -- --emit=asm` and inspect
