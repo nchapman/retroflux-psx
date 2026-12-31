@@ -334,6 +334,9 @@ impl Cpu {
         if self.pc & 3 != 0 {
             return self.step(bus);
         }
+        if self.is_in_patch(bus) {
+            return self.run_patch(bus);
+        }
         if self.pc >= 0xa000_0000 || !self.cache_enabled() {
             self.stop_overlap();
             self.cycles += 4;

@@ -4,7 +4,8 @@
 upstream emulator source and use it to port behavior into idiomatic Rust.
 The frontend research policy does not apply to emulator cores. Record the
 revision, license and attribution; respect file-specific terms and notices.
-Do not copy reference code.
+Do not copy reference code, except for Beetle's game patches: see
+[patches](patches/README.md).
 
 Start implementing a working power-on path early. Use targeted probes and
 frozen replay to check the implementation, not as a prerequisite to understanding

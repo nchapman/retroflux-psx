@@ -1,11 +1,14 @@
 //! Versioned stock NTSC-U continuation. Immutable media, host card bytes and
 //! already delivered audio are not part of the emulated execution stream.
 use super::{Cpu, Dma, Interrupts, System, Timers, link::Link};
-use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::Mdec, spu::Spu};
+use crate::{
+    bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::Mdec, patch::Patches,
+    spu::Spu,
+};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 10;
+const VERSION: u16 = 11;
 // Old open trays always retained a selection. Only the new open, empty
 // state needs a spare bit in the eight-slot index.
 const OPEN_EMPTY: u8 = 0x80;
@@ -20,6 +23,7 @@ impl System {
     /// Fixed state size for the stock hardware profile.
     pub const STATE_BYTES: usize = HEADER
         + MemoryState::SIZE
+        + <[u32; Patches::DATA_WORDS]>::SIZE
         + Cpu::SIZE
         + Interrupts::SIZE
         + Timers::SIZE
@@ -53,6 +57,7 @@ impl System {
         w.bytes(d.memory.firmware_id().as_bytes())?;
         w.bytes(&self.disc_id())?;
         d.memory.snapshot().encode(&mut w)?;
+        w.write(&self.patches.save(&d.memory))?;
         if self.recompiler.is_some() {
             let mut cpu = self.cpu.clone();
             cpu.recall_cache(|address| d.memory.read(address, 4));
@@ -106,6 +111,7 @@ impl System {
             return Err(invalid("wrong BIOS or disc"));
         }
         let memory = MemoryState::decode(&mut r)?;
+        let patch_data = r.read::<[u32; Patches::DATA_WORDS]>()?;
         let cpu = r.read::<Cpu>()?;
         let interrupts = r.read::<Interrupts>()?;
         let timers = r.read::<Timers>()?;
@@ -144,6 +150,7 @@ impl System {
         bus.serial.restore_serial(serial).map_err(invalid)?;
         self.motor_output = motor_output;
         memory.apply(&mut bus.devices.memory);
+        self.patches.restore(&mut bus.devices.memory, &patch_data);
         self.audio.clear();
         self.cpu.adopt(cpu);
         bus.interrupts = interrupts;
@@ -314,7 +321,7 @@ mod tests {
         let mut broken = bytes.clone();
         broken[HEADER] ^= 1;
         assert!(machine.unserialize(&broken).is_err());
-        let irq = HEADER + MemoryState::SIZE + Cpu::SIZE;
+        let irq = HEADER + MemoryState::SIZE + 4 * Patches::DATA_WORDS + Cpu::SIZE;
         for (offset, bit) in [
             (PROFILE.len(), 1),
             (PROFILE.len() + 2, 1),

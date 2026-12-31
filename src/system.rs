@@ -5,6 +5,7 @@ pub(crate) mod adapter_tests;
 mod devices;
 mod discs;
 mod link;
+mod patches;
 mod state;
 #[cfg(feature = "timing-controls")]
 pub(crate) mod timing;
@@ -16,6 +17,7 @@ use crate::gpu::{Geometry, Settings};
 #[cfg(test)]
 use crate::media::ChdDisc;
 use crate::media::DiscImage;
+use crate::patch::{DISC_PORT, Patches};
 use crate::precision::{Move, Tag, Tracker};
 use crate::spu::CYCLES_PER_SAMPLE;
 use crate::timers::Timers;
@@ -34,6 +36,7 @@ pub struct System {
     // Derived from RAM. Never part of a state.
     recompiler: Option<Recompiler>,
     bus: SystemBus,
+    patches: Patches,
     // Only standalone run_frame callers retain audio for later inspection.
     // The SDK borrows the SPU batch directly and never allocates this buffer.
     audio: Vec<[i16; 2]>,
@@ -55,6 +58,8 @@ struct SystemBus {
     /// Of the drive, which also clocks the sound, and DMA: whether the drive
     /// was scheduled last. As in Beetle, it then goes first on a shared clock.
     drive_first: bool,
+    /// Whether patches may have sectors without waiting for the drive.
+    fast_io: bool,
 }
 
 impl System {
@@ -85,10 +90,12 @@ impl System {
                 dma: Dma::default(),
                 dma_elapsed: 0,
                 drive_first: false,
+                fast_io: false,
                 discs: Vec::new(),
                 selected: 0,
                 open_empty: false,
             },
+            patches: Patches::default(),
             audio: Vec::new(),
             motor_output: [[0; 2]; 2],
         }
@@ -159,6 +166,7 @@ impl System {
         self.motor_output = [[0; 2]; 2];
         let bus = &mut self.bus;
         bus.devices.memory.reset();
+        self.patches.mount(&mut bus.devices.memory);
         bus.link = link::Link::default();
         bus.devices.gpu.reset();
         if let Some(tracker) = &mut bus.devices.tracker {
@@ -269,6 +277,8 @@ impl System {
     }
 
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
+        self.patches
+            .sync(&mut self.bus.devices.memory, &mut self.cpu);
         // The frontend and save states expect the canvas in its place.
         self.bus.devices.gpu.lend();
         let result = self.run_frame_events(buttons);
@@ -323,6 +333,7 @@ impl System {
             accessed: false,
             scheduled: 0,
             now: before,
+            held: None,
             vertex: None,
             result: Ok(()),
         };
@@ -690,6 +701,8 @@ impl SystemBus {
 struct CpuPort<'a, const TRACKED: bool> {
     bus: &'a mut SystemBus,
     now: u64,
+    // While a patch runs, which takes no time.
+    held: Option<u64>,
     accessed: bool,
     scheduled: u32,
     // Beside the word that the CPU is storing to GP0. DMA can send words of
@@ -734,6 +747,14 @@ impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
 impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     const TRACKS_VERTICES: bool = TRACKED;
 
+    fn has_patches(&self) -> bool {
+        self.bus.devices.memory.has_patches()
+    }
+
+    fn hold_clock(&mut self, cycle: Option<u64>) {
+        self.held = cycle;
+    }
+
     fn project_vertex(&mut self, tag: Tag) {
         if let Some(tracker) = &mut self.bus.devices.tracker {
             tracker.project(tag);
@@ -758,6 +779,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
 
     #[inline(never)]
     fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
+        let cycle = self.held.unwrap_or(cycle);
         // A scheduled window excludes DMA transfers, GPU command issue and
         // scan edges in its interior. Only defer clocks for passive reads
         // whose value is invariant throughout that interval.
@@ -812,6 +834,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     // Programs select one before each look while they wait for an answer.
     #[inline]
     fn write_quietly(&mut self, cycle: u64, address: u32, value: u32) -> bool {
+        let cycle = self.held.unwrap_or(cycle);
         let quiet = address == 0x1f80_1800 && self.is_passive(cycle);
         if quiet {
             self.bus.devices.cd.write(address, value as u8);
@@ -823,6 +846,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     fn synchronize(&mut self, cycle: u64) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
+        let cycle = self.held.unwrap_or(cycle);
         self.accessed = true;
         if self.result.is_ok() {
             let elapsed = (cycle - self.now) as u32;
@@ -887,7 +911,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         }
         // A fetch from a device need not have called synchronize().
         self.scheduled = 0;
-        if (0x1f80_1100..=0x1f80_113f).contains(&address) {
+        if (0x1f80_1100..=0x1f80_113f).contains(&address) && self.held.is_none() {
             // TIMER_Read sees its own clock now, but not coincident GPU edges.
             self.bus.timers.advance(1);
             let value = self.bus.read(address, width);
@@ -926,6 +950,7 @@ impl SystemBus {
             0x1f80_1810..=0x1f80_1817 => self.devices.gpu.read(address),
             0x1f80_1820..=0x1f80_1827 => self.devices.mdec.read(address),
             0x1f80_1c00..=0x1f80_1fff => self.devices.read_spu(address, width),
+            DISC_PORT => self.lends_disc().into(),
             _ => return self.devices.memory.read(address, width),
         };
         self.sample_lines();
@@ -948,6 +973,7 @@ impl SystemBus {
             0x1f80_1810..=0x1f80_1817 => self.devices.gpu.write(address, value),
             0x1f80_1820..=0x1f80_1827 => self.devices.mdec.write(address, value),
             0x1f80_1c00..=0x1f80_1fff => self.devices.write_spu(address, width, value),
+            DISC_PORT => self.read_disc_at_once(value),
             _ => return self.devices.memory.write(address, width, value),
         }
         self.sample_lines();
@@ -1126,6 +1152,7 @@ mod tests {
         let bus = &mut machine.bus;
         let scheduled = bus.cpu_window();
         let mut port = CpuPort::<false> {
+            held: None,
             bus,
             now: 0,
             accessed: false,
@@ -1776,6 +1803,7 @@ mod tests {
             let now = cpu.cycles();
             let scheduled = machine.bus.cpu_window();
             let mut port = CpuPort::<false> {
+                held: None,
                 bus: &mut machine.bus,
                 accessed: false,
                 scheduled,
@@ -2487,6 +2515,7 @@ mod tests {
             ..Settings::default()
         });
         let mut port = CpuPort::<true> {
+            held: None,
             bus: &mut system.bus,
             accessed: false,
             scheduled: 0,

@@ -14,6 +14,9 @@ MIT-licensed libretro-common/formats/chd/rchd.c (CHD layout).
 Geometry correction (src/precision.rs and its hooks) follows the approach of
 PGXP, Parallel/Precision Geometry Xform Pipeline: pgxp/ (Copyright (C) 2016 by
 iCatButler), GPL version 2 or (at your option) any later version.
+Game patches (src/patch.rs, src/patch/, src/cpu/patch.rs, src/system/patches.rs
+and patches/) are from or follow patch_manager/. Machine code in src/patch/ and
+the files in patches/ridge-racer/ are copied from patch_manager/rr/ unchanged.
 Credit to the Mednafen Team and Beetle PSX/libretro contributors.
 The emulator port is distributed under the GNU General Public License,
 version 2 or (at your option) any later version. See COPYING. There is

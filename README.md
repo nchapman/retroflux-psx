@@ -61,6 +61,15 @@ The console's own picture is always drawn as well, so every enhancement
 costs extra time. Loading a state shows the console's picture until the game
 draws the next one. [How it works](PLAN.md#enhanced-pictures).
 
+## Game patches (playtesting only)
+
+**Fast loading** is on by default and only affects games that have a patch for
+it, from Beetle PSX's Patch Manager. So far that is Ridge Racer (USA). Its files
+come straight from the disc image, and the game that it shows while it loads
+still runs for its usual time unless you press Start. Set
+`retroflux_psx_fast_io` to `disabled` for the drive's own speed.
+[How patches work](PLAN.md#game-patches).
+
 ## Multi-disc games (playtesting only)
 
 On macOS and Linux, launch the `.m3u` playlist, not an individual

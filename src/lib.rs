@@ -15,6 +15,7 @@ pub mod gpu;
 pub mod gte;
 pub mod mdec;
 pub mod media;
+mod patch;
 pub mod precision;
 #[cfg(feature = "profile")]
 pub mod profile;
@@ -271,12 +272,21 @@ const DEINTERLACING: &str = "retroflux_psx_deinterlacing";
 const RENDERER: &str = "retroflux_psx_renderer";
 const CPU: &str = "retroflux_psx_cpu";
 const DISC: &str = "retroflux_psx_disc";
+const FAST_IO: &str = "retroflux_psx_fast_io";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
         pad: options.contains(&(PAD2, "enabled")) || options.contains(&(PAD2, "dualshock")),
         card: options.contains(&(CARD2, "enabled")),
     }
+}
+
+fn features(options: &[(&str, &str)]) -> Vec<patch::Feature> {
+    [(FAST_IO, patch::Feature::FastIo)]
+        .into_iter()
+        .filter(|(key, _)| options.contains(&(key, "enabled")))
+        .map(|(_, feature)| feature)
+        .collect()
 }
 
 fn enhancements(options: &[(&str, &str)]) -> gpu::Settings {
@@ -392,6 +402,14 @@ impl Emulator for Core {
         )
         .labels(&["Recompiler", "Interpreter"])
         .startup_only(),
+        CoreOption::new(
+            FAST_IO,
+            "Fast loading in supported games (reload required)",
+            "enabled",
+            &["enabled", "disabled"],
+        )
+        .labels(&["Enabled", "Disabled"])
+        .startup_only(),
         #[cfg(feature = "timing-controls")]
         timing::ISSUE,
         #[cfg(feature = "timing-controls")]
@@ -467,6 +485,7 @@ impl Emulator for Core {
         let mut system = System::load_configured(BIOS_NAME, bios, discs, socket2(options))?;
         let setting = config.option(DISC).ok_or("missing disc command")?;
         let disc_menu = disc_menu::Menu::boot(&mut system, setting)?;
+        system.patch_game(features(options));
         system
             .controllers()
             .configure_dualshock([PAD1, PAD2].map(|key| options.contains(&(key, "dualshock"))));

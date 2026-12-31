@@ -159,6 +159,7 @@ impl System {
     pub(crate) fn boot_disc(&mut self, number: u8) {
         if (1..=self.disc_count()).contains(&usize::from(number)) {
             self.bus.selected = number - 1;
+            self.find_patches();
         }
     }
 

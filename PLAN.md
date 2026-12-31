@@ -141,6 +141,24 @@ renderer that owns a scaled copy of VRAM and is only ever shown.
   shader compiler of its own. OpenGL ES drivers compile the same source. The
   shaders need no optional features of either API.
 
+## Game patches
+
+A [patch](src/patch.rs) is data: code of its own, and the few words of the game
+that lead there. Patches do nothing else to a game. Players choose by what a
+patch does, not by game.
+
+- The code is in 1 MiB of memory just past the RAM. It is there only for games
+  that have patches, so others run on the console as it was.
+- Before each frame, a patch that is on goes in if the game's own words are all
+  there, and one that is off comes out. States therefore move between settings.
+  They keep the few words that a patch stores, not its code.
+- [Patches take no time](src/cpu/patch.rs). The clock and interrupts stand still
+  while one runs, in both CPU modes, and the pipeline goes on as if it had not.
+- A patch asks for sectors through [a port](src/system/patches.rs) that no
+  console has. If that fails, for example with the tray open, it uses the drive.
+
+Beetle has the same patches on in the acceptance suites, so those compare them.
+
 ## Design for branching from day one
 
 Use a versioned, content- and configuration-bound state layout. Each device

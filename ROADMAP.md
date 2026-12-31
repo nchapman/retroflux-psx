@@ -57,6 +57,16 @@ change the reference pins to make an enhancement pass.
   shader compiler drops `mediump`.
 - [ ] Track more vertices in Tony Hawk and Tekken 3, where most lose precision.
 
+## Game patches
+
+Port these from Beetle PSX's Patch Manager. [How they work](PLAN.md#game-patches).
+
+- [x] Fast loading in Ridge Racer.
+- [ ] Fast loading in Ridge Racer Revolution, Wipeout, Final Fantasy VII and
+  Burning Road.
+- [ ] Widescreen and longer drawing distances.
+- [ ] Higher frame rates.
+
 ## Stock acceptance contract
 
 [Architecture](PLAN.md) · [Required Lab and replay guide](suites/gameplay/README.md)
@@ -65,13 +75,15 @@ change the reference pins to make an enhancement pass.
 [pinned upstream source](suites/gameplay/README.md) for device behavior,
 timing and quirks. Follow [the port policy](AGENTS.md) for provenance and
 licensing. Use the [60 frozen gameplay routes](suites/gameplay/README.md#frozen-coverage)
-to find the first divergence and probe specific uncertainties. No game-specific
-output patches or recorded-state shortcuts.
+to find the first divergence and probe specific uncertainties. No
+recorded-state shortcuts, and nothing specific to a game except the
+[patches](PLAN.md#game-patches) that Beetle applies too.
 
 ### Frozen configuration
 
 NTSC-U, full pinned US BIOS boot, interpreter, stock clocks and disc speed,
-1× software rendering, no enhancements or fast boot. Digital P1 only, P2
+1× software rendering, no enhancements or fast boot. Fast loading on, as in
+Beetle, which only affects Ridge Racer. Digital P1 only, P2
 disconnected, one clean card in slot 1. Analog controllers, multitaps, other
 regions and disc swaps are outside this gate. No prior saves or states at startup.
 

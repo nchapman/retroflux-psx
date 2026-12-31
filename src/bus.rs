@@ -12,6 +12,11 @@ pub(crate) const BIOS_DIGEST: [u8; 32] = [
     0x65, 0xb0, 0x93, 0x74, 0xc0, 0x07, 0x5d, 0x35, 0xdb, 0xc4, 0x95, 0x80, 0xc0, 0x1a, 0x18, 0x05,
 ];
 const RAM_LEN: usize = 2 * 1024 * 1024;
+/// Where a game's patches have memory of their own, just past the RAM. A
+/// console has nothing there.
+pub(crate) const PATCH_BASE: u32 = 0x0080_0000;
+pub(crate) const PATCH_BYTES: usize = 1 << 20;
+const PATCH_END: u32 = PATCH_BASE + PATCH_BYTES as u32 - 1;
 
 /// Physical memories and address configuration registers.
 pub struct Memory {
@@ -21,6 +26,8 @@ pub struct Memory {
     control: [u32; 8],
     // Present while the CPU recompiles, so that it learns of new code.
     code: Option<Box<CodeMap>>,
+    // Present while a game runs with patches.
+    patches: Option<Box<[u8]>>,
 }
 
 impl Memory {
@@ -55,7 +62,17 @@ impl Memory {
             scratch: [0; 1024],
             control: [0; 8],
             code: None,
+            patches: None,
         }
+    }
+
+    /// Give patches empty memory, or take it away.
+    pub(crate) fn mount_patches(&mut self, on: bool) {
+        self.patches = on.then(|| vec![0; PATCH_BYTES].into());
+    }
+
+    pub(crate) fn has_patches(&self) -> bool {
+        self.patches.is_some()
     }
 
     /// Start or stop following writes to compiled code.
@@ -135,6 +152,10 @@ impl Memory {
                 crate::profile::add(crate::profile::Counter::BusBiosReads, 1);
                 load(&self.bios, address)
             }
+            PATCH_BASE..=PATCH_END => self
+                .patches
+                .as_ref()
+                .map_or(0, |bytes| load(bytes, address)),
             _ => 0,
         };
         value & mask(width)
@@ -164,6 +185,11 @@ impl Memory {
                 let index = (address as usize & 31) >> 2;
                 let writable = control_mask(index);
                 self.control[index] = ((value & mask(width)) << lane(address)) & writable;
+            }
+            PATCH_BASE..=PATCH_END => {
+                if let Some(bytes) = &mut self.patches {
+                    store(bytes, address, width, value);
+                }
             }
             _ => {}
         }

@@ -4,6 +4,8 @@
 //! `0e58788ab10521f18a96c5b0a956589044a7c6c1` (Mednafen and libretro contributors).
 //! The drive, not this cache, owns guest time and decides how to play gaps.
 
+mod boot;
+pub(crate) use boot::DATA_BYTES;
 mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod playlist;

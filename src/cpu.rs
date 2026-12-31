@@ -9,6 +9,7 @@ mod dispatch;
 pub(crate) use dispatch::BatchBus;
 mod cop2;
 mod memory;
+mod patch;
 mod poll;
 mod recompiler;
 pub(crate) use poll::PollWindow;
@@ -40,6 +41,13 @@ pub trait Bus {
     fn project_vertex(&mut self, _tag: Tag) {}
     /// Called before a store reaches the bus.
     fn follow_vertex(&mut self, _step: Move) {}
+
+    /// Whether there are patches of the game, in memory of their own.
+    fn has_patches(&self) -> bool {
+        false
+    }
+    /// Take every access to be made at this cycle, for code that takes no time.
+    fn hold_clock(&mut self, _cycle: Option<u64>) {}
 
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}
@@ -254,6 +262,10 @@ impl Cpu {
         // so a load from the branch slot survives into the exception handler.
         if self.pc & 3 != 0 {
             self.exception(Exception::Load(self.pc), 0);
+            return None;
+        }
+        if self.is_in_patch(bus) {
+            self.run_patch(bus);
             return None;
         }
         let word = self.timed_fetch(bus);

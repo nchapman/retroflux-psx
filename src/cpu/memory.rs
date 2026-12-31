@@ -218,6 +218,10 @@ impl Cpu {
     pub(crate) fn halt_fetch(&mut self, bus: &mut impl Bus, until_event: u32) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::CpuHaltFetches, 1);
+        if self.is_in_patch(bus) {
+            self.cycles += u64::from(until_event);
+            return;
+        }
         let deadline = self.cycles + u64::from(until_event);
         self.timed_fetch(bus);
         if self.pc < 0xa000_0000 && self.cache.control & ENABLE != 0 && self.cycles < deadline {
@@ -244,6 +248,17 @@ impl Cpu {
     pub(super) fn valid_word(&self, pc: u32) -> Option<u32> {
         let slot = self.cache.lines[(pc >> 4 & 255) as usize].0[(pc >> 2 & 3) as usize];
         (slot.address == pc).then_some(slot.data)
+    }
+
+    /// A word of RAM was changed from outside the console. Without this, the
+    /// program could go on with the old one.
+    pub(crate) fn refresh_cached(&mut self, address: u32, word: u32) {
+        let line = &mut self.cache.lines[(address >> 4 & 255) as usize];
+        let slot = &mut line.0[(address >> 2 & 3) as usize];
+        // Neither an invalid word nor one from outside of RAM is this one.
+        if physical(slot.address) < 0x80_0000 && (slot.address ^ address) & 0x1f_ffff == 0 {
+            slot.data = word;
+        }
     }
 
     /// The same, by what generated code knows of the cache.
