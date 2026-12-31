@@ -41,6 +41,11 @@ Always specify both IDs: `shared-psx` can repeat case IDs from `ntsc`. Start at 
 difference, add a failing test, fix the machine behavior and replay. Never
 special-case a game, weaken comparisons or change pins to make a test pass.
 
+The interpreter must match Beetle exactly. The recompiler only has to be as good
+as an interpreter with a tiny timing error. Before chasing a recompiler drift,
+read [when to fix a difference](docs/quality.md#when-to-fix-a-difference): fix
+what has a clear cause and is worth it, and don't add complexity for the rest.
+
 ## Done for the declared scope
 
 - `mise run check` passes. Check native/export parity and required reset,

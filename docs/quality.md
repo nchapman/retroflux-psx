@@ -250,6 +250,63 @@ the default. The recompiler's timing differs, so its frames are not expected
 to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
 release builds are fast in either.
 
+### How accurate is accurate enough
+
+The interpreter is our exact mode: it has to match Beetle on every frame of
+every acceptance case. That shows that we match Beetle, not a real console.
+
+The recompiler does not have to match frame for frame. It should be **no worse
+than an interpreter with a tiny timing error**:
+
+1. Routes that none of the four small timing errors upset have to pass
+   `verify:drift`, or have an explained exception in
+   [drift.json](../suites/gameplay/drift.json).
+2. Over all routes, about as many pass as with a 1% error in CPU cost, and no
+   more get stuck. The task does not check this. Compare the scores that
+   `tools/drift.py --output` writes.
+3. Players see no crash, hang, broken picture or bad sound that the interpreter
+   does not have too. This matters most and is tested least: `verify:drift`
+   ignores sound, and a stuck replay may only be a press at the wrong moment.
+
+On December 31, 2026 (`382221d`), it met the first two:
+
+| Run | Routes that pass, of 60 | Stuck | Pictures exact |
+| --- | --- | --- | --- |
+| Recompiler | 40 | 4 | 88.2% |
+| Interpreter, CPU cost 99% | 34 | 4 | 84.7% |
+| Interpreter, CPU cost 101% | 33 | 3 | 78.4% |
+| Interpreter, drawing cost 95% | 42 | 1 | 89.1% |
+| Interpreter, drawing cost 105% | 40 | 0 | 88.6% |
+
+No timing error upsets 28 of the routes, and the recompiler passes all of those
+but Devil Dice. There, a 1% error that starts midway drifts just as far. Nobody
+has yet played the four stuck games (Tekken 3, Twisted Metal, Twisted Metal 2
+and WWF WrestleMania) on the recompiler to see whether anything is wrong.
+
+#### When to fix a difference
+
+Keep looking for bugs, but weigh what a fix gains against what it adds. **Fix**
+a difference if we can name its cause and one of these holds:
+
+- A player would notice.
+- It breaks a route that no timing error upsets.
+- The fix is small and makes the code simpler or more correct.
+
+**Leave** it if one of these holds, unless a player would notice:
+
+- A tiny timing error upsets the interpreter just as much.
+- The fix needs a special case, another mode or a tuned constant.
+- It makes the recompiler measurably slower.
+- We know which subsystem it comes from, but still cannot name a cause.
+
+Nothing here allows special cases for a game. The known drifts are a baseline,
+not a list of things to do.
+
+Two examples. Sound transfers ended a block early: a clear cause and about ten
+lines, which fixed three games at no measurable cost, so we fixed it. Exact
+timing for all devices took drifting routes from 21 to only 18, and each frame
+took 1.5 to 2.5 times as long, so we did not.
+
 ### Checking fast mode against the interpreter
 
 Use `suite fast-mode` from the pinned Lab. With the frozen NTSC bundle
@@ -301,7 +358,8 @@ interpreter. Never attribute the whole speed difference to one shortcut.
 #### Limits
 
 The interpreter is the accurate mode and has to match Beetle on every frame.
-The recompiler only has to stay close to the interpreter:
+The recompiler only has to stay [close enough](#how-accurate-is-accurate-enough)
+to the interpreter:
 
 - What it may do differently is listed at the top of
   [recompiler.rs](../src/cpu/recompiler.rs). Any other difference is a bug.
@@ -316,7 +374,8 @@ The recompiler only has to stay close to the interpreter:
 takes about seven minutes on an M-series Mac. It exits 1 if a window is over its
 limit and 2 if one could not run. While working on one game, run
 `tools/fast_timing.py --case NAME` on exports that are already built. Raise a
-limit or add a window only once you know why it moved.
+limit or add a window only once you know why it moved, or if an interpreter with
+a small timing error ends up as far outside. Say which in the file.
 
 Being outside does not prove that the timing is wrong. Some games turn a few
 cycles into another choice. Twisted Metal 2 (6601) and Tekken 3 (2401) do: move
@@ -397,7 +456,8 @@ That gives four groups:
 | Fragile | A timing error makes the interpreter drift too. The recompiler may still have a bug, but this route cannot tell. |
 | No evidence | No timing error changes a picture, or the route passes without its presses. |
 
-The 60 routes take about 16 minutes on an M-series Mac. It prints each route as it finishes, and exits 1 if one drifts that
+The 60 routes take about 16 minutes on an M-series Mac. It prints each route as
+it finishes, and exits 1 if one drifts that
 [drift.json](../suites/gameplay/drift.json) does not list, or 2 if one could
 not run. Being listed does not make a drift right, and a listed route can get
 worse without failing. For one game, use the player that the task built:
