@@ -60,7 +60,7 @@ file and may truncate, pad or overwrite it. Before changing the card option:
 3. To switch back, close the frontend, disable slot 2 and reselect the
    original save directory. Changes made in the new profile stay there.
 
-Snapshots on `main` use version 11 and require matching pad types, active
+Snapshots on `main` use version 13 and require matching pad types, active
 analog toggle settings and card layout. Earlier snapshots, including version 6
 from v0.2.0 and v0.2.1, are incompatible.
 

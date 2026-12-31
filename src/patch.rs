@@ -19,6 +19,8 @@ mod wipeout;
 
 use crate::bus::Memory;
 use crate::cpu::Cpu;
+use retroflux_state::{Error, Kind, Reader, Result, Writer};
+use std::ops::Range;
 
 /// Where patches ask for what only the machine can do. A console has nothing
 /// there. A request is the address of a few words, and is done when the write
@@ -65,20 +67,16 @@ pub(crate) struct Patch {
     /// copying it, so the patch waits until two looks in a row find the same.
     pub settles: bool,
     pub words: &'static [Word],
-    pub data: Data,
+    /// All memory that the code writes. States keep it.
+    pub data: &'static [Data],
     pub code_at: u32,
     pub code: &'static [u32],
 }
 
-/// Memory that the code keeps something in. It starts out as zeros.
+/// Memory that starts out as zeros when a patch goes in.
 pub(crate) struct Data {
     pub at: u32,
     pub words: u32,
-}
-
-impl Data {
-    /// For a patch that leads into the code of another one.
-    const NONE: Self = Self { at: 0, words: 0 };
 }
 
 /// One word of the game's code.
@@ -127,9 +125,6 @@ pub(crate) struct Patches {
 }
 
 impl Patches {
-    /// How many words the patches of a game may keep in states.
-    pub const STATE_WORDS: usize = 32;
-
     pub fn choose(&mut self, on: Vec<Feature>) {
         self.on = on;
     }
@@ -186,8 +181,8 @@ impl Patches {
                     continue;
                 }
             }
-            for at in patch.data.addresses() {
-                memory.write(at, 4, 0);
+            for area in patch.data {
+                memory.patch_memory(area.range()).fill(0);
             }
             for word in patch.words {
                 let at = physical(word.at);
@@ -197,28 +192,59 @@ impl Patches {
         }
     }
 
-    fn data(&self) -> impl Iterator<Item = u32> {
-        self.patches.iter().flat_map(|patch| patch.data.addresses())
+    fn data(&self) -> impl Iterator<Item = &'static Data> + use<> {
+        self.patches.iter().flat_map(|patch| patch.data)
     }
 
-    /// What a state has to keep. The rest is the same after a [`Self::mount`].
-    pub fn save(&self, memory: &Memory) -> [u32; Self::STATE_WORDS] {
-        let mut saved = [0; Self::STATE_WORDS];
-        let (marks, data) = saved.split_at_mut(self.marks.len());
-        marks.copy_from_slice(&self.marks);
-        for (word, at) in data.iter_mut().zip(self.data()) {
-            *word = memory.read(at, 4);
-        }
-        saved
+    /// How much a state has to keep. It depends on the game, not on what is on.
+    pub fn state_bytes(&self) -> usize {
+        let data = self.data().map(|area| 4 + area.range().len());
+        4 * self.patches.len() + data.sum::<usize>()
     }
 
-    pub fn restore(&mut self, memory: &mut Memory, saved: &[u32; Self::STATE_WORDS]) {
-        let (marks, data) = saved.split_at(self.marks.len());
-        self.marks.copy_from_slice(marks);
-        for (&word, at) in data.iter().zip(self.data()) {
-            memory.write(at, 4, word);
+    /// The rest of the patches' memory is the same after a [`Self::mount`].
+    pub fn encode(&self, memory: &Memory, w: &mut Writer<'_>) -> Result<()> {
+        for mark in &self.marks {
+            w.write(mark)?;
+        }
+        for area in self.data() {
+            w.write(&area.at)?;
+            w.bytes(memory.patch_bytes(area.range()))?;
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects what the patches of another game keep.
+    pub fn decode<'a>(&self, r: &mut Reader<'a>) -> Result<Kept<'a>> {
+        let marks = self
+            .patches
+            .iter()
+            .map(|_| r.read())
+            .collect::<Result<_>>()?;
+        let mut data = Vec::new();
+        for area in self.data() {
+            if r.read::<u32>()? != area.at {
+                let reason = Kind::Invariant("patches of another game");
+                return Err(Error::new(r.position(), reason));
+            }
+            data.push(r.bytes(area.range().len())?);
+        }
+        Ok(Kept { marks, data })
+    }
+
+    pub fn restore(&mut self, memory: &mut Memory, kept: Kept<'_>) {
+        self.marks = kept.marks;
+        for (area, bytes) in self.data().zip(kept.data) {
+            memory.patch_memory(area.range()).copy_from_slice(bytes);
         }
     }
+}
+
+/// What a state has of a game's patches.
+pub(crate) struct Kept<'a> {
+    marks: Vec<u32>,
+    data: Vec<&'a [u8]>,
 }
 
 impl Patch {
@@ -239,9 +265,9 @@ impl Patch {
 }
 
 impl Data {
-    fn addresses(&self) -> impl Iterator<Item = u32> + use<> {
+    const fn range(&self) -> Range<u32> {
         let at = physical(self.at);
-        (0..self.words).map(move |n| at + 4 * n)
+        at..at + 4 * self.words
     }
 }
 
@@ -272,7 +298,8 @@ mod tests {
                     assert_ne!(word.original, word.patched);
                     sites.push(word.at);
                 }
-                areas.extend([code, area(patch.data.at, patch.data.words as usize)]);
+                areas.push(code);
+                areas.extend(patch.data.iter().map(Data::range));
             }
             areas.retain(|area| !area.is_empty());
             areas.sort_by_key(|area| area.start);
@@ -289,8 +316,46 @@ mod tests {
             );
             sites.sort_unstable();
             assert!(sites.windows(2).all(|pair| pair[0] != pair[1]));
-            let patches = Patches::new(game.patches, vec![]);
-            assert!(game.patches.len() + patches.data().count() <= Patches::STATE_WORDS);
+        }
+    }
+
+    // Finds stores at addresses that straight code puts together from
+    // constants. Those through other pointers do not show.
+    fn stores(code: &[u32]) -> Vec<u32> {
+        let mut known = [None; 32];
+        let mut found = Vec::new();
+        for word in code {
+            let [from, to, result] = [21, 16, 11].map(|bit| (word >> bit & 31) as usize);
+            let low = word & 0xffff;
+            let sum = known[from].map(|at: u32| at.wrapping_add_signed((low as i16).into()));
+            match word >> 26 {
+                0 => known[result] = None,
+                8 | 9 => known[to] = sum,
+                0x0d => known[to] = known[from].map(|at| at | low),
+                0x0f => known[to] = Some(low << 16),
+                0x0a..=0x0e | 0x20..=0x26 => known[to] = None,
+                0x28..=0x2e => found.extend(sum),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn states_keep_whatever_patches_store() {
+        let own = PATCH_BASE..PATCH_BASE + PATCH_BYTES as u32;
+        for game in GAMES {
+            let areas: Vec<_> = game.patches.iter().flat_map(|patch| patch.data).collect();
+            let mut found = 0;
+            for at in game.patches.iter().flat_map(|patch| stores(patch.code)) {
+                let at = physical(at);
+                if own.contains(&at) {
+                    let kept = areas.iter().any(|area| area.range().contains(&at));
+                    assert!(kept, "{:?}: {at:x}", game.serials);
+                    found += 1;
+                }
+            }
+            assert_ne!(found, 0, "{:?}", game.serials);
         }
     }
 

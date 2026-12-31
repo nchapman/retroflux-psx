@@ -29,10 +29,17 @@ const FAST_IO: Patch = Patch {
         Word::call(0x8001_9cac, 0x8005_c1e0, CODE + 72), // screen before a race
         Word::call(0x8001_9ca4, 0x8004_c318, CODE + 80), // and its file
     ],
-    data: Data {
-        at: 0x8080_0000,
-        words: 4,
-    },
+    data: &[
+        Data {
+            at: 0x8080_0000,
+            words: 4,
+        },
+        // A request to the machine.
+        Data {
+            at: 0x8080_0850,
+            words: 8,
+        },
+    ],
     code_at: CODE,
     code: &FILES,
 };

@@ -151,7 +151,8 @@ patch does, not by game.
   that have patches, so others run on the console as it was.
 - Before each frame, a patch that is on goes in if the game's own words are all
   there, and one that is off comes out. States therefore move between settings.
-  They keep the few words that a patch stores, not its code.
+  They keep the memory that a patch says it stores to, not its code, so their
+  size depends on the game.
 - Some games load code over other code. A patch for such code waits until it is
   the same before two frames in a row, as in Beetle, since the game may still
   be copying it.
@@ -161,6 +162,10 @@ patch does, not by game.
   console has. If that fails, for example with the tray open, it uses the drive.
   Other ports fill sound memory, unpack files and have some of the game's own
   code take no time either.
+- A patch runs from start to end within one instruction of the game, so a state
+  is never from inside one. That suits loading and drawing. Beetle's patches
+  for higher frame rates wait for interrupts in their own code. They need the
+  idle port, and states that keep the pipeline of the game they left.
 
 Beetle has the same patches on in the `shared-psx` and `fast-io-*` acceptance
 suites, so those compare them.

@@ -10,7 +10,7 @@ mod state;
 #[cfg(feature = "timing-controls")]
 pub(crate) mod timing;
 use crate::bus::{Interrupts, Memory, mask};
-use crate::cpu::{Bus, Compiled, Cpu, Recompiler};
+use crate::cpu::{Bus, Compiled, Cpu, PatchRun, Recompiler};
 use crate::dma::Dma;
 use crate::frontio::{FrontIo, Socket2};
 use crate::gpu::{Geometry, Settings};
@@ -26,7 +26,6 @@ use retroflux_recompiler::CodeMap;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io;
-use std::ops::Range;
 
 /// The longest that loose timing goes on beside the picture decoder.
 const DECODER_WINDOW: u32 = 2048;
@@ -61,10 +60,8 @@ struct SystemBus {
     drive_first: bool,
     /// Whether patches may have sectors without waiting for the drive.
     fast_io: bool,
-    /// While a patch runs: whether code of the game is part of it.
-    free_section: bool,
-    /// While a patch runs: where in RAM it had something put.
-    written: Vec<Range<u32>>,
+    /// While a patch runs.
+    patch_run: PatchRun,
 }
 
 impl System {
@@ -96,8 +93,7 @@ impl System {
                 dma_elapsed: 0,
                 drive_first: false,
                 fast_io: false,
-                free_section: false,
-                written: Vec::new(),
+                patch_run: PatchRun::default(),
                 discs: Vec::new(),
                 selected: 0,
                 open_empty: false,
@@ -340,7 +336,6 @@ impl System {
             accessed: false,
             scheduled: 0,
             now: before,
-            held: None,
             vertex: None,
             result: Ok(()),
         };
@@ -708,8 +703,6 @@ impl SystemBus {
 struct CpuPort<'a, const TRACKED: bool> {
     bus: &'a mut SystemBus,
     now: u64,
-    // While a patch runs, which takes no time.
-    held: Option<u64>,
     accessed: bool,
     scheduled: u32,
     // Beside the word that the CPU is storing to GP0. DMA can send words of
@@ -754,21 +747,10 @@ impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
 impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     const TRACKS_VERTICES: bool = TRACKED;
 
-    fn has_patches(&self) -> bool {
-        self.bus.devices.memory.has_patches()
-    }
-
-    fn hold_clock(&mut self, cycle: Option<u64>) {
-        self.held = cycle;
-        self.bus.free_section = false;
-    }
-
-    fn in_free_section(&self) -> bool {
-        self.bus.free_section
-    }
-
-    fn take_written(&mut self) -> Option<Range<u32>> {
-        self.bus.written.pop()
+    #[inline(always)]
+    fn patch_run(&mut self) -> Option<&mut PatchRun> {
+        let has_patches = self.bus.devices.memory.has_patches();
+        has_patches.then_some(&mut self.bus.patch_run)
     }
 
     fn project_vertex(&mut self, tag: Tag) {
@@ -798,10 +780,11 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         // Beetle PSX dma.c, DMA_ReadFree. A patch has channels of its own for
         // the GPU and its lists, which none of ours use. So they are idle, and
         // what the game sends to the GPU does not show.
-        if self.held.is_some() && matches!(address & !15, 0x1f80_10a0 | 0x1f80_10e0) {
+        if self.bus.patch_run.clock.is_some() && matches!(address & !15, 0x1f80_10a0 | 0x1f80_10e0)
+        {
             return 0;
         }
-        let cycle = self.held.unwrap_or(cycle);
+        let cycle = self.bus.patch_run.clock.unwrap_or(cycle);
         // A scheduled window excludes DMA transfers, GPU command issue and
         // scan edges in its interior. Only defer clocks for passive reads
         // whose value is invariant throughout that interval.
@@ -856,7 +839,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     // Programs select one before each look while they wait for an answer.
     #[inline]
     fn write_quietly(&mut self, cycle: u64, address: u32, value: u32) -> bool {
-        let cycle = self.held.unwrap_or(cycle);
+        let cycle = self.bus.patch_run.clock.unwrap_or(cycle);
         let quiet = address == 0x1f80_1800 && self.is_passive(cycle);
         if quiet {
             self.bus.devices.cd.write(address, value as u8);
@@ -868,7 +851,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     fn synchronize(&mut self, cycle: u64) {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemSynchronizations, 1);
-        let cycle = self.held.unwrap_or(cycle);
+        let cycle = self.bus.patch_run.clock.unwrap_or(cycle);
         self.accessed = true;
         if self.result.is_ok() {
             let elapsed = (cycle - self.now) as u32;
@@ -933,7 +916,7 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
         }
         // A fetch from a device need not have called synchronize().
         self.scheduled = 0;
-        if (0x1f80_1100..=0x1f80_113f).contains(&address) && self.held.is_none() {
+        if (0x1f80_1100..=0x1f80_113f).contains(&address) && self.bus.patch_run.clock.is_none() {
             // TIMER_Read sees its own clock now, but not coincident GPU edges.
             self.bus.timers.advance(1);
             let value = self.bus.read(address, width);
@@ -1174,7 +1157,6 @@ mod tests {
         let bus = &mut machine.bus;
         let scheduled = bus.cpu_window();
         let mut port = CpuPort::<false> {
-            held: None,
             bus,
             now: 0,
             accessed: false,
@@ -1825,7 +1807,6 @@ mod tests {
             let now = cpu.cycles();
             let scheduled = machine.bus.cpu_window();
             let mut port = CpuPort::<false> {
-                held: None,
                 bus: &mut machine.bus,
                 accessed: false,
                 scheduled,
@@ -2537,7 +2518,6 @@ mod tests {
             ..Settings::default()
         });
         let mut port = CpuPort::<true> {
-            held: None,
             bus: &mut system.bus,
             accessed: false,
             scheduled: 0,

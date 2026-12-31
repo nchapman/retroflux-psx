@@ -6,6 +6,7 @@ pub const BIOS_NAME: &str = "scph5501.bin";
 mod state;
 use retroflux_recompiler::CodeMap;
 pub(crate) use state::MemoryState;
+use std::ops::Range;
 pub(crate) const BIOS_LEN: usize = 512 * 1024;
 pub(crate) const BIOS_DIGEST: [u8; 32] = [
     0x94, 0xa8, 0x0b, 0x1c, 0xd8, 0x5a, 0xee, 0x38, 0xcf, 0xbe, 0xa0, 0x69, 0xf5, 0x59, 0x1c, 0xbf,
@@ -71,8 +72,20 @@ impl Memory {
         self.patches = on.then(|| vec![0; PATCH_BYTES].into());
     }
 
+    #[inline(always)]
     pub(crate) fn has_patches(&self) -> bool {
         self.patches.is_some()
+    }
+
+    /// Part of the memory that a game's patches have, by physical address.
+    pub(crate) fn patch_bytes(&self, at: Range<u32>) -> &[u8] {
+        let bytes = self.patches.as_deref().expect("mounted patches");
+        &bytes[patch_offsets(at)]
+    }
+
+    pub(crate) fn patch_memory(&mut self, at: Range<u32>) -> &mut [u8] {
+        let bytes = self.patches.as_deref_mut().expect("mounted patches");
+        &mut bytes[patch_offsets(at)]
     }
 
     /// Start or stop following writes to compiled code.
@@ -194,6 +207,10 @@ impl Memory {
             _ => {}
         }
     }
+}
+
+fn patch_offsets(at: Range<u32>) -> Range<usize> {
+    (at.start - PATCH_BASE) as usize..(at.end - PATCH_BASE) as usize
 }
 
 fn control_mask(index: usize) -> u32 {

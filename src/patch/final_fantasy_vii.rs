@@ -25,10 +25,10 @@ const FAST_IO: Patch = Patch {
         Word::call(0x8003_4fa0, 0x8004_1e30, CODE + 0x20),
         Word::call(0x8001_15bc, 0x8001_40a4, CODE + 0x30), // swirl into a battle
     ],
-    data: Data {
+    data: &[Data {
         at: 0x808f_f000,
         words: 16,
-    },
+    }],
     code_at: CODE,
     code: &FILES,
 };
@@ -37,7 +37,7 @@ const FAST_IO: Patch = Patch {
 const BATTLE: Patch = Patch {
     settles: true,
     words: &[Word::call(0x800b_3188, 0x800b_7fdc, CODE + 0x28)],
-    data: Data::NONE,
+    data: &[],
     code: &[],
     ..FAST_IO
 };

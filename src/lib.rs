@@ -456,6 +456,10 @@ impl Emulator for Core {
     const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
     const STATE_BYTES: usize = System::STATE_BYTES;
 
+    fn state_bytes(&self) -> usize {
+        self.system.state_bytes()
+    }
+
     fn disc_drive(&mut self) -> Option<&mut dyn DiscDrive> {
         Some(self)
     }

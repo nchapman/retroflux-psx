@@ -17,10 +17,10 @@ const FAST_BOOT: Patch = Patch {
         Word::call(0x8008_144c, 0x8008_5fe0, BOOT_CODE + 8),
         Word::call(0x8008_8950, 0x8008_5fe0, BOOT_CODE + 8),
     ],
-    data: Data {
+    data: &[Data {
         at: 0x8086_8000,
         words: 12,
-    },
+    }],
     code_at: BOOT_CODE,
     code: &BOOT,
 };
@@ -43,10 +43,10 @@ const FAST_IO: Patch = Patch {
         Word::call(0x8003_f9bc, 0x8003_fa78, CODE + 32), // use of a card
         Word::call(0x8003_fa30, 0x8003_fa78, CODE + 32),
     ],
-    data: Data {
+    data: &[Data {
         at: 0x8086_0000,
         words: 12,
-    },
+    }],
     code_at: CODE,
     code: &GAME,
 };

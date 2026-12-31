@@ -17,10 +17,10 @@ const FAST_IO: Patch = Patch {
         Word::call(0x8003_292c, 0x8004_a7a8, CODE + 8),  // CdReadSync
         Word::call(0x8003_2cf0, 0x8002_cabc, CODE + 16), // ticks of Galaxian
     ],
-    data: Data {
+    data: &[Data {
         at: 0x8084_0000,
         words: 8,
-    },
+    }],
     code_at: CODE,
     code: &READ_FILES,
 };

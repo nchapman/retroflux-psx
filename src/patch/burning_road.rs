@@ -26,10 +26,10 @@ const FAST_IO: Patch = Patch {
         Word::call(0x8003_bd64, 0x8001_fae0, CODE + 0x370),
         Word::call(0x8003_c658, 0x8001_fae0, CODE + 0x370),
     ],
-    data: Data {
+    data: &[Data {
         at: 0x8082_8000,
         words: 9,
-    },
+    }],
     code_at: CODE,
     code: &LOADING,
 };

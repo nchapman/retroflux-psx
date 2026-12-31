@@ -51,7 +51,11 @@ impl SystemBus {
             return;
         }
         if address == port::FREE {
-            self.free_section = value != 0;
+            let sections = &mut self.patch_run.sections;
+            *sections = match value {
+                0 => sections.saturating_sub(1),
+                _ => *sections + 1,
+            };
             return;
         }
         let at = value & 0x1fff_fffc;
@@ -102,7 +106,7 @@ impl SystemBus {
 
     /// Put bytes in RAM, at a whole word's address.
     fn store(&mut self, to: u32, bytes: &[u8]) {
-        self.written.push(to..to + bytes.len() as u32);
+        self.patch_run.written.push(to..to + bytes.len() as u32);
         for (at, bytes) in (to..).step_by(4).zip(bytes.chunks(4)) {
             let mut word = self.devices.ram_read(at).to_le_bytes();
             word[..bytes.len()].copy_from_slice(bytes);
@@ -186,10 +190,10 @@ mod tests {
             feature: Feature::FastIo,
             settles: false,
             words: WORDS,
-            data: Data {
+            data: &[Data {
                 at: COUNT,
                 words: 1,
-            },
+            }],
             code_at: CODE,
             code,
         }
@@ -292,6 +296,19 @@ mod tests {
             0x0220_0008, // jr    s1
             0xad00_2068, // sw    zero,0x2068(t0)
         ];
+        // As above, with a section in the section that ends before the call.
+        const NESTED: &[u32] = &[
+            0x03e0_8821, // move  s1,ra
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x2409_0001, // li    t1,1
+            0xad09_2068, // sw    t1,0x2068(t0)
+            0xad09_2068, // sw    t1,0x2068(t0)
+            0x0c00_0c00, // jal   0x3000
+            0xad00_2068, // sw    zero,0x2068(t0)
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x0220_0008, // jr    s1
+            0xad00_2068, // sw    zero,0x2068(t0)
+        ];
         const PLAIN: &[u32] = &[
             0x03e0_8821, // move  s1,ra
             0x0c00_0c00, // jal   0x3000
@@ -316,10 +333,11 @@ mod tests {
                 system.step().unwrap();
             }
             assert_eq!(system.cpu.reg(10), 0);
-            assert!(!system.bus.free_section);
+            assert!(system.bus.patch_run.sections == 0);
             system.cpu.cycles() - before
         };
         assert_eq!(cost(const { &[patch(SECTION)] }), 0);
+        assert_eq!(cost(const { &[patch(NESTED)] }), 0);
         assert!(cost(const { &[patch(PLAIN)] }) > 128);
     }
 
@@ -386,7 +404,7 @@ mod tests {
         const GAME: &[Patch] = &[patch(COUNTER)];
         let mut on = game(GAME, true);
         on.run_frame(0).unwrap();
-        let mut state = vec![0; System::STATE_BYTES];
+        let mut state = vec![0; on.state_bytes()];
         on.serialize(&mut state).unwrap();
 
         let mut other = game(GAME, true);
@@ -411,6 +429,41 @@ mod tests {
     }
 
     #[test]
+    fn states_have_room_for_all_that_the_patches_of_a_game_keep() {
+        const LARGE: &[Patch] = &[Patch {
+            data: &[Data {
+                at: 0x8081_0000,
+                words: 0x2_0000,
+            }],
+            ..patch(RETURN)
+        }];
+        const ELSEWHERE: &[Patch] = &[Patch {
+            data: &[Data {
+                at: 0x8081_0004,
+                words: 0x2_0000,
+            }],
+            ..patch(RETURN)
+        }];
+        let last = 0x0088_fffc;
+        let mut system = game(LARGE, true);
+        assert!(system.state_bytes() > System::STATE_BYTES + 0x8_0000);
+        assert_eq!(system.state_bytes(), game(LARGE, false).state_bytes());
+        system.bus.devices.memory.write(last, 4, 42);
+        let mut state = vec![0; system.state_bytes()];
+        system.serialize(&mut state).unwrap();
+        system.reset();
+        assert_eq!(system.bus.devices.memory.read(last, 4), 0);
+        system.unserialize(&state).unwrap();
+        assert_eq!(system.bus.devices.memory.read(last, 4), 42);
+        // Of the same size, but not for the same patches.
+        let mut other = game(ELSEWHERE, true);
+        assert_eq!(other.state_bytes(), state.len());
+        assert!(other.unserialize(&state).is_err());
+        assert_eq!(other.bus.devices.memory.read(last, 4), 0);
+        assert_eq!(game(&[], true).state_bytes(), System::STATE_BYTES);
+    }
+
+    #[test]
     fn a_patch_waits_for_the_game_to_finish_loading() {
         const GAME: &[Patch] = &[Patch {
             settles: true,
@@ -431,7 +484,7 @@ mod tests {
         system.bus.devices.memory.write(0x100c, 4, 0x8c05_0208);
         assert!(!look(&mut system));
         // A state from here goes on with the patch at the same moment.
-        let mut state = vec![0; System::STATE_BYTES];
+        let mut state = vec![0; system.state_bytes()];
         system.serialize(&mut state).unwrap();
         assert!(look(&mut system));
         let mut other = game(GAME, true);
@@ -447,7 +500,7 @@ mod tests {
         while on.cpu.pc() != CODE {
             on.step().unwrap();
         }
-        let mut state = vec![0; System::STATE_BYTES];
+        let mut state = vec![0; on.state_bytes()];
         on.serialize(&mut state).unwrap();
         let mut off = game(GAME, false);
         off.unserialize(&state).unwrap();

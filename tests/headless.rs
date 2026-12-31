@@ -78,7 +78,8 @@ fn bios_boot_delivers_console_outputs_and_preserves_restored_card() -> Result<()
         Some(0x3f9c_09c1)
     );
     assert_eq!((av.frames_per_second, av.sample_rate_hz), (59.94, 44100.0));
-    assert_eq!(session.state_bytes(), System::STATE_BYTES);
+    // The game may have patches, which keep some more.
+    assert!(session.state_bytes() >= System::STATE_BYTES);
     assert_eq!(session.system_ram().len(), 2 * 1024 * 1024);
     let mut host = TestHost::recording(session);
     let mut card = host.save_ram()?;
