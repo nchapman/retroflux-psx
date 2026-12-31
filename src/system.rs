@@ -17,7 +17,7 @@ use crate::gpu::{Geometry, Settings};
 #[cfg(test)]
 use crate::media::ChdDisc;
 use crate::media::DiscImage;
-use crate::patch::{DISC_PORT, Patches};
+use crate::patch::{Patches, port};
 use crate::precision::{Move, Tag, Tracker};
 use crate::spu::CYCLES_PER_SAMPLE;
 use crate::timers::Timers;
@@ -26,6 +26,7 @@ use retroflux_recompiler::CodeMap;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::io;
+use std::ops::Range;
 
 /// The longest that loose timing goes on beside the picture decoder.
 const DECODER_WINDOW: u32 = 2048;
@@ -60,6 +61,10 @@ struct SystemBus {
     drive_first: bool,
     /// Whether patches may have sectors without waiting for the drive.
     fast_io: bool,
+    /// While a patch runs: whether code of the game is part of it.
+    free_section: bool,
+    /// While a patch runs: where in RAM it had something put.
+    written: Vec<Range<u32>>,
 }
 
 impl System {
@@ -91,6 +96,8 @@ impl System {
                 dma_elapsed: 0,
                 drive_first: false,
                 fast_io: false,
+                free_section: false,
+                written: Vec::new(),
                 discs: Vec::new(),
                 selected: 0,
                 open_empty: false,
@@ -753,6 +760,15 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
 
     fn hold_clock(&mut self, cycle: Option<u64>) {
         self.held = cycle;
+        self.bus.free_section = false;
+    }
+
+    fn in_free_section(&self) -> bool {
+        self.bus.free_section
+    }
+
+    fn take_written(&mut self) -> Option<Range<u32>> {
+        self.bus.written.pop()
     }
 
     fn project_vertex(&mut self, tag: Tag) {
@@ -779,6 +795,12 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
 
     #[inline(never)]
     fn read_device(&mut self, cycle: u64, address: u32, width: u32) -> u32 {
+        // Beetle PSX dma.c, DMA_ReadFree. A patch has channels of its own for
+        // the GPU and its lists, which none of ours use. So they are idle, and
+        // what the game sends to the GPU does not show.
+        if self.held.is_some() && matches!(address & !15, 0x1f80_10a0 | 0x1f80_10e0) {
+            return 0;
+        }
         let cycle = self.held.unwrap_or(cycle);
         // A scheduled window excludes DMA transfers, GPU command issue and
         // scan edges in its interior. Only defer clocks for passive reads
@@ -950,7 +972,7 @@ impl SystemBus {
             0x1f80_1810..=0x1f80_1817 => self.devices.gpu.read(address),
             0x1f80_1820..=0x1f80_1827 => self.devices.mdec.read(address),
             0x1f80_1c00..=0x1f80_1fff => self.devices.read_spu(address, width),
-            DISC_PORT => self.lends_disc().into(),
+            port::FREE | port::DISC | port::SPU | port::UNPACK => self.read_port(address),
             _ => return self.devices.memory.read(address, width),
         };
         self.sample_lines();
@@ -973,7 +995,7 @@ impl SystemBus {
             0x1f80_1810..=0x1f80_1817 => self.devices.gpu.write(address, value),
             0x1f80_1820..=0x1f80_1827 => self.devices.mdec.write(address, value),
             0x1f80_1c00..=0x1f80_1fff => self.devices.write_spu(address, width, value),
-            DISC_PORT => self.read_disc_at_once(value),
+            port::FREE | port::DISC | port::SPU | port::UNPACK => self.write_port(address, value),
             _ => return self.devices.memory.write(address, width, value),
         }
         self.sample_lines();

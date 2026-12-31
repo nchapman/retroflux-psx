@@ -5,7 +5,9 @@ use super::{System, SystemBus};
 use crate::cd::Tray;
 use crate::dma::DmaBus;
 use crate::media::DATA_BYTES;
-use crate::patch::{DiscRead, Feature};
+use crate::patch::unpack::{FORMATS, unpack};
+use crate::patch::{Feature, port};
+use std::ops::Range;
 
 impl System {
     /// Before power-on, choose what patches of the inserted game may do.
@@ -36,33 +38,113 @@ impl SystemBus {
             && usize::from(self.selected) < self.discs.len()
     }
 
-    // Beetle PSX libretro.c, PatchManagerImageRead. The patch leaves a request
-    // that fails to the drive, which reports what is wrong with the disc.
-    pub(super) fn read_disc_at_once(&mut self, address: u32) {
-        if self.devices.memory.has_patches() {
-            let request = DiscRead::fetch(&self.devices.memory, address);
-            let done = self.lends_disc() && self.copy_sectors(&request).is_some();
-            request.answer(&mut self.devices.memory, done);
+    pub(super) fn read_port(&self, address: u32) -> u32 {
+        match address {
+            port::DISC | port::SPU => self.lends_disc().into(),
+            port::UNPACK if self.lends_disc() => FORMATS,
+            _ => 0,
         }
     }
 
-    fn copy_sectors(&mut self, request: &DiscRead) -> Option<()> {
+    pub(super) fn write_port(&mut self, address: u32, value: u32) {
+        if !self.devices.memory.has_patches() {
+            return;
+        }
+        if address == port::FREE {
+            self.free_section = value != 0;
+            return;
+        }
+        let at = value & 0x1fff_fffc;
+        if address == port::UNPACK {
+            let done = self.unpack(self.request(at)).unwrap_or_default();
+            self.devices.memory.write(at + 20, 4, done.0);
+            self.devices.memory.write(at + 24, 4, done.1);
+            return;
+        }
+        let done = self.lends_disc()
+            && match address {
+                port::DISC => self.copy_sectors(self.request(at)),
+                port::SPU => self.copy_samples(self.request(at)),
+                _ => None,
+            }
+            .is_some();
+        self.devices.memory.write(at + 12, 4, done.into());
+    }
+
+    fn request<const WORDS: usize>(&self, at: u32) -> [u32; WORDS] {
+        std::array::from_fn(|n| self.devices.memory.read(at + 4 * n as u32, 4))
+    }
+
+    /// Where in RAM so many bytes are, if all of them are.
+    fn stretch(&self, from: u32, bytes: u32) -> Option<Range<u32>> {
         let ram = self.devices.memory.ram().len() as u32;
-        let start = request.to % ram;
-        let end = start.checked_add(request.bytes)?;
-        if request.bytes == 0 || end > ram {
+        let start = from % ram;
+        let end = start.checked_add(bytes)?;
+        (bytes != 0 && end <= ram).then_some(start..end)
+    }
+
+    // Beetle PSX libretro.c, PatchManagerImageRead. The patch leaves a request
+    // that fails to the drive, which reports what is wrong with the disc.
+    fn copy_sectors(&mut self, [first, bytes, to]: [u32; 3]) -> Option<()> {
+        let to = self.stretch(to & !3, bytes)?;
+        let end = to.end;
+        for (lba, to) in (first..).zip(to.step_by(DATA_BYTES)) {
+            let data = self.sector(lba)?;
+            self.store(to, &data[..data.len().min((end - to) as usize)]);
+        }
+        Some(())
+    }
+
+    fn sector(&mut self, lba: u32) -> Option<[u8; DATA_BYTES]> {
+        let disc = self.discs.get_mut(usize::from(self.selected))?;
+        disc.file_data(lba)
+    }
+
+    /// Put bytes in RAM, at a whole word's address.
+    fn store(&mut self, to: u32, bytes: &[u8]) {
+        self.written.push(to..to + bytes.len() as u32);
+        for (at, bytes) in (to..).step_by(4).zip(bytes.chunks(4)) {
+            let mut word = self.devices.ram_read(at).to_le_bytes();
+            word[..bytes.len()].copy_from_slice(bytes);
+            self.devices.ram_write(at, u32::from_le_bytes(word));
+        }
+    }
+
+    // Beetle PSX libretro.c, PatchManagerUnpack. All of it or nothing.
+    fn unpack(&mut self, [format, from, bytes, to, room]: [u32; 5]) -> Option<(u32, u32)> {
+        const ON_DISC: u32 = 1 << 31;
+        if !self.lends_disc() || to % 4 != 0 || bytes > 0x80_0000 {
             return None;
         }
-        let disc = self.discs.get_mut(usize::from(self.selected))?;
-        let sectors = (start..end).step_by(DATA_BYTES);
-        for (lba, to) in (request.lba..).zip(sectors) {
-            let data = disc.file_data(lba)?;
-            let wanted = data.len().min((end - to) as usize);
-            for (at, bytes) in (to..).step_by(4).zip(data[..wanted].chunks(4)) {
-                let mut word = self.devices.ram_read(at).to_le_bytes();
-                word[..bytes.len()].copy_from_slice(bytes);
-                self.devices.ram_write(at, u32::from_le_bytes(word));
+        let to = self.stretch(to, room)?;
+        let mut packed = Vec::new();
+        if format & ON_DISC != 0 {
+            for lba in (from..).take((bytes as usize).div_ceil(DATA_BYTES)) {
+                packed.extend(self.sector(lba)?);
             }
+            packed.truncate(bytes as usize);
+        } else {
+            let from = self.stretch(from, bytes)?;
+            packed.extend(&self.devices.memory.ram()[from.start as usize..from.end as usize]);
+        }
+        let unpacked = unpack(format & !ON_DISC, &packed, room as usize)?;
+        self.store(to.start, &unpacked.bytes);
+        Some((unpacked.bytes.len() as u32, unpacked.used as u32))
+    }
+
+    // Beetle PSX libretro.c, PatchManagerSpuWrite. What DMA would leave there,
+    // with the interrupt for its address.
+    fn copy_samples(&mut self, [transfer, from, bytes]: [u32; 3]) -> Option<()> {
+        const TRANSFER: u32 = 0x1f80_1da6;
+        const DATA: u32 = 0x1f80_1da8;
+        if from % 2 != 0 || bytes > 0x8_0000 {
+            return None;
+        }
+        let from = self.stretch(from, bytes.next_multiple_of(2))?;
+        self.devices.spu.write(TRANSFER, transfer as u16);
+        for at in from.step_by(2) {
+            let sample = self.devices.memory.read(at, 2);
+            self.devices.spu.write(DATA, sample as u16);
         }
         Some(())
     }
@@ -74,7 +156,7 @@ mod tests {
     use super::*;
     use crate::bus::Memory;
     use crate::media::SECTOR_BYTES;
-    use crate::patch::{DISC_PORT, Data, Patch, Patches, Word};
+    use crate::patch::{Data, Patch, Patches, Word};
 
     const CODE: u32 = 0x8080_0020;
     const COUNT: u32 = 0x8080_0000;
@@ -102,6 +184,7 @@ mod tests {
     const fn patch(code: &'static [u32]) -> Patch {
         Patch {
             feature: Feature::FastIo,
+            settles: false,
             words: WORDS,
             data: Data {
                 at: COUNT,
@@ -172,6 +255,132 @@ mod tests {
         }
     }
 
+    // Unpacking a file of Wipeout takes three million instructions.
+    #[test]
+    fn long_work_is_free_too() {
+        const LONG: &[u32] = &[
+            0x3c0a_0018, // lui   t2,0x18
+            0x254a_ffff, // addiu t2,t2,-1
+            0x1540_fffe, // bnez  t2,-2
+            0,
+            0x03e0_0008, // jr    ra
+            0,
+        ];
+        let mut system = game(const { &[patch(LONG)] }, true);
+        system
+            .patches
+            .sync(&mut system.bus.devices.memory, &mut system.cpu);
+        while system.cpu.pc() != CODE {
+            system.step().unwrap();
+        }
+        let before = system.cpu.cycles();
+        system.step().unwrap();
+        assert_eq!(system.cpu.pc(), 0x8000_1010);
+        assert_eq!(system.cpu.cycles(), before);
+    }
+
+    #[test]
+    fn code_of_the_game_is_free_in_a_section() {
+        // Both call a routine of the game that takes a while.
+        const SECTION: &[u32] = &[
+            0x03e0_8821, // move  s1,ra
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x2409_0001, // li    t1,1
+            0x0c00_0c00, // jal   0x3000
+            0xad09_2068, // sw    t1,0x2068(t0)
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x0220_0008, // jr    s1
+            0xad00_2068, // sw    zero,0x2068(t0)
+        ];
+        const PLAIN: &[u32] = &[
+            0x03e0_8821, // move  s1,ra
+            0x0c00_0c00, // jal   0x3000
+            0,
+            0x0220_0008, // jr    s1
+            0,
+        ];
+        let cost = |patches| {
+            let mut system = game(patches, true);
+            let work = [0x240a_0040, 0x254a_ffff, 0x1540_fffe, 0, RETURN[0], 0];
+            for (at, word) in (0x3000..).step_by(4).zip(work) {
+                system.bus.devices.memory.write(at, 4, word);
+            }
+            system
+                .patches
+                .sync(&mut system.bus.devices.memory, &mut system.cpu);
+            while system.cpu.pc() != CODE {
+                system.step().unwrap();
+            }
+            let before = system.cpu.cycles();
+            while system.cpu.pc() != 0x8000_1010 {
+                system.step().unwrap();
+            }
+            assert_eq!(system.cpu.reg(10), 0);
+            assert!(!system.bus.free_section);
+            system.cpu.cycles() - before
+        };
+        assert_eq!(cost(const { &[patch(SECTION)] }), 0);
+        assert!(cost(const { &[patch(PLAIN)] }) > 128);
+    }
+
+    #[test]
+    fn the_game_goes_on_with_code_that_a_patch_brought() {
+        // Has the machine read a sector over the code that called it.
+        const LOADER: &[u32] = &[
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x2409_0300, // li    t1,0x300
+            0x03e0_0008, // jr    ra
+            0xad09_2078, // sw    t1,0x2078(t0)
+        ];
+        let mut sectors = numbered(2);
+        for word in sectors[1][24..24 + DATA_BYTES].as_chunks_mut().0 {
+            *word = 0x2611_0007_u32.to_le_bytes(); // addiu s1,s0,7
+        }
+        let mut system = game(const { &[patch(LOADER)] }, true);
+        system.bus.discs = discs::with_sectors([sectors]).bus.discs;
+        system.bus.devices.cd = discs::with_sectors([numbered(2)]).bus.devices.cd;
+        assert!(system.bus.lends_disc());
+        for (at, word) in (0x300..).step_by(4).zip([1, 2048, 0x8000_1000]) {
+            system.bus.write(at, 4, word);
+        }
+        // Once around without the patch, so that the cache has the old code.
+        for pc in [0x8000_1018, 0x8000_1000] {
+            while system.cpu.pc() != pc {
+                system.step().unwrap();
+            }
+        }
+        system
+            .patches
+            .sync(&mut system.bus.devices.memory, &mut system.cpu);
+        while system.cpu.pc() != 0x8000_1018 {
+            system.step().unwrap();
+        }
+        assert_eq!(system.bus.read(0x30c, 4), 1);
+        assert_eq!(system.cpu.reg(17), system.cpu.reg(16) + 7);
+    }
+
+    #[test]
+    fn patches_do_not_see_what_the_game_sends_to_the_gpu() {
+        const LOOK: &[u32] = &[
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x8d09_10a8, // lw    t1,0x10a8(t0)
+            0x8d0a_10b8, // lw    t2,0x10b8(t0)
+            0x03e0_0008, // jr    ra
+            0,
+        ];
+        let mut system = game(const { &[patch(LOOK)] }, true);
+        system.bus.write(0x1f80_10a8, 4, 0x0000_0401);
+        system.bus.write(0x1f80_10b8, 4, 0x0000_0200);
+        assert_ne!(system.bus.read(0x1f80_10a8, 4), 0);
+        system
+            .patches
+            .sync(&mut system.bus.devices.memory, &mut system.cpu);
+        while system.cpu.pc() != 0x8000_1010 {
+            system.step().unwrap();
+        }
+        assert_eq!((system.cpu.reg(9), system.cpu.reg(10)), (0, 0x200));
+    }
+
     #[test]
     fn states_move_between_settings_and_keep_what_a_patch_knows() {
         const GAME: &[Patch] = &[patch(COUNTER)];
@@ -199,6 +408,35 @@ mod tests {
         on.run_frame(0).unwrap();
         // It starts afresh.
         assert!((1..before).contains(&(result(&on) / 2)), "{}", result(&on));
+    }
+
+    #[test]
+    fn a_patch_waits_for_the_game_to_finish_loading() {
+        const GAME: &[Patch] = &[Patch {
+            settles: true,
+            words: &[
+                Word::call(CALL, 0x8000_2000, CODE),
+                Word::new(0x1010, 0x00a5_3021, 0x00a5_3021 | 1 << 6),
+            ],
+            ..patch(RETURN)
+        }];
+        let look = |system: &mut System| {
+            let memory = &mut system.bus.devices.memory;
+            system.patches.sync(memory, &mut system.cpu);
+            memory.read(CALL, 4) != 0x0c00_0800
+        };
+        let mut system = game(GAME, true);
+        assert!(!look(&mut system));
+        // One word in between is new, although it is none that the patch has.
+        system.bus.devices.memory.write(0x100c, 4, 0x8c05_0208);
+        assert!(!look(&mut system));
+        // A state from here goes on with the patch at the same moment.
+        let mut state = vec![0; System::STATE_BYTES];
+        system.serialize(&mut state).unwrap();
+        assert!(look(&mut system));
+        let mut other = game(GAME, true);
+        other.unserialize(&state).unwrap();
+        assert!(look(&mut other));
     }
 
     #[test]
@@ -233,7 +471,7 @@ mod tests {
             system.bus.write(at, 4, word);
         }
         system.bus.write(0x30c, 4, 7);
-        system.bus.write(DISC_PORT, 4, 0x8000_0300);
+        system.bus.write(port::DISC, 4, 0x8000_0300);
         system.bus.read(0x30c, 4) == 1
     }
 
@@ -242,7 +480,7 @@ mod tests {
         let mut system = discs::with_sectors([numbered(4)]);
         system.patches = Patches::new(const { &[patch(RETURN)] }, vec![Feature::FastIo]);
         system.mount_patches();
-        assert_eq!(system.bus.read(DISC_PORT, 4), 1);
+        assert_eq!(system.bus.read(port::DISC, 4), 1);
         system.bus.write(0x1800, 4, 0x5555_5555);
         system.bus.write(0x1804, 4, 0x5555_5555);
         // One sector, and part of the next.
@@ -258,8 +496,74 @@ mod tests {
             assert!(!read(&mut system, refused), "{refused:x?}");
         }
         system.change_disc(None).unwrap();
-        assert_eq!(system.bus.read(DISC_PORT, 4), 0);
+        assert_eq!(system.bus.read(port::DISC, 4), 0);
         assert!(!read(&mut system, [2, 2048, 0x8000_1000]));
+    }
+
+    #[test]
+    fn patches_send_samples_at_once() {
+        let mut system = discs::with_sectors([numbered(1)]);
+        system.patches = Patches::new(const { &[patch(RETURN)] }, vec![Feature::FastIo]);
+        system.mount_patches();
+        system.bus.write(0x1000, 4, 0x2222_1111);
+        system.bus.write(0x1004, 4, 0x4444_3333);
+        let mut send = |request: [u32; 3]| {
+            for (at, word) in (0x300..).step_by(4).zip(request) {
+                system.bus.write(at, 4, word);
+            }
+            system.bus.write(port::SPU, 4, 0x8000_0300);
+            system.bus.read(0x30c, 4) == 1
+        };
+        // An odd byte brings its whole halfword.
+        assert!(send([0x200, 0x8000_1002, 5]));
+        for refused in [
+            [0x200, 0x8000_1001, 4],        // from an odd address
+            [0x200, 0x8000_1000, 0],        // nothing
+            [0x200, 0x8000_1000, 0x8_0002], // more than there is room for
+            [0x200, 0x801f_fffe, 4],        // past the end of RAM
+            [0x200, 0x8000_1000, u32::MAX],
+        ] {
+            assert!(!send(refused), "{refused:x?}");
+        }
+        system.bus.write(0x1f80_1da6, 2, 0x200);
+        let sent = [0; 3].map(|_: u32| system.bus.read(0x1f80_1da8, 2));
+        assert_eq!(sent, [0x2222, 0x3333, 0x4444]);
+    }
+
+    #[test]
+    fn patches_have_files_unpacked() {
+        // LZSS: a byte, and three of it from there on.
+        let packed = [4, 0, 0, 0, 1, 5, 0xee, 0xf0];
+        let mut sectors = numbered(2);
+        sectors[1][24..32].copy_from_slice(&packed);
+        let mut system = discs::with_sectors([sectors]);
+        system.patches = Patches::new(const { &[patch(RETURN)] }, vec![Feature::FastIo]);
+        system.mount_patches();
+        assert_eq!(system.bus.read(port::UNPACK, 4), 0b110);
+        for (at, half) in (0x2000..).step_by(2).zip(packed.as_chunks().0) {
+            system.bus.write(at, 2, u16::from_le_bytes(*half).into());
+        }
+        let mut unpack = |request: [u32; 5]| {
+            for (at, word) in (0x300..).step_by(4).zip(request) {
+                system.bus.write(at, 4, word);
+            }
+            system.bus.write(0x1000, 4, 0);
+            system.bus.write(port::UNPACK, 4, 0x8000_0300);
+            [0x314, 0x318, 0x1000].map(|at| system.bus.read(at, 4))
+        };
+        let done = [4, 8, 0x0505_0505];
+        assert_eq!(unpack([1, 0x8000_2000, 64, 0x8000_1000, 4]), done);
+        assert_eq!(unpack([1 << 31 | 1, 1, 64, 0x8000_1000, 4]), done);
+        for refused in [
+            [1, 0x8000_2000, 64, 0x8000_1000, 3],   // no room
+            [1, 0x8000_2000, 7, 0x8000_1000, 4],    // cut short
+            [3, 0x8000_2000, 64, 0x8000_1000, 4],   // no such format
+            [1 << 31 | 1, 1, 4096, 0x8000_1000, 4], // past the end of the disc
+            [1, 0x8000_2000, u32::MAX, 0x8000_1000, 4],
+            [1, 0x8000_2000, 64, 0x801f_fffc, 8],
+        ] {
+            assert_eq!(unpack(refused), [0; 3], "{refused:x?}");
+        }
     }
 
     #[test]
@@ -271,7 +575,7 @@ mod tests {
                 system.patches = Patches::new(const { &[patch(RETURN)] }, features);
                 system.mount_patches();
             }
-            assert_eq!(system.bus.read(DISC_PORT, 4), 0);
+            assert_eq!(system.bus.read(port::DISC, 4), 0);
             assert!(!read(&mut system, [2, 2048, 0x8000_1000]));
             assert_eq!(system.ram()[0x1000], 0);
         }

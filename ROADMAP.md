@@ -61,9 +61,8 @@ change the reference pins to make an enhancement pass.
 
 Port these from Beetle PSX's Patch Manager. [How they work](PLAN.md#game-patches).
 
-- [x] Fast loading in Ridge Racer.
-- [ ] Fast loading in Ridge Racer Revolution, Wipeout, Final Fantasy VII and
-  Burning Road.
+- [x] Fast loading in Ridge Racer, Ridge Racer Revolution, Wipeout, Final
+  Fantasy VII and Burning Road.
 - [ ] Widescreen and longer drawing distances.
 - [ ] Higher frame rates.
 
@@ -74,7 +73,7 @@ Port these from Beetle PSX's Patch Manager. [How they work](PLAN.md#game-patches
 **Port Beetle PSX into Rust. This is not a clean-room project.** Read the
 [pinned upstream source](suites/gameplay/README.md) for device behavior,
 timing and quirks. Follow [the port policy](AGENTS.md) for provenance and
-licensing. Use the [60 frozen gameplay routes](suites/gameplay/README.md#frozen-coverage)
+licensing. Use the [64 frozen gameplay routes](suites/gameplay/README.md#frozen-coverage)
 to find the first divergence and probe specific uncertainties. No
 recorded-state shortcuts, and nothing specific to a game except the
 [patches](PLAN.md#game-patches) that Beetle applies too.
@@ -83,7 +82,7 @@ recorded-state shortcuts, and nothing specific to a game except the
 
 NTSC-U, full pinned US BIOS boot, interpreter, stock clocks and disc speed,
 1× software rendering, no enhancements or fast boot. Fast loading on, as in
-Beetle, which only affects Ridge Racer. Digital P1 only, P2
+Beetle, which only affects games that have a patch for it. Digital P1 only, P2
 disconnected, one clean card in slot 1. Analog controllers, multitaps, other
 regions and disc swaps are outside this gate. No prior saves or states at startup.
 
@@ -105,7 +104,7 @@ regions and disc swaps are outside this gate. No prior saves or states at startu
   These are observations, not values to hardcode; compare exact AV metadata,
   not rounded numbers. Verify slot presence independently over serial I/O.
 - **Exact gameplay.** Match `video,audio,av` on `shared-psx` and
-  `video,audio,av,system,save` on `ntsc` and `ntsc-wipeout` from load through
+  `video,audio,av,system,save` on all other acceptance suites from load through
   every step, including BIOS, display transitions, disc handoff and playback.
   Reference VRAM was unavailable at load; test candidate GPU readback and
   rendering independently. Crash's jump at 4,200 and respawn at 4,680 locate

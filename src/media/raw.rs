@@ -73,7 +73,7 @@ impl DiscImage {
         content
             .file
             .read_exact(&mut header)
-            .map_err(|_| invalid("truncated disc; select a CHD v5, CUE or raw Mode 2 BIN"))?;
+            .map_err(|_| invalid("truncated disc; select a CHD v4 or v5, CUE or raw Mode 2 BIN"))?;
         if &header[..8] == b"MComprHD" {
             return ChdDisc::from_content(content).map(Self::from);
         }
@@ -90,13 +90,15 @@ impl DiscImage {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
             {
                 return Err(invalid(
-                    "expected CHD v5 or a raw MODE2/2352 BIN with sector sync; select the local .cue for audio or multi-track images",
+                    "expected CHD v4 or v5 or a raw MODE2/2352 BIN with sector sync; select the local .cue for audio or multi-track images",
                 ));
             }
             cue::mount(sheet, Some(content.size)).map(Self::raw)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        Err(invalid("expected CHD v5 or a single raw MODE2/2352 BIN"))
+        Err(invalid(
+            "expected CHD v4 or v5 or a single raw MODE2/2352 BIN",
+        ))
     }
 
     fn raw(raw: Raw) -> Self {

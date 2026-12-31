@@ -9,7 +9,7 @@ use crate::bus::{PATCH_BASE, PATCH_BYTES};
 
 /// A patch that runs for longer than this waits for something, which cannot
 /// happen while the clock stands still. So it then pays for its time.
-const LIMIT: u64 = 1 << 20;
+const LIMIT: u64 = 1 << 24;
 
 fn is_patch(pc: u32) -> bool {
     physical(pc).wrapping_sub(PATCH_BASE) < PATCH_BYTES as u32
@@ -30,12 +30,19 @@ impl Cpu {
         let (gte_done, muldiv_done) = (self.gte_done, self.muldiv_done);
         bus.hold_clock(Some(now));
         let mut left = LIMIT;
-        while is_patch(self.pc) && self.pc & 3 == 0 && left != 0 {
+        while (is_patch(self.pc) || bus.in_free_section()) && self.pc & 3 == 0 && left != 0 {
             let word = bus.read(physical(self.pc), 4);
             let result = self.execute(bus, word);
             self.retire(word, result);
             self.cycles = now;
             left -= 1;
+        }
+        // It can be code, of which the cache may have what was there before.
+        while let Some(written) = bus.take_written() {
+            for address in written.step_by(4) {
+                let word = bus.read(address, 4);
+                self.refresh_cached(address, word);
+            }
         }
         bus.hold_clock(None);
         if left == 0 {

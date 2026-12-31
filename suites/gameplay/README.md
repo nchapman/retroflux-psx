@@ -44,8 +44,8 @@ CD speed alone does not turn off Fast I/O.
 
 ## Shared gameplay acceptance
 
-`mise run verify` requires 60 gameplay routes: the 20 above plus 40 in
-`shared-psx`. The original suites retain their RAM comparisons and save gates.
+`mise run verify` requires 64 gameplay routes: the 20 above, 40 in
+`shared-psx` and 4 for [fast loading](#fast-loading). The original suites retain their RAM comparisons and save gates.
 The shared routes compare video, audio and AV metadata from power-on.
 They are not neutral boot tests. Keep the explicit digital P1 and disconnected P2 layout on both cores.
 
@@ -60,6 +60,21 @@ mise run lab -- --local retroflux.local.toml suite run --suite shared-psx --case
 Use `--fast` instead of `--case crash-bandicoot` for the fast subset. Neither
 replaces full verification. Lab exits 0 for a match, 1 for differences and
 2 for blocked or invalid runs; the highest status wins across suites.
+
+### Fast loading
+
+Four suites replay a game with its fast loading patch on in both cores. They
+compare `video,audio,av,system,save` from power-on, 32,832 frames in all. Beetle
+names its patch switches after the disc, so each game needs its own plan.
+
+| Suite | Frames | Reaches |
+| --- | --- | --- |
+| `fast-io-ridge-racer-revolution` | 3,744 | A race |
+| `fast-io-wipeout` | 9,984 | A race |
+| `fast-io-burning-road` | 3,744 | A race |
+| `fast-io-final-fantasy-vii` | 15,360 | The end of the first battle |
+
+The fifth game with this patch, Ridge Racer, is in `shared-psx`.
 
 ### Restore shared-psx on a new checkout
 
@@ -227,8 +242,8 @@ to install and pin the reviewed inputs.
 ## Verify
 
 Check `mise run lab -- suite list` and `mise run doctor:public` without
-private assets. Acceptance requires `ntsc`, `ntsc-wipeout` and `shared-psx`,
-not just the pilot. The `dualshock` suite is a separate compatibility check.
+private assets. Acceptance requires `ntsc`, `ntsc-wipeout`, `shared-psx` and
+the four `fast-io-*` suites, not just the pilot. The `dualshock` suite is a separate compatibility check.
 
 For each suite, obtain the matching private bundle from the recording owner:
 

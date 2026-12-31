@@ -21,6 +21,17 @@ player = "model"
 # Only the interpreter has the timing of the reference.
 candidate_options = ["retroflux_psx_cpu=interpreter"]
 
+# The same without patches of games, for plans that turn off those of the
+# reference.
+[modes.ntsc-unpatched]
+content = "PlayStation"
+presets = "suites/gameplay/presets/ntsc.json"
+player = "model"
+candidate_options = [
+    "retroflux_psx_cpu=interpreter",
+    "retroflux_psx_fast_io=disabled",
+]
+
 [modes.dualshock]
 content = "PlayStation"
 player = "model"
@@ -48,7 +59,7 @@ saves = { minimum_routes = 17 }
 
 # Beetle registers the stock patch switches only when this disc is loaded.
 [suites.ntsc-wipeout]
-mode = "ntsc"
+mode = "ntsc-unpatched"
 group = "acceptance"
 plan = "suites/gameplay/acceptance/ntsc-wipeout.json"
 pins = "suites/gameplay/acceptance/ntsc-wipeout.sha256"
@@ -61,3 +72,33 @@ group = "acceptance"
 plan = "suites/gameplay/acceptance/shared-psx.json"
 workspace = "gameplay/shared-psx"
 pins = "suites/gameplay/acceptance/shared-psx.sha256"
+
+# Fast loading, which each of these has a patch for. Beetle names the switches of
+# its patches after the disc, so each game needs a plan of its own.
+[suites.fast-io-ridge-racer-revolution]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/fast-io-ridge-racer-revolution.json"
+pins = "suites/gameplay/acceptance/fast-io-ridge-racer-revolution.sha256"
+workspace = "gameplay/fast-io-ridge-racer-revolution"
+
+[suites.fast-io-wipeout]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/fast-io-wipeout.json"
+pins = "suites/gameplay/acceptance/fast-io-wipeout.sha256"
+workspace = "gameplay/fast-io-wipeout"
+
+[suites.fast-io-burning-road]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/fast-io-burning-road.json"
+pins = "suites/gameplay/acceptance/fast-io-burning-road.sha256"
+workspace = "gameplay/fast-io-burning-road"
+
+[suites.fast-io-final-fantasy-vii]
+mode = "ntsc"
+group = "acceptance"
+plan = "suites/gameplay/acceptance/fast-io-final-fantasy-vii.json"
+pins = "suites/gameplay/acceptance/fast-io-final-fantasy-vii.sha256"
+workspace = "gameplay/fast-io-final-fantasy-vii"

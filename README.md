@@ -12,7 +12,7 @@ A Sony PlayStation emulator for Retroflux and libretro, ported from Beetle PSX t
 2. Put your US BIOS `scph5501.bin` directly in the frontend's **System**
    directory. The core checks the exact name, size (512 KiB) and BLAKE3 digest.
 3. Choose **Load Core** and select the PSX library, then **Load Content** and open
-   your single-disc NTSC-U game. Prefer a self-contained CHD v5 (raw Mode 2
+   your single-disc NTSC-U game. Prefer a self-contained CHD v4 or v5 (raw Mode 2
    and audio tracks). You can also open a raw single-track MODE2/2352 `.bin`
    or, on macOS and Linux, a [`.cue` with sibling BINs](#playtesting-and-diagnosing-load-failures).
 
@@ -64,9 +64,17 @@ draws the next one. [How it works](PLAN.md#enhanced-pictures).
 ## Game patches (playtesting only)
 
 **Fast loading** is on by default and only affects games that have a patch for
-it, from Beetle PSX's Patch Manager. So far that is Ridge Racer (USA). Its files
-come straight from the disc image, and the game that it shows while it loads
-still runs for its usual time unless you press Start. Set
+it, from Beetle PSX's Patch Manager. Files then come straight from the disc
+image. So far, these US games have one:
+
+- Burning Road
+- Final Fantasy VII
+- Ridge Racer. The game that it shows while it loads still runs for its usual
+  time unless you press Start.
+- Ridge Racer Revolution
+- Wipeout
+
+Set
 `retroflux_psx_fast_io` to `disabled` for the drive's own speed.
 [How patches work](PLAN.md#game-patches).
 

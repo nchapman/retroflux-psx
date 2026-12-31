@@ -152,12 +152,18 @@ patch does, not by game.
 - Before each frame, a patch that is on goes in if the game's own words are all
   there, and one that is off comes out. States therefore move between settings.
   They keep the few words that a patch stores, not its code.
+- Some games load code over other code. A patch for such code waits until it is
+  the same before two frames in a row, as in Beetle, since the game may still
+  be copying it.
 - [Patches take no time](src/cpu/patch.rs). The clock and interrupts stand still
   while one runs, in both CPU modes, and the pipeline goes on as if it had not.
 - A patch asks for sectors through [a port](src/system/patches.rs) that no
   console has. If that fails, for example with the tray open, it uses the drive.
+  Other ports fill sound memory, unpack files and have some of the game's own
+  code take no time either.
 
-Beetle has the same patches on in the acceptance suites, so those compare them.
+Beetle has the same patches on in the `shared-psx` and `fast-io-*` acceptance
+suites, so those compare them.
 
 ## Design for branching from day one
 

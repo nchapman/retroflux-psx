@@ -24,6 +24,7 @@ use crate::precision::{Move, Source, Tag};
 use bytemuck::{Pod, Zeroable};
 use cop0::{CAUSE, Exception, SR};
 use memory::Cache;
+use std::ops::Range;
 
 const HI: usize = 32;
 const LO: usize = 33;
@@ -48,6 +49,14 @@ pub trait Bus {
     }
     /// Take every access to be made at this cycle, for code that takes no time.
     fn hold_clock(&mut self, _cycle: Option<u64>) {}
+    /// Whether a patch has code of the game run as part of it.
+    fn in_free_section(&self) -> bool {
+        false
+    }
+    /// The next stretch of RAM that a patch had the machine write.
+    fn take_written(&mut self) -> Option<Range<u32>> {
+        None
+    }
 
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.
     fn synchronize(&mut self, _cycle: u64) {}

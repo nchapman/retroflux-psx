@@ -788,6 +788,7 @@ version = "0.3.0"
 dependencies = [
  "blake3",
  "bytemuck",
+ "miniz_oxide",
  "naga",
  "retroflux-cpu",
  "retroflux-disc",

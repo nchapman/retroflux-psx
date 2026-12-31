@@ -116,7 +116,7 @@ matched Beetle through an in-game disc change. It is not part of stock acceptanc
 
 ## Playtesting and diagnosing load failures
 
-Use a self-contained CHD v5 (up to 1 GiB, 100 minutes) with raw Mode 2
+Use a self-contained CHD v4 or v5 (up to 1 GiB, 100 minutes) with raw Mode 2
 or audio tracks, without recorded subchannels or postgaps. The shared
 `retroflux-disc` reader verifies block checksums and accepts bounded chains
 of hunk references; previous versions accepted only direct references.

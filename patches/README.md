@@ -7,10 +7,17 @@ built from, unchanged from `patch_manager` at the revision in
 
 | Directory | Patch | Words |
 | --- | --- | --- |
+| `burning-road` | Fast loading, `SLUS-00324` | [`burning_road.rs`](../src/patch/burning_road.rs) |
+| `final-fantasy-vii` | Fast loading, `SCUS-94163` to `SCUS-94165` | [`final_fantasy_vii.rs`](../src/patch/final_fantasy_vii.rs) |
 | `ridge-racer` | Fast loading, `SCUS-94300` | [`ridge_racer.rs`](../src/patch/ridge_racer.rs) |
+| `ridge-racer-revolution` | Fast loading, `SLUS-00214` | [`ridge_racer_revolution.rs`](../src/patch/ridge_racer_revolution.rs) |
+| `wipeout` | Fast loading, `SCUS-94301` | [`wipeout.rs`](../src/patch/wipeout.rs) |
 
-To rebuild them, use upstream's [`build.sh`](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/patch_manager/rr/build.sh)
+To rebuild them, use the `build.sh` or `generate.py` beside each source
+[upstream](https://github.com/libretro/beetle-psx-libretro/tree/0e58788ab10521f18a96c5b0a956589044a7c6c1/patch_manager)
 and a `mipsel-linux-gnu` GCC.
 
 To add a patch, describe it in a file in `src/patch` and list its game in
-[`src/patch.rs`](../src/patch.rs). Tests check every patch in that list.
+[`src/patch.rs`](../src/patch.rs). Tests check every patch in that list. Then
+[record the game](../suites/gameplay/README.md#record-with-openrouter) with the
+patch on in Beetle, and compare.

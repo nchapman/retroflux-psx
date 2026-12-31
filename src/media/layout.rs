@@ -12,7 +12,7 @@ pub(super) fn read(
     header: &Header,
     image: &[retroflux_disc::Track],
 ) -> io::Result<(Vec<Track>, u32)> {
-    if header.version != 5
+    if !matches!(header.version, 4 | 5)
         || header.frames > MAX_FRAMES
         || header.hunk_bytes > 64 * FRAME_BYTES as u32
     {
@@ -35,13 +35,14 @@ pub(super) fn read(
         if t.subtype.as_deref() != Some("NONE") {
             return Err(invalid("recorded subchannels not supported"));
         }
+        // Old versions of chdman name subchannels of a gap that is not there.
         let valid_gap = match &t.tag {
             b"CHTR" => t.pgtype.is_none() && t.pgsub.is_none() && t.pregap.frames == 0,
             b"CHT2" => {
                 matches!(
                     t.pgtype.as_deref(),
                     Some("MODE1" | "MODE2_RAW" | "AUDIO" | "VAUDIO" | "VMODE2_RAW" | "VMODE1")
-                ) && t.pgsub.as_deref() == Some("NONE")
+                ) && (t.pgsub.as_deref() == Some("NONE") || t.pregap.stored_frames() == 0)
             }
             _ => false,
         };

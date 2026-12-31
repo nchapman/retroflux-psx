@@ -11,6 +11,7 @@ use super::{Data, Feature, Game, Patch, Word};
 /// would take, or until Start.
 const FAST_IO: Patch = Patch {
     feature: Feature::FastIo,
+    settles: false,
     words: &[
         Word::call(0x8003_2910, 0x8004_a7c8, CODE),      // CdRead
         Word::call(0x8003_292c, 0x8004_a7a8, CODE + 8),  // CdReadSync
@@ -25,7 +26,7 @@ const FAST_IO: Patch = Patch {
 };
 
 pub(super) const USA: Game = Game {
-    serial: "SCUS-94300",
+    serials: &["SCUS-94300"],
     patches: &[FAST_IO],
 };
 

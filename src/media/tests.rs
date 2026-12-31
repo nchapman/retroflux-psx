@@ -95,6 +95,14 @@ fn virtual_pregaps_take_disc_time_but_no_storage() {
     assert_eq!(disc.read_sector(6).unwrap().bytes[1], 8);
 }
 
+// As chdman wrote it into version 4 files, for example.
+#[test]
+fn a_gap_of_nothing_may_name_subchannels() {
+    let track = format!("{DATA} PREGAP:0 PGTYPE:MODE1 PGSUB:RW POSTGAP:0");
+    let disc = ChdDisc::from_reader(Cursor::new(fixture(&[&track], 2))).unwrap();
+    assert_eq!(disc.lead_out_lba(), 5);
+}
+
 #[test]
 fn invalid_tracks_and_unbounded_geometry_are_rejected() {
     for bad in [

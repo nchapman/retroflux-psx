@@ -46,6 +46,7 @@ retroflux-cpu.workspace = true
 retroflux-dsp.workspace = true
 retroflux-recompiler.workspace = true
 blake3 = "1"
+miniz_oxide = "0.9"
 retroflux-disc.workspace = true
 retroflux-worker.workspace = true
 retroflux-state.workspace = true
