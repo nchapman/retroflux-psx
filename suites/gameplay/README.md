@@ -168,6 +168,35 @@ across the suite.
    that compared frames, duplicate video callbacks, audio counts and RAM
    regions are meaningful before freezing the pilot.
 
+## Record with OpenRouter
+
+New routes are played by models on OpenRouter, through the campaign tool in
+the SDK checkout, not through Lab's `--endpoint`. This is paid and sends
+screenshots to OpenRouter, so get approval first. The tool needs Pillow, and
+`OPENROUTER_API_KEY` **exported**: it does not read `.env`.
+
+```sh
+python3 -B ../retroflux-sdk/tools/playtest_campaign.py "$TRIAL/games.json" \
+  --system psx --lab "$LAB" --core "$REFERENCE" --core-sha256 "$PIN" \
+  --firmware "scph5501.bin=$BIOS" --output "$TRIAL/play" \
+  --research --openrouter --gemini-recovery --planner-every 4 \
+  --mode live --decisions 96 --hold 39 --option KEY=VALUE
+```
+
+- `LAB` is the binary that `tools/lab.sh` installs. Repeat `--option` for every
+  entry of `reference_options` in the plan.
+- Beetle adds `beetle_psx_patch_*` options for games that it has patches for.
+  Set each one, and only enable what this core has too.
+- The tool pins the models: `typesafe/jev-1.16` moves,
+  `deepseek/deepseek-v4.1-flash-1214` writes guides and coaches, and
+  `google/gemini-decision-2` takes over when play is stuck.
+- 96 moves of 39 frames are 3,744 frames. Games with long intros need more, up
+  to 256 moves of 60 frames.
+- Look at `review.png` for actual gameplay. A matching replay does not show it.
+  For a miss, start again in a new directory.
+
+See the SDK's `docs/playtest.md` for the rest.
+
 ## Capture and promote
 
 Checkpoint previews diverged at BIOS frame 96 on the pilot: the restored

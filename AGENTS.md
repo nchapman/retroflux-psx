@@ -20,10 +20,9 @@ The starter bar and tone test the wiring, not the target hardware.
 - Run `mise run check` for ROM-free checks and `mise run lab -- suite list` to
   find existing suites. Reuse frozen inputs; replay needs no AI or saves.
 - If there’s no baseline, follow [gameplay verification](suites/gameplay/README.md).
-  Pin one trusted reference build and mode. Use `suite generate` with the
-  approved AI playtester (`--player model`). Project trials need `--endpoint`;
-  standalone plans can use `--env-file .env`. If unavailable, stop. Don’t
-  substitute scripts or the offline default. Put startup hints in the goal.
+  Pin one trusted reference build and mode. Record with the
+  approved AI playtester, [using these settings](suites/gameplay/README.md#record-with-openrouter).
+  If unavailable, stop. Don’t substitute scripts or the offline default.
 - Inspect and watch one pilot before batching. Label a gameplay event and
   frame, freeze it and confirm the reference matches itself offline.
 
