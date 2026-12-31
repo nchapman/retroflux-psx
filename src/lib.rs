@@ -46,8 +46,8 @@ use controller::TOGGLE_OPTIONS;
 use retroflux_graphics::{gles::GlesContext, vulkan::VkContext};
 use retroflux_sdk::{
     AvInfo, Button, CoreError, CoreInfo, CoreOption, DiscControl, DiscDrive, Emulator,
-    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, LoadConfig, LoadContent,
-    PixelFormat, Step, Video,
+    FirmwareRequirement, FrameContext, Geometry, InputDescriptor, Joypad, JoypadPort, LoadConfig,
+    LoadContent, PixelFormat, Step, Video,
 };
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Output, RendererAccess, Renderers};
@@ -433,6 +433,8 @@ impl Emulator for Core {
     const FIRMWARE: &'static [FirmwareRequirement] =
         &[FirmwareRequirement::required(BIOS_NAME, bus::BIOS_LEN).blake3(bus::BIOS_DIGEST)];
     const INPUT_DESCRIPTORS: &'static [InputDescriptor] = &PORTS;
+    // The options choose what kind of pad each one is.
+    const JOYPAD_PORTS: &'static [JoypadPort] = &[JoypadPort::Pad("PlayStation Controller"); 2];
     const SAVE_RAM_BYTES: usize = frontio::CARD_SIZE;
     const STATE_BYTES: usize = System::STATE_BYTES;
 

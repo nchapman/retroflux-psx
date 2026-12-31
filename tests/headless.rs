@@ -1,6 +1,6 @@
 use native_retroflux_psx::{Core, bus::BIOS_NAME, media::ChdDisc, system::System};
 use retroflux_sdk::{
-    Button, Content, CoreError, Emulator, Load, NativeSession, Step, StereoSample,
+    Button, Content, CoreError, Emulator, JoypadPort, Load, NativeSession, Step, StereoSample,
 };
 use retroflux_test_host::{
     PixelFormat, TestHost,
@@ -26,6 +26,15 @@ fn requires_a_full_path_disc() {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(error.contains(".cue") && error.contains(".m3u"), "{error}");
     }
+}
+
+/// With analog sticks, the export offers no controllers unless they are declared.
+#[test]
+fn frontends_can_choose_a_controller_for_both_sockets() {
+    assert!(matches!(
+        Core::JOYPAD_PORTS,
+        [JoypadPort::Pad(_), JoypadPort::Pad(_)]
+    ));
 }
 
 #[test]
