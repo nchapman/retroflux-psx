@@ -158,6 +158,8 @@ patch does, not by game.
   be copying it.
 - [Patches take no time](src/cpu/patch.rs). The clock and interrupts stand still
   while one runs, in both CPU modes, and the pipeline goes on as if it had not.
+  The recompiler generates code for patches too, since unpacking a file can take
+  millions of instructions. Blocks of a patch and of the game never link.
 - A patch asks for sectors through [a port](src/system/patches.rs) that no
   console has. If that fails, for example with the tray open, it uses the drive.
   Other ports fill sound memory, unpack files and have some of the game's own

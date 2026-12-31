@@ -48,6 +48,7 @@ mod record;
 mod tests;
 
 use super::memory::{LoadTarget, Place, physical};
+use super::patch::is_patch;
 use super::toolkit::alu::Duration;
 use super::{BatchBus, Cpu, LINES, Registers, SLOTS, SR};
 use record::Recorder;
@@ -129,9 +130,25 @@ fn note(expected: u32, consecutive: bool, coprocessor: bool) -> u8 {
     expected.min(63) as u8 | u8::from(consecutive) << 6 | u8::from(coprocessor) << 7
 }
 
+/// Whose code runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Code {
+    Game,
+    Patch,
+}
+
 struct Session<'a, B> {
     cpu: &'a mut Cpu,
     bus: &'a mut B,
+    code: Code,
+}
+
+impl<B: Compiled> Session<'_, B> {
+    // Whether a device has to catch up first. Not in a patch, which takes no
+    // time.
+    fn has_to_stop(&self) -> bool {
+        self.code == Code::Game && self.bus.accessed()
+    }
 }
 
 impl<B: Compiled> Machine for Session<'_, B> {
@@ -160,7 +177,7 @@ impl<B: Compiled> Machine for Session<'_, B> {
             .cpu
             .read_data(self.bus, address, width, consecutive, target);
         clock.charge((self.cpu.cycles - now) as i32 - i32::from(note & 63));
-        if self.bus.accessed() {
+        if self.has_to_stop() {
             clock.stop();
         }
         Some(value)
@@ -175,7 +192,7 @@ impl<B: Compiled> Machine for Session<'_, B> {
         let cached = self.cpu.cache_enabled();
         self.cpu.write_data(self.bus, address, width, value);
         // Every block after this one takes as long as fetches do now.
-        if self.bus.accessed() || self.cpu.cache_enabled() != cached {
+        if self.has_to_stop() || self.cpu.cache_enabled() != cached {
             clock.stop();
         }
         Some(())
@@ -268,29 +285,62 @@ impl Recompiler {
     /// Run until `deadline`, or a device access that ends the window.
     pub(crate) fn run<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) {
         while cpu.cycles < deadline && !bus.accessed() {
-            if !cpu.at_rest() || !self.enter(cpu, bus, deadline) {
+            if cpu.is_in_patch(bus) {
+                self.run_patch(cpu, bus);
+            } else if !cpu.at_rest()
+                || cpu.irq_pending()
+                || !self.enter(cpu, bus, deadline, Code::Game)
+            {
                 cpu.step_by_lines(bus);
             }
         }
     }
 
+    // Unpacking a file can take a patch millions of instructions.
+    fn run_patch<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B) {
+        // It leaves the instruction cache as it was.
+        let lines = cpu.registers.lines;
+        cpu.run_patch_with(bus, |cpu, bus, deadline| {
+            let before = (cpu.pc, cpu.cycles);
+            if is_patch(cpu.pc) && cpu.at_rest() {
+                self.enter(cpu, bus, deadline, Code::Patch);
+            }
+            (cpu.pc, cpu.cycles) != before
+        });
+        cpu.registers.lines = lines;
+    }
+
     // Returns false if the interpreter has to run the next instruction.
-    fn enter<B: Compiled>(&mut self, cpu: &mut Cpu, bus: &mut B, deadline: u64) -> bool {
+    fn enter<B: Compiled>(
+        &mut self,
+        cpu: &mut Cpu,
+        bus: &mut B,
+        deadline: u64,
+        code: Code,
+    ) -> bool {
         let (pc, now) = (cpu.pc, cpu.cycles);
         let geometry = cpu.cop0[SR] & COP2_ENABLE != 0;
         // What blocks assume. With the instruction cache off there are none
         // where it would be used, so uncached code cannot go straight to one.
         let cached = cpu.cache_enabled();
-        let context = u32::from(geometry) | u32::from(cached) << 1;
+        // Blocks of a patch never go on to the game's, or the other way around.
+        let in_patch = code == Code::Patch;
+        let context = u32::from(geometry) | u32::from(cached) << 1 | u32::from(in_patch) << 2;
         let start = At { pc, context };
-        let mut session = Session { cpu, bus };
+        let mut session = Session { cpu, bus, code };
         let left = self
             .compiler
             .run(&mut session, start, now, deadline, |session, builder| {
                 let registers = session.cpu.registers.words()[..ALL_SLOTS]
                     .try_into()
                     .expect("that many");
-                let fetch = |pc| fetch(session.bus, pc).filter(|_| cached || pc >= 0xa000_0000);
+                let fetch = |pc| {
+                    let word = match code {
+                        Code::Game => fetch(session.bus, pc),
+                        Code::Patch => fetch_patch(session.bus, pc),
+                    };
+                    word.filter(|_| cached || pc >= 0xa000_0000)
+                };
                 Recorder::new(builder, registers, fetch, geometry).record(pc);
             });
         if (left.pc, left.now) == (pc, now) {
@@ -321,6 +371,11 @@ fn fetch(bus: &mut impl Compiled, pc: u32) -> Option<u32> {
     (plain && pc & 3 == 0).then(|| bus.read(address, 4))
 }
 
+// The code of patches only changes when everything compiled is discarded.
+fn fetch_patch(bus: &mut impl Compiled, pc: u32) -> Option<u32> {
+    (is_patch(pc) && pc & 3 == 0).then(|| bus.read(physical(pc), 4))
+}
+
 impl Registers {
     fn words(&mut self) -> &mut [u32] {
         bytemuck::cast_slice_mut(std::slice::from_mut(self))
@@ -336,7 +391,6 @@ impl Cpu {
             && self.pc & 3 == 0
             && (self.pc >= 0xa000_0000 || self.cache_enabled())
             && !self.isolated()
-            && !self.irq_pending()
     }
 
     // As `step`, with what generated code knows of the instruction cache.

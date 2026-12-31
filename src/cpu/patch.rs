@@ -25,7 +25,10 @@ pub struct PatchRun {
     pub(crate) written: Vec<Range<u32>>,
 }
 
-fn is_patch(pc: u32) -> bool {
+/// Cycles that generated code may take for each instruction of [`LIMIT`].
+const CYCLES: u64 = 8;
+
+pub(super) fn is_patch(pc: u32) -> bool {
     physical(pc).wrapping_sub(PATCH_BASE) < PATCH_BYTES as u32
 }
 
@@ -39,6 +42,17 @@ impl Cpu {
     /// Run a patch until it goes back to the game.
     #[inline(never)]
     pub(super) fn run_patch(&mut self, bus: &mut impl Bus) {
+        self.run_patch_with(bus, |_, _, _| false);
+    }
+
+    /// The same, but have `generated` run what it can of the patch until a
+    /// deadline. If it returns false, it did nothing, and the next instruction is
+    /// interpreted.
+    pub(super) fn run_patch_with<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        mut generated: impl FnMut(&mut Self, &mut B, u64) -> bool,
+    ) {
         let Some(run) = bus.patch_run() else { return };
         let now = self.cycles;
         *run = PatchRun {
@@ -50,6 +64,12 @@ impl Cpu {
         let mut left = LIMIT;
         let in_section = |bus: &mut _| Bus::patch_run(bus).is_some_and(|run| run.sections != 0);
         while (is_patch(self.pc) || in_section(bus)) && self.pc & 3 == 0 && left != 0 {
+            if generated(self, bus, now + left * CYCLES) {
+                let took = self.cycles - now;
+                left = left.saturating_sub(took.div_ceil(CYCLES).max(1));
+                self.cycles = now;
+                continue;
+            }
             let word = bus.read(physical(self.pc), 4);
             let result = self.execute(bus, word);
             self.retire(word, result);

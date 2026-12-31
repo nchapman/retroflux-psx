@@ -259,6 +259,113 @@ mod tests {
         }
     }
 
+    #[test]
+    fn patches_run_as_generated_code_too() {
+        let recorded = |patches| {
+            let mut system = game(patches, true);
+            system.recompile(true).then(|| {
+                system.run_frame(0).unwrap();
+                system.recompiler.as_ref().unwrap().stats().recorded
+            })
+        };
+        // Both are called as often, by the same code of the game.
+        let long = recorded(const { &[patch(COUNTER)] });
+        let short = recorded(const { &[patch(RETURN)] });
+        if let Some((long, short)) = long.zip(short) {
+            assert!(long > short, "{long} blocks, {short} without the loop");
+        }
+    }
+
+    #[test]
+    fn devices_and_sections_are_free_in_either_mode() {
+        // Reads a device, then has the game's routine at 0x3000 run for free.
+        const BUSY: &[u32] = &[
+            0x03e0_8821, // move  s1,ra
+            0x3c08_1f80, // lui   t0,0x1f80
+            0x8d0b_10b8, // lw    t3,0x10b8(t0)
+            0x2409_0001, // li    t1,1
+            0x0c00_0c00, // jal   0x3000
+            0xad09_2068, // sw    t1,0x2068(t0)
+            0x3c08_1f80, // lui   t0,0x1f80
+            0xad00_2068, // sw    zero,0x2068(t0)
+            0x0220_0008, // jr    s1
+            0xac0a_0100, // sw    t2,0x100(zero)
+        ];
+        for recompile in [false, true] {
+            let run = |patches| {
+                let mut system = game(patches, true);
+                // Counts t2 up to 64.
+                let work = [
+                    0x240a_0000, // li    t2,0
+                    0x254a_0001, // addiu t2,t2,1
+                    0x294c_0040, // slti  t4,t2,64
+                    0x1580_fffd, // bnez  t4,-3
+                    0,
+                    RETURN[0],
+                    0,
+                ];
+                for (at, word) in (0x3000..).step_by(4).zip(work) {
+                    system.bus.devices.memory.write(at, 4, word);
+                }
+                if recompile && !system.recompile(true) {
+                    return None;
+                }
+                for _ in 0..3 {
+                    system.run_frame(0).unwrap();
+                }
+                Some((system.cpu.cycles(), system.cpu.reg(16), result(&system)))
+            };
+            let busy = run(const { &[patch(BUSY)] });
+            let short = run(const { &[patch(RETURN)] });
+            let Some((busy, short)) = busy.zip(short) else {
+                continue;
+            };
+            assert_eq!((busy.0, busy.1), (short.0, short.1), "{recompile}");
+            assert_eq!(busy.2, 64);
+        }
+    }
+
+    #[test]
+    fn patches_leave_the_instruction_cache_alone_in_either_mode() {
+        // Where the lines would be those of the loop that calls it.
+        const AT: u32 = 0x8080_1000;
+        const SAME_LINES: Patch = Patch {
+            words: &[Word::call(0x8000_0000 | CALL, 0x8000_2000, AT)],
+            code_at: AT,
+            ..patch(COUNTER)
+        };
+        for recompile in [false, true] {
+            let run = |patches| {
+                let mut system = game(patches, true);
+                if recompile && !system.recompile(true) {
+                    return None;
+                }
+                for _ in 0..3 {
+                    system.run_frame(0).unwrap();
+                }
+                Some((system.cpu.cycles(), system.cpu.reg(16)))
+            };
+            let same = run(const { &[SAME_LINES] });
+            let other = run(const { &[patch(COUNTER)] });
+            assert_eq!(same, other, "{recompile}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_never_ends_fails_the_frame() {
+        const FOREVER: &[u32] = &[0x1000_ffff, 0]; // b -1
+        for recompile in [false, true] {
+            let mut system = game(const { &[patch(FOREVER)] }, true);
+            if recompile && !system.recompile(true) {
+                continue;
+            }
+            let before = system.cpu.cycles();
+            // The frame fails instead, as it does for a game that shows nothing.
+            assert!(system.run_frame(0).is_err());
+            assert!(system.cpu.cycles() > before);
+        }
+    }
+
     // Unpacking a file of Wipeout takes three million instructions.
     #[test]
     fn long_work_is_free_too() {
