@@ -11,6 +11,13 @@ use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 use std::borrow::Cow;
 
 const CLOCK_RATIO: u32 = 103_896;
+const STANDARD_CROP: (u32, u32) = (608, 2560);
+/// Dots in a row of each mode, before the crop.
+const ROW_WIDTHS: [usize; 5] = [280, 350, 400, 560, 700];
+/// The picture's width while no row of it has been scanned.
+const NO_ROW: usize = 2;
+/// The picture's width on this console in PAL modes, which it cannot show.
+const PAL_WIDTH: usize = 384;
 
 const fn dot_ratio(divisor: u32) -> (u32, u32) {
     (divisor, (1_u32 << 16).div_ceil(divisor))
@@ -70,13 +77,6 @@ impl Display {
         };
         (start, width.min(3288 - start))
     }
-
-    fn crop(&self) -> (u32, usize) {
-        let (start, width) = self.crop_window();
-        let div = self.divisor();
-        let remaining = 2800 / div - (start / div - 488 / div);
-        (start, ((width + div / 2) / div).min(remaining) as usize)
-    }
 }
 
 #[derive(Clone)]
@@ -103,7 +103,9 @@ pub(super) struct Scan {
     interlace: bool,
     startup_updates: u8,
     timing_interlaced: bool,
-    crop_start: u32,
+    /// Start and length in GPU clocks, kept from the last first row scanned.
+    crop: (u32, u32),
+    /// Dots in the first row scanned, or a placeholder until there is one.
     width: usize,
     height: usize,
     published_width: usize,
@@ -134,7 +136,7 @@ impl Default for Scan {
             interlace: false,
             startup_updates: 0,
             timing_interlaced: true,
-            crop_start: 608,
+            crop: STANDARD_CROP,
             width: 0,
             height: 0,
             published_width: 0,
@@ -161,13 +163,17 @@ impl Scan {
         self.dots = self.dots.wrapping_add(u64::from(dots));
     }
 
-    fn crop_origin(&self) -> usize {
-        // Supported dot divisors have disjoint cropped width ranges.
-        if self.width == 0 || self.width == 384 && self.lines > 263 {
-            return 0;
+    /// The picture's first column in the woven surface, and its width. Beetle
+    /// crops only the widths a row can have (libretro.c, crop_line).
+    fn window(&self) -> (usize, usize) {
+        if !ROW_WIDTHS.contains(&self.width) {
+            return (0, self.width);
         }
         let div = 2800 / self.width as u32;
-        (self.crop_start / div - 488 / div) as usize
+        let (start, clocks) = self.crop;
+        let x = (start / div - 488 / div) as usize;
+        let width = ((clocks + div / 2) / div) as usize;
+        (x, width.min(self.width - x))
     }
 }
 
@@ -257,12 +263,10 @@ impl Gpu {
         // Set aside, for what it starts from.
         if let Some(mut e) = self.canvas.enhanced.take() {
             let (pixels, width, _) = self.frame();
+            // The window can have moved since this picture was published.
+            let x = self.scan.window().0.min(STRIDE - width);
             let c = &*self.canvas;
-            e.restore(
-                &c.vram,
-                &c.pixels,
-                (&pixels, self.scan.crop_origin(), width),
-            );
+            e.restore(&c.vram, &c.pixels, (&pixels, x, width));
             drop(pixels);
             self.canvas.enhanced = Some(e);
         }
@@ -277,6 +281,13 @@ impl Gpu {
             let (pixels, stride) = self.canvas.published(s.published_width);
             Picture::Pixels(pixels, s.published_width, s.published_height, stride)
         })
+    }
+
+    /// GP1 reset also forgets the crop window, even during a picture.
+    pub(super) fn reset_display(&mut self) {
+        self.display = Display::default();
+        self.scan.crop = STANDARD_CROP;
+        self.update_display_timing();
     }
 
     // rhi_intf_set_display_mode suppresses timing changes for the first
@@ -484,13 +495,10 @@ impl Gpu {
             };
             let (_, lines) = d.vertical_window();
             s.height = (lines as usize) << interlace as usize;
-            (s.crop_start, s.width) = d.crop();
-            if pal {
-                s.width = 384;
-            }
+            s.width = if pal { PAL_WIDTH } else { NO_ROW };
             // GPU_Update clears only the line-width sentinel columns. The
             // remainder, including rows outside the current mode, can reappear.
-            let (rows, columns) = (s.height, if pal { 384 } else { 2 });
+            let (rows, columns) = (s.height, s.width);
             self.perform(Op::Clear(rows, columns), (rows * columns) as i32);
         }
         let d = &self.display;
@@ -542,7 +550,7 @@ impl Gpu {
                     s.height
                 };
             // Hidden rows still belong to the weave buffer for the next field.
-            let (x, width) = (s.crop_origin(), s.width);
+            let (x, width) = s.window();
             s.published_width = width;
             s.published_height = if width == 0 { 0 } else { height };
             s.count = s.count.wrapping_add(1);
@@ -557,8 +565,9 @@ impl Gpu {
         if !(start..start + lines).contains(&s.line) {
             return None;
         }
-        if s.started && s.line == start {
-            (s.crop_start, s.width) = d.crop();
+        let first = s.line == start;
+        if first {
+            s.crop = d.crop_window();
         }
         let y = (((s.line - start) as usize) << s.interlace as usize) + usize::from(s.field);
         if y >= s.height {
@@ -566,6 +575,9 @@ impl Gpu {
         }
         // ScanoutRow writes the live mode's width, even when blanked.
         let div = d.divisor();
+        if first {
+            s.width = (2800 / div) as usize;
+        }
         let mut line = Line {
             y,
             width: (2800 / div) as usize,
@@ -576,7 +588,7 @@ impl Gpu {
         if !d.off && !s.vblank {
             let [left, right] = d.horizontal;
             let (from, to) = if left < 938 {
-                (s.crop_start, s.crop_start + right.saturating_sub(left))
+                (s.crop.0, s.crop.0 + right.saturating_sub(left))
             } else {
                 (left, right.saturating_sub(1))
             };
@@ -673,7 +685,12 @@ fn read_frame(r: &mut Reader<'_>, surface: bool) -> Result<(usize, usize, Vec<u3
     let width = usize::from(r.read::<u16>()?);
     let height = usize::from(r.read::<u16>()?);
     if (width, height) != (0, 0)
-        && (!matches!(width, 256..=280 | 320..=350 | 365..=400 | 512..=560 | 640..=700)
+        && (!(matches!(width, NO_ROW | PAL_WIDTH)
+            || if surface {
+                ROW_WIDTHS.contains(&width)
+            } else {
+                matches!(width, 256..=280 | 320..=350 | 365..=400 | 512..=560 | 640..=700)
+            })
             || !(1..=480).contains(&height)
             || (height > 240 && !height.is_multiple_of(2)))
     {
@@ -696,7 +713,7 @@ fn read_frame(r: &mut Reader<'_>, surface: bool) -> Result<(usize, usize, Vec<u3
 
 impl Scan {
     pub const SIZE: usize =
-        10 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
+        11 * u32::SIZE + 2 * u64::SIZE + 8 * bool::SIZE + u8::SIZE + 2 * FRAME_SIZE;
 
     pub fn encode(&self, canvas: &Canvas, w: &mut Writer<'_>) -> Result<()> {
         w.write(&self.remaining)?;
@@ -717,7 +734,8 @@ impl Scan {
         w.write(&self.started)?;
         w.write(&self.count)?;
         w.write(&self.interlace)?;
-        w.write(&self.crop_start)?;
+        w.write(&self.crop.0)?;
+        w.write(&self.crop.1)?;
         write_frame(w, self.width, self.height, &canvas.pixels)?;
         w.write(&self.startup_updates)?;
         w.write(&self.timing_interlaced)?;
@@ -748,7 +766,7 @@ impl Scan {
             started: r.read()?,
             count: r.read()?,
             interlace: r.read()?,
-            crop_start: r.read()?,
+            crop: (r.read()?, r.read()?),
             ..Self::default()
         };
         // GP1 mode may already describe a different field. Validate latched
@@ -765,7 +783,8 @@ impl Scan {
             || s.line >= s.lines
             || s.offset > 511
             || s.read_y > 511
-            || !(488..=728).contains(&s.crop_start)
+            || !(488..=728).contains(&s.crop.0)
+            || !(2560..=3288 - s.crop.0).contains(&s.crop.1)
         {
             return Err(Error::new(
                 offset,
@@ -779,15 +798,12 @@ impl Scan {
         (s.published_width, s.published_height, published) = read_frame(r, false)?;
         // Even between presentations and line zero, later scanlines can
         // change the working pixels independently of the published image.
-        let x = s.crop_origin();
-        if x + s.width > STRIDE
-            || s.startup_updates > 20
+        if s.startup_updates > 20
             || (s.startup_updates < 20 && !s.timing_interlaced)
             || (s.started && (s.width == 0 || s.line >= 256))
             || (!s.started
-                && (s.width != s.published_width
-                    || (s.height != s.published_height
-                        && !matches!((s.height, s.published_height), (239, 236) | (478, 472)))))
+                && s.height != s.published_height
+                && !matches!((s.height, s.published_height), (239, 236) | (478, 472)))
             || (s.count != 0 && s.published_width == 0)
             || (s.interlace && !s.height.is_multiple_of(2))
             || (!s.interlace && s.height > 240)
@@ -982,5 +998,54 @@ mod tests {
         gpu.write(GP1, 0x0700_0000 | (256 << 10) | 16);
         present(&mut gpu);
         assert_eq!(gpu.frame().2, 239);
+    }
+
+    fn run_to_line(gpu: &mut Gpu, line: u32) {
+        while gpu.scanline() != line {
+            gpu.advance(gpu.cycles_until_event());
+        }
+    }
+
+    #[test]
+    fn a_reset_before_the_first_row_leaves_the_placeholder_width() {
+        use retroflux_state::{State, decode, encode};
+
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x0700_0000 | (258 << 10) | 24);
+        gpu.write(GP1, 0x0800_0001);
+        present(&mut gpu);
+        assert_eq!((gpu.frame().1, gpu.frame().2), (320, 234));
+        run_to_line(&mut gpu, 0);
+        run_to_line(&mut gpu, 20);
+        // The window moves up to line 16, which has passed.
+        gpu.write(GP1, 0);
+        let mut bytes = vec![0; Gpu::SIZE];
+        encode(&gpu, &mut bytes).unwrap();
+        let mut restored: Gpu = decode(&bytes).unwrap();
+        for gpu in [&mut gpu, &mut restored] {
+            present(gpu);
+            assert_eq!((gpu.frame().1, gpu.frame().2), (2, 234));
+        }
+        encode(&gpu, &mut bytes).unwrap();
+        let mut restored: Gpu = decode(&bytes).unwrap();
+        assert_eq!(gpu.frame(), restored.frame());
+        present(&mut restored);
+        assert_eq!((restored.frame().1, restored.frame().2), (256, 240));
+    }
+
+    #[test]
+    fn a_reset_after_the_first_row_restores_the_standard_crop() {
+        let mut gpu = Gpu::default();
+        gpu.write(GP1, 0x06cd_a260);
+        gpu.write(GP1, 0x0700_0000 | (256 << 10) | 32);
+        gpu.write(GP1, 0x0800_0040);
+        present(&mut gpu);
+        assert_eq!((gpu.frame().1, gpu.frame().2), (383, 224));
+        run_to_line(&mut gpu, 0);
+        run_to_line(&mut gpu, 37);
+        gpu.write(GP1, 0);
+        present(&mut gpu);
+        // The first row was 400 dots wide, whatever the mode is now.
+        assert_eq!((gpu.frame().1, gpu.frame().2), (366, 224));
     }
 }

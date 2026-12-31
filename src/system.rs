@@ -17,10 +17,12 @@ use crate::gpu::{Geometry, Settings};
 use crate::media::ChdDisc;
 use crate::media::DiscImage;
 use crate::precision::{Move, Tag, Tracker};
+use crate::spu::CYCLES_PER_SAMPLE;
 use crate::timers::Timers;
 use devices::Devices;
 use retroflux_recompiler::CodeMap;
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::io;
 
 /// The longest that loose timing goes on beside the picture decoder.
@@ -50,6 +52,9 @@ struct SystemBus {
     timers: Timers,
     dma: Dma,
     dma_elapsed: u32,
+    /// Of the drive, which also clocks the sound, and DMA: whether the drive
+    /// was scheduled last. As in Beetle, it then goes first on a shared clock.
+    drive_first: bool,
 }
 
 impl System {
@@ -79,6 +84,7 @@ impl System {
                 timers,
                 dma: Dma::default(),
                 dma_elapsed: 0,
+                drive_first: false,
                 discs: Vec::new(),
                 selected: 0,
                 open_empty: false,
@@ -167,6 +173,7 @@ impl System {
         bus.timers.set_vblank(true);
         bus.dma = Default::default();
         bus.dma_elapsed = 0;
+        bus.drive_first = false;
         self.restart_recompiler();
     }
 
@@ -530,9 +537,66 @@ impl SystemBus {
         self.advance_peripherals(step)
     }
 
+    /// Follow the order of the drive and DMA over a step. Returns whether both
+    /// are due at its end, with DMA first.
+    fn order_events(&mut self, step: u32) -> bool {
+        const GRID: u32 = 128;
+        let d = &self.devices;
+        // Loose transfers have run ahead already.
+        if d.gpu.loose() {
+            return false;
+        }
+        let service = self.dma.next_event_in() - self.dma_elapsed;
+        let sample = d.spu.cycles_until_sample();
+        // Only idle DMA and mixing let a step pass their events.
+        if service.min(sample) < step {
+            let last = |first: u32, period: u32| {
+                (first < step).then(|| first + (step - 1 - first) / period * period)
+            };
+            let served = last(service, GRID);
+            let sampled = last(sample, CYCLES_PER_SAMPLE);
+            self.drive_first = if served == sampled {
+                // Any service in between came after the last sample.
+                served != Some(service) || !self.drive_first
+            } else {
+                sampled > served
+            };
+        }
+        let serves = step >= service && (step - service).is_multiple_of(GRID);
+        let drives = d.cd.next_event() == Some(step)
+            || (step >= sample && (step - sample).is_multiple_of(CYCLES_PER_SAMPLE));
+        let dma_first = serves && drives && !self.drive_first;
+        if serves || drives {
+            // Whichever goes last is scheduled last.
+            self.drive_first = drives && (!serves || dma_first);
+        }
+        dma_first
+    }
+
+    /// When the drive or the sound is due next.
+    fn drive_deadline(&self) -> u32 {
+        let d = &self.devices;
+        d.spu
+            .cycles_until_sample()
+            .min(d.cd.next_event().unwrap_or(u32::MAX))
+    }
+
+    fn write_drive(&mut self, address: u32, value: u8) {
+        let before = self.drive_deadline();
+        self.devices.cd.write(address, value);
+        // An event that moves goes behind those on its new clock if that is
+        // sooner, and ahead of them if it is later.
+        match self.drive_deadline().cmp(&before) {
+            Ordering::Less => self.drive_first = false,
+            Ordering::Equal => (),
+            Ordering::Greater => self.drive_first = true,
+        }
+    }
+
     fn advance_peripherals(&mut self, step: u32) -> io::Result<()> {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::SystemPeripheralSteps, 1);
+        let dma_first = self.order_events(step);
         let dots = self.devices.gpu.dot_clocks();
         let blank = self.devices.gpu.hblank();
         let mut gpu_step = step;
@@ -565,7 +629,11 @@ impl SystemBus {
             self.timers.set_vblank(d.gpu.vblank());
             self.interrupts.set(1, d.gpu.vblank());
         }
-        // On the same clock the drive comes first. But a new sector must find
+        if dma_first {
+            self.finish_transfers(step, gpu_step);
+        }
+        let d = &mut self.devices;
+        // On the same clock the drive comes before the sound. But a new sector must find
         // that the last one has been played, and with loose timing many samples
         // can be due before it.
         let before = if d.gpu.loose() { step - 1 } else { 0 };
@@ -574,17 +642,24 @@ impl SystemBus {
             d.cd.advance_step(step, disc)?;
         }
         d.spu.advance_with_cd(step - before, || d.cd.audio_sample());
-        if !decodes {
-            d.mdec.advance(step);
-        }
-        self.dma_elapsed += gpu_step;
-        if self.dma_elapsed == self.dma.next_event_in() {
-            self.service_dma();
+        if decodes {
+            // The decoder and its transfers have run already.
+            self.dma_elapsed += gpu_step;
+        } else if !dma_first {
+            self.finish_transfers(step, gpu_step);
         }
         self.serial.advance(step);
         self.link.advance(step);
         self.sample_lines();
         Ok(())
+    }
+
+    fn finish_transfers(&mut self, step: u32, gpu_step: u32) {
+        self.devices.mdec.advance(step);
+        self.dma_elapsed += gpu_step;
+        if self.dma_elapsed == self.dma.next_event_in() {
+            self.service_dma();
+        }
     }
 
     fn decodes_loosely(&self) -> bool {
@@ -869,7 +944,7 @@ impl SystemBus {
                 self.service_dma();
             }
             0x1f80_1100..=0x1f80_113f => self.timers.write(address, value),
-            0x1f80_1800..=0x1f80_180f => self.devices.cd.write(address, value as u8),
+            0x1f80_1800..=0x1f80_180f => self.write_drive(address, value as u8),
             0x1f80_1810..=0x1f80_1817 => self.devices.gpu.write(address, value),
             0x1f80_1820..=0x1f80_1827 => self.devices.mdec.write(address, value),
             0x1f80_1c00..=0x1f80_1fff => self.devices.write_spu(address, width, value),
@@ -1916,6 +1991,62 @@ mod tests {
         batch.serialize(&mut a).unwrap();
         single.serialize(&mut b).unwrap();
         assert!(a == b);
+    }
+
+    // What is left at the start of sound RAM, where each sample also writes,
+    // after a transfer reached it on the clock of a sample.
+    fn sound_after_a_tie(drive_event: Option<u32>, restore_at: Option<u32>) -> u16 {
+        const SPU: u32 = 0x1f80_1c00;
+        let mut machine = discs::make([1, 2]);
+        machine.bus.write(0x100, 4, 0xffff_ffff);
+        if let Some(at) = drive_event {
+            let bus = &mut machine.bus;
+            let cd = &mut bus.devices.cd;
+            cd.write(1, 1);
+            cd.advance(cd.next_event().unwrap() - at, &mut bus.discs[0])
+                .unwrap();
+            assert_eq!(cd.next_event(), Some(at));
+        }
+        let bus = &mut machine.bus;
+        assert_eq!(bus.devices.spu.cycles_until_sample(), 768);
+        // Of 48 clocks each, words 15 to 17 go at clock 768.
+        bus.write(SPU + 0x1a6, 2, 0xfff8);
+        bus.write(0x1f80_10f0, 4, 0x8_0000);
+        bus.write(0x1f80_10c0, 4, 0x100);
+        bus.write(0x1f80_10c4, 4, 0x0001_0020);
+        for at in 0..32 {
+            bus.write(0x100 + at * 4, 4, 0xffff_ffff);
+        }
+        bus.write(0x1f80_10c8, 4, 0x0100_0201);
+        let before = restore_at.unwrap_or(0);
+        bus.advance(before).unwrap();
+        if restore_at.is_some() {
+            let mut state = vec![0; System::STATE_BYTES];
+            machine.serialize(&mut state).unwrap();
+            machine = discs::make([1, 2]);
+            machine.unserialize(&state).unwrap();
+        }
+        machine.bus.advance(768 - before).unwrap();
+        machine.bus.write(SPU + 0x1a6, 2, 0);
+        machine.bus.read(SPU + 0x1a8, 2) as u16
+    }
+
+    #[test]
+    fn a_transfer_due_with_a_sample_goes_first() {
+        assert_eq!(sound_after_a_tie(None, None), 0);
+    }
+
+    #[test]
+    fn a_sample_goes_first_if_the_drive_acted_since_the_last_transfer() {
+        // Of events on one clock, the one scheduled last goes first.
+        assert_eq!(sound_after_a_tie(Some(700), None), 0xffff);
+        assert_eq!(sound_after_a_tie(Some(600), None), 0);
+    }
+
+    #[test]
+    fn a_restored_machine_keeps_the_order_of_events() {
+        assert_eq!(sound_after_a_tie(Some(700), Some(710)), 0xffff);
+        assert_eq!(sound_after_a_tie(Some(600), Some(710)), 0);
     }
 
     #[test]

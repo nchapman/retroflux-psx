@@ -251,8 +251,7 @@ impl Gpu {
                     self.drawing = Drawing::default();
                     self.palette = None;
                     self.perform(Op::Reset, 0);
-                    self.display = Display::default();
-                    self.update_display_timing();
+                    self.reset_display();
                     self.irq = false;
                     self.dma = 0;
                     // GPUREAD survives a soft reset, its partial-update latch does not.

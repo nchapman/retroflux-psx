@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 9;
+const VERSION: u16 = 10;
 // Old open trays always retained a selection. Only the new open, empty
 // state needs a spare bit in the eight-slot index.
 const OPEN_EMPTY: u8 = 0x80;
@@ -25,6 +25,7 @@ impl System {
         + Timers::SIZE
         + Dma::SIZE
         + 4
+        + bool::SIZE
         + SerialState::SIZE
         + <[[u8; 2]; 2]>::SIZE
         + Link::SIZE
@@ -63,6 +64,7 @@ impl System {
         w.write(&bus.timers)?;
         w.write(&bus.dma)?;
         w.write(&bus.dma_elapsed)?;
+        w.write(&bus.drive_first)?;
         w.write(&bus.serial.serial_state())?;
         w.write(&self.motor_output)?;
         w.write(&bus.link)?;
@@ -109,6 +111,7 @@ impl System {
         let timers = r.read::<Timers>()?;
         let dma = r.read::<Dma>()?;
         let dma_elapsed = r.read::<u32>()?;
+        let drive_first = r.read::<bool>()?;
         let serial = r.read::<SerialState>()?;
         let motor_output = r.read::<[[u8; 2]; 2]>()?;
         let link = r.read::<Link>()?;
@@ -147,6 +150,7 @@ impl System {
         bus.timers = timers;
         bus.dma = dma;
         bus.dma_elapsed = dma_elapsed;
+        bus.drive_first = drive_first;
         bus.link = link;
         bus.devices.gpu.adopt(gpu);
         if let Some(tracker) = &mut bus.devices.tracker {

@@ -623,7 +623,7 @@ fn reject_invalid_command_cursor_fifo_and_scan_state() {
         (super::Pending::SIZE, 17),        // upload FIFO overflow
         (scan + 8, 0),                     // zero service interval would hang advance()
         (scan + 12, 129),                  // more unserviced drawing clocks than elapsed
-        (scan + 63, 1),                    // invalid working width
+        (scan + 67, 1),                    // invalid working width
         (scan + super::Scan::SIZE - 1, 1), // unused frame data
     ] {
         let saved = bytes[offset];
