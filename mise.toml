@@ -104,6 +104,7 @@ description = "Time typical enhanced frames in software and on the GPU (PSX_GPU=
 run = "cargo test --locked --release --features hardware --lib time_typical_frames -- --ignored --nocapture"
 
 [tasks.audit]
+tools = { cargo-deny = "0.22.3" }
 depends = ["lock"]
 description = "Check locked dependencies, advisory data, sources and licenses"
 run = "cargo deny --locked --workspace --all-features check"
