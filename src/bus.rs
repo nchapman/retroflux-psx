@@ -209,6 +209,11 @@ impl Memory {
     }
 }
 
+/// Whether a physical address is in the memory that patches have.
+pub(crate) fn is_patch(address: u32) -> bool {
+    (PATCH_BASE..=PATCH_END).contains(&address)
+}
+
 fn patch_offsets(at: Range<u32>) -> Range<usize> {
     (at.start - PATCH_BASE) as usize..(at.end - PATCH_BASE) as usize
 }

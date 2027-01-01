@@ -19,6 +19,7 @@ mod wipeout;
 
 use crate::bus::Memory;
 use crate::cpu::Cpu;
+use crate::widescreen::{Squeeze, Widescreen};
 use retroflux_state::{Error, Kind, Reader, Result, Writer};
 use std::ops::Range;
 
@@ -41,6 +42,11 @@ pub(crate) mod port {
     pub const UNPACK: u32 = 0x1f80_2080;
 }
 
+/// Where the code for wider pictures keeps whether the picture is one, and the
+/// scale. Of its [`Data`], the first word and the fifth (`struct rr_ws`).
+const WIDE: u32 = 0;
+const WIDE_SCALE: u32 = 16;
+
 const GAMES: &[Game] = &[
     ridge_racer::USA,
     ridge_racer_revolution::USA,
@@ -54,6 +60,8 @@ const GAMES: &[Game] = &[
 pub(crate) enum Feature {
     /// Files come from the disc image without waiting for the drive.
     FastIo,
+    /// Races are shown wider, with their 2D in its right shape and place.
+    Widescreen,
 }
 
 struct Game {
@@ -120,6 +128,7 @@ const fn physical(address: u32) -> u32 {
 pub(crate) struct Patches {
     patches: &'static [Patch],
     on: Vec<Feature>,
+    wide: Option<Widescreen>,
     /// What each patch last found where it goes, or 0.
     marks: Vec<u32>,
 }
@@ -127,6 +136,40 @@ pub(crate) struct Patches {
 impl Patches {
     pub fn choose(&mut self, on: Vec<Feature>) {
         self.on = on;
+    }
+
+    pub fn widen(&mut self, wide: Option<Widescreen>) {
+        self.wide = wide;
+    }
+
+    /// What the player chose, if it changes this game.
+    pub fn widescreen(&self) -> Option<Widescreen> {
+        self.wide
+            .filter(|wide| wide.any_game || self.wide_state().is_some())
+    }
+
+    pub fn squeeze(&self) -> Squeeze {
+        match (self.widescreen(), self.wide_state()) {
+            (None, _) => Squeeze::Never,
+            (Some(wide), None) => Squeeze::Always(wide.squeeze),
+            (Some(wide), Some(state)) => Squeeze::While(state + WIDE, wide.squeeze),
+        }
+    }
+
+    fn wide_patch(&self) -> Option<&'static Patch> {
+        let mut patches = self.patches.iter();
+        patches.find(|patch| patch.feature == Feature::Widescreen)
+    }
+
+    fn wide_state(&self) -> Option<u32> {
+        self.wide_patch().map(|patch| physical(patch.data[0].at))
+    }
+
+    fn is_on(&self, feature: Feature) -> bool {
+        match feature {
+            Feature::Widescreen => self.wide.is_some(),
+            _ => self.on.contains(&feature),
+        }
     }
 
     pub fn find(&mut self, serial: &str) {
@@ -139,13 +182,14 @@ impl Patches {
         Self {
             patches,
             on,
+            wide: None,
             marks: Vec::new(),
         }
     }
 
     /// Whether the game has a patch for this, and it is on.
     pub fn does(&self, feature: Feature) -> bool {
-        self.on.contains(&feature) && self.patches.iter().any(|patch| patch.feature == feature)
+        self.is_on(feature) && self.patches.iter().any(|patch| patch.feature == feature)
     }
 
     /// Give patches their memory, as after power-on. Those that are off have it
@@ -162,8 +206,9 @@ impl Patches {
 
     /// Bring the game's code to what is on.
     pub fn sync(&mut self, memory: &mut Memory, cpu: &mut Cpu) {
-        for (patch, last) in self.patches.iter().zip(&mut self.marks) {
-            let on = self.on.contains(&patch.feature);
+        for (i, patch) in self.patches.iter().enumerate() {
+            let on = self.is_on(patch.feature);
+            let last = &mut self.marks[i];
             let change = |word: &Word| {
                 if on {
                     (word.original, word.patched)
@@ -181,7 +226,8 @@ impl Patches {
                     continue;
                 }
             }
-            for area in patch.data {
+            // The game may send a list again that leads to what a patch left.
+            for area in patch.data.iter().filter(|_| on) {
                 memory.patch_memory(area.range()).fill(0);
             }
             for word in patch.words {
@@ -189,6 +235,13 @@ impl Patches {
                 memory.write(at, 4, change(word).1);
                 cpu.refresh_cached(at, change(word).1);
             }
+        }
+        // Each time, for a state can be from another shape of screen.
+        if let (Some(wide), Some(patch)) = (self.wide, self.wide_patch())
+            && patch.is_in(memory)
+        {
+            let state = physical(patch.data[0].at);
+            memory.write(state + WIDE_SCALE, 4, wide.squeeze);
         }
     }
 
@@ -248,6 +301,11 @@ pub(crate) struct Kept<'a> {
 }
 
 impl Patch {
+    fn is_in(&self, memory: &Memory) -> bool {
+        let patched = |word: &Word| memory.read(physical(word.at), 4) == word.patched;
+        self.words.iter().all(patched)
+    }
+
     /// Stands for the code from the first word to the last, as Beetle's
     /// `pm_group_span_mark`. Of a long stretch, it takes only some words.
     fn mark(&self, memory: &Memory) -> u32 {
@@ -294,7 +352,14 @@ mod tests {
                         _ => physical(word.patched),
                     };
                     let leads = entries.iter().any(|code| code.contains(&target));
-                    assert!(leads || word.patched == NOP, "{:?}", game.serials);
+                    // Or what a call replaced, moved into its delay slot.
+                    let moved = patch.words.iter().any(|call| {
+                        call.at + 4 == word.at
+                            && call.patched >> 26 == 3
+                            && call.original == word.patched
+                    });
+                    let fits = leads || moved || word.patched == NOP;
+                    assert!(fits, "{:?} {:x}", game.serials, word.at);
                     assert_ne!(word.original, word.patched);
                     sites.push(word.at);
                 }

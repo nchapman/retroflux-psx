@@ -11,6 +11,9 @@ const GPU_FLAG: u32 = 1 << 26;
 struct Bus {
     ram: BTreeMap<u32, u32>,
     gpu: Vec<(u32, u32)>,
+    /// What patches have, and what the GPU got of it.
+    patch: BTreeMap<u32, u32>,
+    free: Vec<u32>,
     gpu_capacity: usize,
     mdec: Vec<u32>,
     spu: Vec<u32>,
@@ -70,6 +73,12 @@ impl DmaBus for Bus {
             self.gpu_write(address, self.ram[&address]);
         }
         count
+    }
+    fn patch_read(&mut self, address: u32) -> Option<u32> {
+        self.patch.get(&address).copied()
+    }
+    fn gpu_write_free(&mut self, value: u32) {
+        self.free.push(value);
     }
     fn gpu_read(&mut self) -> u32 {
         0xfeed
@@ -599,4 +608,36 @@ fn a_loose_transfer_that_waits_for_drawing_leaves_the_cpu_running() {
     bus.gpu_busy = 0;
     dma.advance(AHEAD, &mut bus);
     assert_eq!(bus.gpu.len(), 16);
+}
+
+#[test]
+fn a_list_may_lead_through_patch_memory_and_that_takes_no_time() {
+    for loose in [false, true] {
+        let run = |patch: &[(u32, u32)], first| {
+            let mut dma = Dma::default();
+            let mut bus = Bus {
+                gpu_capacity: 9,
+                loose,
+                patch: patch.iter().copied().collect(),
+                ..Bus::default()
+            };
+            bus.ram.extend([(0, first), (16, 0x01ff_ffff), (20, 7)]);
+            dma.write(DPCR, 0x800);
+            dma.write(DICR, GPU_IRQ);
+            start(&mut dma, &mut bus, GPU, 0, 0, LIST | FROM_RAM);
+            let clocks = dma.channels[GPU].transfer.clocks;
+            (bus.gpu, bus.free, clocks, dma.read(DICR))
+        };
+        let through = [(0x80_0000, 0x0200_0010), (0x80_0004, 5), (0x80_0008, 6)];
+        let (game, free, clocks, flags) = run(&through, 0x0080_0000);
+        assert_eq!((game, free), (vec![(20, 7)], vec![5, 6]));
+        assert_eq!((clocks, flags), {
+            let (_, _, clocks, flags) = run(&[], 16);
+            (clocks, flags)
+        });
+        // Around in a circle, and to where there is nothing.
+        for lost in [&[(0x80_0000, 0x0080_0000)][..], &[]] {
+            assert_eq!(run(lost, 0x0080_0000).3 & 1 << 15, 1 << 15);
+        }
+    }
 }

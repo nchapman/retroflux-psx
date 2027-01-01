@@ -44,6 +44,8 @@ pub struct Gpu {
     canvas: Lendable,
     worker: Worker,
     fifo: VecDeque<u32>,
+    /// Which words of the queue a patch sent, a bit for each.
+    free: u32,
     pending: Pending,
     credit: i32,
     #[cfg(feature = "timing-controls")]
@@ -84,6 +86,7 @@ impl Default for Gpu {
             canvas: Canvas::default().into(),
             worker: Worker::default(),
             fifo: VecDeque::with_capacity(32),
+            free: 0,
             pending: Pending::Command,
             credit: 0,
             drawing: Drawing::default(),
@@ -127,6 +130,16 @@ impl Gpu {
             0x1f80_1814 => self.control(word),
             _ => {}
         }
+    }
+
+    /// GP0 write from a list of a patch. A command that starts with such a word
+    /// takes no time to draw, as in Beetle (`GPU_WriteDMAPatch`), so what the
+    /// game draws goes on as it would have.
+    pub(crate) fn write_free(&mut self, word: u32) {
+        if self.can_write() {
+            self.free |= 1 << self.fifo.len();
+        }
+        self.write(0x1f80_1810, word);
     }
 
     /// Whether one more GP0 word would only wait for the rest of its command.
@@ -173,6 +186,7 @@ impl Gpu {
 
     /// The next `words` queued words are leaving the FIFO.
     fn popped(&mut self, words: usize) {
+        self.free >>= words;
         if let Some(e) = &mut self.enhancement {
             e.vertices.pop(words);
         }
@@ -367,6 +381,7 @@ impl Gpu {
             return;
         }
         let mut packet = [0; LONGEST_COMMAND];
+        let free = (self.free & 1 != 0).then_some(self.credit);
         self.popped(len);
         for (dst, word) in packet.iter_mut().zip(self.fifo.drain(..len)) {
             *dst = word;
@@ -376,6 +391,7 @@ impl Gpu {
         self.execute(op, &packet);
         #[cfg(feature = "timing-controls")]
         self.scale_draw_charge(before);
+        self.credit = free.unwrap_or(self.credit);
         self.limit_debt();
     }
 

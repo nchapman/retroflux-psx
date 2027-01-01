@@ -86,7 +86,7 @@ impl State for Gpu {
     const SIZE: usize = Pending::SIZE
         + 1
         + FIFO_WORDS * u32::SIZE
-        + 4 * u32::SIZE
+        + 5 * u32::SIZE
         + bool::SIZE
         + Drawing::SIZE
         + Cache::SIZE
@@ -101,6 +101,7 @@ impl State for Gpu {
             w.write(word)?;
         }
         w.zeros((FIFO_WORDS - self.fifo.len()) * u32::SIZE)?;
+        w.write(&self.free)?;
         w.write(&self.credit)?;
         w.write(&self.dma)?;
         w.write(&self.irq)?;
@@ -138,6 +139,14 @@ impl State for Gpu {
             ));
         }
         let offset = r.position();
+        let free: u32 = r.read()?;
+        if free >> len != 0 {
+            return Err(Error::new(
+                offset,
+                Kind::Invariant("free GPU words beyond the FIFO"),
+            ));
+        }
+        let offset = r.position();
         let credit = r.read()?;
         let dma = r.read()?;
         if !(-MAX_COST..=256).contains(&credit) || dma > 3 {
@@ -165,6 +174,7 @@ impl State for Gpu {
         Ok(Self {
             pending,
             fifo,
+            free,
             credit,
             dma,
             irq,

@@ -1,6 +1,6 @@
 //! DMA shares the CPU's physical memory, transfer ports and flow control.
 
-use crate::bus::Memory;
+use crate::bus::{Memory, is_patch};
 use crate::cd::{Disc, Drive, Track};
 use crate::dma::DmaBus;
 use crate::gpu::Gpu;
@@ -145,6 +145,13 @@ impl DmaBus for Devices {
         }
         self.gpu.write_loosely(&words[..sent]);
         sent as u32
+    }
+    fn patch_read(&mut self, address: u32) -> Option<u32> {
+        let has = self.memory.has_patches() && is_patch(address);
+        has.then(|| self.memory.read(address, 4))
+    }
+    fn gpu_write_free(&mut self, value: u32) {
+        self.gpu.write_free(value);
     }
     fn gpu_read(&mut self) -> u32 {
         self.gpu.read(0x1f80_1810)

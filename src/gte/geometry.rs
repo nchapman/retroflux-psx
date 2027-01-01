@@ -1,6 +1,6 @@
 //! Fixed-point matrix, projection, clipping and ordering-table operations.
 
-use super::{Gte, Mode};
+use super::{Gte, Mode, UNSQUEEZED};
 use crate::precision::Precise;
 
 // Four fixed-point refinement steps per bucket, evaluated only at compile
@@ -159,9 +159,10 @@ impl Gte {
             self.multiply(mode, &transform, vector, true);
             scale = self.divide();
             let mut packed = 0;
-            for axis in 0..2 {
+            for (axis, squeeze) in [mode.squeeze, UNSQUEEZED].into_iter().enumerate() {
                 let offset = self.control[24 + axis] as i32 as i64;
-                let screen = offset + scale * i64::from(self.data[9 + axis]);
+                let side = scale * i64::from(self.data[9 + axis]);
+                let screen = offset + ((side * i64::from(squeeze)) >> 16);
                 self.check_mac0(screen);
                 let coord = self.limit((screen >> 16) as i32, -1024, 1023, 14 - axis);
                 packed |= (coord as u16 as u32) << (axis * 16);
@@ -179,7 +180,7 @@ impl Gte {
     /// without rounding, oldest first, and how many there are. Their depth is
     /// zero if unknown. Like Beetle 0e58788 `pgxp_gte.c`, this repeats the
     /// projection beside the console's.
-    pub(crate) fn precise(&self, word: u32) -> ([Precise; 3], usize) {
+    pub(crate) fn precise(&self, word: u32, squeeze: u32) -> ([Precise; 3], usize) {
         let count = match word & 63 {
             0 | 1 => 1,
             0x30 => 3,
@@ -203,10 +204,11 @@ impl Gte {
             // The division saturates where depth is at most half of H.
             let h = f64::from(self.control[26] as u16);
             let z = view[2].clamp(h / 2., 65535.);
-            let [x, y] = [0, 1].map(|axis| {
+            let squeeze = f64::from(squeeze) / f64::from(UNSQUEEZED);
+            let [x, y] = [(0, squeeze), (1, 1.)].map(|(axis, squeeze)| {
                 let offset = f64::from(self.control[24 + axis] as i32) / 65536.;
                 let eye = view[axis].clamp(least, 32767.);
-                (offset + eye * h / z).clamp(-1024., 1023.)
+                (offset + eye * h / z * squeeze).clamp(-1024., 1023.)
             });
             Precise { x, y, z }
         };
@@ -281,6 +283,7 @@ mod tests {
             let mode = Mode {
                 shift: if word & 1 != 0 { 12 } else { 0 },
                 ir_min: if word & 2 != 0 { 0 } else { -32768 },
+                squeeze: UNSQUEEZED,
             };
             let field = |bit: u32| (word >> bit & 3) as usize;
             let transform = gte.transform(field(2), field(4));

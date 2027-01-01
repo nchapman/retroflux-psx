@@ -7,6 +7,7 @@ use crate::dma::DmaBus;
 use crate::media::DATA_BYTES;
 use crate::patch::unpack::{FORMATS, unpack};
 use crate::patch::{Feature, port};
+use crate::widescreen::Widescreen;
 use std::ops::Range;
 
 impl System {
@@ -14,6 +15,17 @@ impl System {
     pub(crate) fn patch_game(&mut self, on: Vec<Feature>) {
         self.patches.choose(on);
         self.find_patches();
+    }
+
+    /// Before power-on, choose how wide pictures are.
+    pub(crate) fn widen(&mut self, wide: Option<Widescreen>) {
+        self.patches.widen(wide);
+        self.mount_patches();
+    }
+
+    /// Width over height of the picture, if it is a wider one.
+    pub(crate) fn wide_aspect(&self) -> Option<f32> {
+        self.patches.widescreen().map(|wide| wide.aspect)
     }
 
     /// Before power-on, for the disc that is in the drive.
@@ -26,6 +38,7 @@ impl System {
 
     fn mount_patches(&mut self) {
         self.bus.fast_io = self.patches.does(Feature::FastIo);
+        self.bus.squeeze = self.patches.squeeze();
         self.patches.mount(&mut self.bus.devices.memory);
     }
 }
@@ -614,6 +627,53 @@ mod tests {
         off.run_frame(0).unwrap();
         assert_eq!(result(&off), 1);
         assert!(off.cpu.reg(16) > 1000);
+    }
+
+    #[test]
+    fn widescreen_squeezes_what_a_patch_says_or_any_game_if_asked() {
+        const WIDE: &[Patch] = &[Patch {
+            feature: Feature::Widescreen,
+            data: &[Data {
+                at: COUNT,
+                words: 5,
+            }],
+            ..patch(RETURN)
+        }];
+        let squeeze = |system: &System| {
+            let memory = &system.bus.devices.memory;
+            system.bus.squeeze.now(|word| memory.read(word, 4))
+        };
+        let chosen = |any_game| {
+            Some(Widescreen {
+                aspect: 16. / 9.,
+                squeeze: 49152,
+                any_game,
+            })
+        };
+        for any_game in [false, true] {
+            let mut system = game(WIDE, false);
+            system.widen(chosen(any_game));
+            assert_eq!(system.wide_aspect(), Some(16. / 9.));
+            system.run_frame(0).unwrap();
+            assert_eq!(system.bus.devices.memory.read(0x80_0010, 4), 49152);
+            assert_eq!(squeeze(&system), 65536);
+            system.bus.devices.memory.write(0x80_0000, 4, 1);
+            assert_eq!(squeeze(&system), 49152);
+            // A state brings the scale of the screen that it was made for.
+            system.bus.devices.memory.write(0x80_0010, 4, 24576);
+            system.run_frame(0).unwrap();
+            assert_eq!(system.bus.devices.memory.read(0x80_0010, 4), 49152);
+
+            let mut other = game(&[], false);
+            other.widen(chosen(any_game));
+            assert_eq!(other.wide_aspect().is_some(), any_game);
+            assert_eq!(squeeze(&other), if any_game { 49152 } else { 65536 });
+        }
+        let mut off = game(WIDE, false);
+        off.run_frame(0).unwrap();
+        off.bus.devices.memory.write(0x80_0000, 4, 1);
+        assert_eq!((off.wide_aspect(), squeeze(&off)), (None, 65536));
+        assert_eq!(off.bus.devices.memory.read(CALL, 4), 0x0c00_0800);
     }
 
     fn numbered(count: u8) -> Vec<[u8; SECTOR_BYTES]> {

@@ -1378,3 +1378,18 @@ fn loose_palette_and_setup_charges_match_exact_per_command() {
         }
     }
 }
+
+#[test]
+fn what_a_patch_draws_takes_no_time_even_after_a_restore() {
+    let tile = [0x6000_00ff, 0, 0x0010_0010];
+    let mut free = ready();
+    let before = free.credit;
+    free.write_free(tile[0]);
+    free = restored(&free);
+    free.write_free(tile[1]);
+    free.write_free(tile[2]);
+    assert_eq!((free.credit, free.free), (before, 0));
+    send(&mut free, &tile);
+    assert!(free.credit < before);
+    assert_eq!(free.canvas.vram[0], 0x1f);
+}

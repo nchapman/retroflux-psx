@@ -29,7 +29,12 @@ pub struct Gte {
 struct Mode {
     shift: u32,
     ir_min: i32,
+    /// See [`Gte::execute_squeezed`].
+    squeeze: u32,
 }
+
+/// The console's own pictures are as wide as it projects them.
+pub(crate) const UNSQUEEZED: u32 = 1 << 16;
 
 impl Gte {
     /// MFC2/SWC2 read, including the screen FIFO mirror and packed IR views.
@@ -113,11 +118,20 @@ impl Gte {
     /// Unassigned functions clear FLAG but introduce no additional latency.
     #[must_use]
     pub fn execute(&mut self, word: u32) -> u64 {
+        self.execute_squeezed(word, UNSQUEEZED)
+    }
+
+    /// The same, but have projected vertices only `squeeze` / 65536 as far to
+    /// either side. On a screen that is wider by as much, they show more of the
+    /// world in its right shape. Beetle does this in `TransformXY`.
+    #[must_use]
+    pub(crate) fn execute_squeezed(&mut self, word: u32, squeeze: u32) -> u64 {
         #[cfg(feature = "profile")]
         crate::profile::add(crate::profile::Counter::GteCommands, 1);
         let mode = Mode {
             shift: if word & (1 << 19) != 0 { 12 } else { 0 },
             ir_min: if word & (1 << 10) != 0 { 0 } else { -32768 },
+            squeeze,
         };
         self.control[31] = 0;
         let op = word & 63;

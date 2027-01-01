@@ -19,7 +19,7 @@ mod state;
 mod tests;
 mod toolkit;
 
-use crate::gte::Gte;
+use crate::gte::{Gte, UNSQUEEZED};
 use crate::precision::{Move, Source, Tag};
 use bytemuck::{Pod, Zeroable};
 use cop0::{CAUSE, Exception, SR};
@@ -47,6 +47,11 @@ pub trait Bus {
     /// patches.
     fn patch_run(&mut self) -> Option<&mut PatchRun> {
         None
+    }
+
+    /// How much narrower to project vertices. See `Gte::execute_squeezed`.
+    fn squeeze(&self) -> u32 {
+        UNSQUEEZED
     }
 
     /// Service deadlines through an MMIO transaction's absolute CPU timestamp.

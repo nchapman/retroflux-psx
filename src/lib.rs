@@ -22,6 +22,7 @@ pub mod profile;
 pub mod spu;
 pub mod system;
 pub mod timers;
+mod widescreen;
 #[cfg(feature = "timing-controls")]
 use system::timing;
 
@@ -53,6 +54,7 @@ use retroflux_sdk::{
 #[cfg(feature = "hardware")]
 use retroflux_sdk::{Output, RendererAccess, Renderers};
 use system::System;
+use widescreen::Widescreen;
 
 // Beetle PSX input.c (see NOTICE-Beetle): descriptor order is the active-high
 // serial pad bitmap. Port two is optional for playtesting.
@@ -104,14 +106,15 @@ fn buttons(pad: Joypad) -> u16 {
 
 // rhi/rhi_intf.c: the corrected aspect starts as float, then rounds back
 // to float after each double-precision scale. Smart crop only shortens 240p.
-fn mode(width: u32, height: u32, clocks: u32, interlaced: bool) -> AvInfo {
+fn mode(width: u32, height: u32, clocks: u32, interlaced: bool, wide: Option<f32>) -> AvInfo {
     let horizontal = (f64::from(4.0_f32 / 3.0) * (f64::from(clocks) / 2800.0)) as f32;
     let aspect = f64::from(horizontal) * (240.0 / f64::from(height.min(240)));
     AvInfo {
         geometry: Geometry {
             width,
             height,
-            aspect_ratio: Some(aspect as f32),
+            // As in Beetle, a wider shape is that of the picture as it is.
+            aspect_ratio: Some(wide.unwrap_or(aspect as f32)),
         },
         // Beetle starts in NTSC interlaced timing, not 60000/1001.
         frames_per_second: if interlaced { 59.940 } else { 59.826 },
@@ -207,6 +210,7 @@ impl Core {
             native_height.try_into()?,
             clocks,
             interlaced,
+            self.system.wide_aspect(),
         );
         next.geometry.height = height.try_into()?;
         if next == self.av {
@@ -410,6 +414,8 @@ impl Emulator for Core {
         )
         .labels(&["Enabled", "Disabled"])
         .startup_only(),
+        widescreen::OPTIONS[0],
+        widescreen::OPTIONS[1],
         #[cfg(feature = "timing-controls")]
         timing::ISSUE,
         #[cfg(feature = "timing-controls")]
@@ -489,6 +495,7 @@ impl Emulator for Core {
         let mut system = System::load_configured(BIOS_NAME, bios, discs, socket2(options))?;
         let setting = config.option(DISC).ok_or("missing disc command")?;
         let disc_menu = disc_menu::Menu::boot(&mut system, setting)?;
+        system.widen(Widescreen::chosen(options));
         system.patch_game(features(options));
         system
             .controllers()
@@ -498,9 +505,10 @@ impl Emulator for Core {
         #[cfg(feature = "timing-controls")]
         system.configure_timing(options)?;
         let cpu_notice = choose_cpu(&mut system, options);
+        let av = mode(320, 240, 2560, true, system.wide_aspect());
         Ok(Self {
             system,
-            av: mode(320, 240, 2560, true),
+            av,
             disc_menu,
             cpu_notice,
             told: None,
@@ -669,24 +677,30 @@ mod tests {
         let mut gpu = gpu::Gpu::default();
         gpu.write(0x1f80_1814, 0x0600_0000 | (3169 << 12) | 608);
         assert_eq!(gpu.crop_clocks(), 2561);
-        let av = mode(320, 240, gpu.crop_clocks(), false);
+        let av = mode(320, 240, gpu.crop_clocks(), false, None);
         assert_eq!(av.frames_per_second, 59.826);
         assert_ne!(
             av.geometry.aspect_ratio,
-            mode(320, 240, 2560, true).geometry.aspect_ratio
+            mode(320, 240, 2560, true, None).geometry.aspect_ratio
         );
-        let boot = mode(640, 236, 2560, true);
+        let boot = mode(640, 236, 2560, true, None);
         assert_eq!(boot.geometry.aspect_ratio, Some(1.2397095));
         assert_eq!(boot.frames_per_second, 59.940);
     }
 
     #[test]
     fn smart_crop_corrects_short_progressive_windows_not_woven_fields() {
-        let base = mode(320, 240, 2560, true).geometry.aspect_ratio.unwrap();
+        let base = mode(320, 240, 2560, true, None)
+            .geometry
+            .aspect_ratio
+            .unwrap();
         assert_eq!(base.to_bits(), 0x3f9c_09c1);
-        assert_eq!(mode(640, 472, 2560, true).geometry.aspect_ratio, Some(base));
         assert_eq!(
-            mode(320, 224, 2560, false).geometry.aspect_ratio,
+            mode(640, 472, 2560, true, None).geometry.aspect_ratio,
+            Some(base)
+        );
+        assert_eq!(
+            mode(320, 224, 2560, false, None).geometry.aspect_ratio,
             Some((f64::from(base) * (240.0 / 224.0)) as f32)
         );
     }

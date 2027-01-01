@@ -63,7 +63,9 @@ Port these from Beetle PSX's Patch Manager. [How they work](PLAN.md#game-patches
 
 - [x] Fast loading in Ridge Racer, Ridge Racer Revolution, Wipeout, Final
   Fantasy VII and Burning Road.
-- [ ] Widescreen and longer drawing distances.
+- [x] Widescreen in Ridge Racer, Ridge Racer Revolution, Wipeout and Burning
+  Road, and without a patch in any other game.
+- [ ] Longer drawing distances.
 - [ ] Higher frame rates.
 
 ## Stock acceptance contract

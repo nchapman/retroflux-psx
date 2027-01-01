@@ -21,6 +21,7 @@ use crate::patch::{Patches, port};
 use crate::precision::{Move, Tag, Tracker};
 use crate::spu::CYCLES_PER_SAMPLE;
 use crate::timers::Timers;
+use crate::widescreen::Squeeze;
 use devices::Devices;
 use retroflux_recompiler::CodeMap;
 use std::borrow::Cow;
@@ -60,6 +61,7 @@ struct SystemBus {
     drive_first: bool,
     /// Whether patches may have sectors without waiting for the drive.
     fast_io: bool,
+    squeeze: Squeeze,
     /// While a patch runs.
     patch_run: PatchRun,
 }
@@ -93,6 +95,7 @@ impl System {
                 dma_elapsed: 0,
                 drive_first: false,
                 fast_io: false,
+                squeeze: Squeeze::Never,
                 patch_run: PatchRun::default(),
                 discs: Vec::new(),
                 selected: 0,
@@ -755,6 +758,12 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
     fn patch_run(&mut self) -> Option<&mut PatchRun> {
         let has_patches = self.bus.devices.memory.has_patches();
         has_patches.then_some(&mut self.bus.patch_run)
+    }
+
+    #[inline(always)]
+    fn squeeze(&self) -> u32 {
+        let memory = &self.bus.devices.memory;
+        self.bus.squeeze.now(|word| memory.read(word, 4))
     }
 
     fn project_vertex(&mut self, tag: Tag) {

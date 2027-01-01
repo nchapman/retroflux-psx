@@ -1,7 +1,7 @@
 //! Stock PSX DMA, ported from Mednafen / Beetle PSX `mednafen/psx/dma.c`
 //! (libretro/beetle-psx-libretro 0e58788ab10521f18a96c5b0a956589044a7c6c1,
-//! GPL-2.0-or-later). No patch-memory lanes or PGXP hooks. With
-//! loose timing transfers run ahead.
+//! GPL-2.0-or-later). No PGXP hooks. Of patch memory, only lists for the
+//! GPU. With loose timing transfers run ahead.
 //!
 //! The machine advances the GPU and MDEC first, then calls [`Dma::advance`]
 //! at each DMA event and immediately before DMA register writes. After each
@@ -9,6 +9,8 @@
 //! CPU lines or doing another transaction. Reads do not run the controller.
 
 mod state;
+
+use crate::bus::PATCH_BYTES;
 
 #[cfg(test)]
 mod tests;
@@ -77,6 +79,12 @@ pub trait DmaBus {
     fn gpu_write_run(&mut self, _address: u32, _count: u32) -> u32 {
         0
     }
+    /// A word of the memory that a game's patches have, by 24-bit address.
+    fn patch_read(&mut self, _address: u32) -> Option<u32> {
+        None
+    }
+    /// Submit GP0 data from there. Drawing it takes none of the console's time.
+    fn gpu_write_free(&mut self, _value: u32) {}
     /// Read GPU transfer data.
     fn gpu_read(&mut self) -> u32;
     /// Consume a word from the CD data FIFO.
@@ -477,6 +485,8 @@ impl Transfer {
         self.clocks += i64::from(clocks);
         let mut outcome = Outcome::Pending;
         let loose = bus.loose();
+        // Only a list that leads back to itself could take this many.
+        let mut free_steps = PATCH_BYTES / 4;
         while self.busy()
             && if loose {
                 self.runs_ahead(index, bus)
@@ -512,16 +522,14 @@ impl Transfer {
                 }
             }
             if self.cursor & 0x80_0000 != 0 {
-                outcome = Outcome::Fault;
-                break;
-            }
-            if header {
+                free_steps = free_steps.saturating_sub(1);
+                if free_steps == 0 || !self.patch_step(index, header, bus) {
+                    outcome = Outcome::Fault;
+                    break;
+                }
+            } else if header {
                 let word = bus.ram_read(self.cursor & RAM_MASK & !3);
-                self.cursor = (self.cursor + 4) & ADDRESS;
-                #[cfg(feature = "profile")]
-                crate::profile::add(crate::profile::Counter::DmaListHeaders, 1);
-                self.remaining = (word >> 24) as u16;
-                self.base = word & ADDRESS;
+                self.take_header(word);
                 self.clocks -= if self.remaining == 0 { 10 } else { 15 };
             } else if !(loose && index == GPU && self.send_run(bus))
                 && !(index == MDEC_OUT && self.receive_run(bus))
@@ -548,6 +556,34 @@ impl Transfer {
         // Only debt survives a stall or idle interval.
         self.clocks = self.clocks.min(0);
         outcome
+    }
+
+    fn take_header(&mut self, word: u32) {
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaListHeaders, 1);
+        self.cursor = (self.cursor + 4) & ADDRESS;
+        self.remaining = (word >> 24) as u16;
+        self.base = word & ADDRESS;
+    }
+
+    /// One word of a list in the memory of a game's patches, which takes none
+    /// of the console's time. Nothing else may be there.
+    fn patch_step(&mut self, index: usize, header: bool, bus: &mut impl DmaBus) -> bool {
+        const TO_GPU: u32 = LIST | FROM_RAM;
+        if index != GPU || self.control & (TO_GPU | BLOCK | CHOP | 2) != TO_GPU {
+            return false;
+        }
+        let Some(word) = bus.patch_read(self.cursor & !3) else {
+            return false;
+        };
+        if header {
+            self.take_header(word);
+        } else {
+            bus.gpu_write_free(word);
+            self.cursor = (self.cursor + 4) & ADDRESS;
+            self.remaining -= 1;
+        }
+        true
     }
 
     fn at_end(&mut self) -> bool {

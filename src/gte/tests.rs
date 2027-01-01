@@ -1,4 +1,5 @@
 use super::Gte;
+use crate::gte::UNSQUEEZED;
 
 const SF: u32 = 1 << 19;
 const LM: u32 = 1 << 10;
@@ -251,7 +252,7 @@ fn precise_projection_agrees_with_the_console_before_rounding() {
             g.write_data(i * 2, (x & 0xffff) | (y << 16));
             g.write_data(i * 2 + 1, random(1000) as u32);
         }
-        let (vertices, count) = g.precise(0x30 | SF);
+        let (vertices, count) = g.precise(0x30 | SF, UNSQUEEZED);
         assert_eq!(count, 3);
         let _ = g.execute(0x30 | SF);
         for (i, v) in vertices.into_iter().enumerate() {
@@ -277,14 +278,14 @@ fn only_shifted_projections_have_precise_vertices_but_all_push_the_fifo() {
         (0x30, 3),
         (0x06 | SF, 0),
     ] {
-        let (vertices, pushed) = g.precise(word);
+        let (vertices, pushed) = g.precise(word, UNSQUEEZED);
         assert_eq!(pushed, count, "{word:x}");
         if word & SF == 0 {
             assert_eq!(vertices, [Default::default(); 3], "{word:x}");
         }
     }
     // Without depth or a projection plane, nothing usable comes out.
-    let ([vertex, ..], _) = g.precise(1 | SF);
+    let ([vertex, ..], _) = g.precise(1 | SF, UNSQUEEZED);
     let _ = g.execute(1 | SF);
     let packed = g.read_data(14);
     assert_eq!(
@@ -311,7 +312,7 @@ fn vertices_near_the_camera_keep_their_precise_position() {
         g.write_data(0, (x & 0xffff) | (y << 16));
         g.write_data(1, (245 + random(75)) as u32);
         let word = 1 | SF | if i % 2 == 0 { LM } else { 0 };
-        let ([vertex, ..], _) = g.precise(word);
+        let ([vertex, ..], _) = g.precise(word, UNSQUEEZED);
         let _ = g.execute(word);
         let packed = g.read_data(14);
         assert!(
@@ -319,5 +320,35 @@ fn vertices_near_the_camera_keep_their_precise_position() {
             "{vertex:?} {packed:x}"
         );
         assert!(i % 2 != 0 || (vertex.x >= 0. && vertex.y >= 0.));
+    }
+}
+
+#[test]
+fn a_squeezed_projection_moves_only_x_towards_the_middle() {
+    let mut plain = Gte::default();
+    for (reg, value) in [
+        (0, 4096),
+        (2, 4096),
+        (4, 4096),
+        (24, 160 << 16),
+        (25, 120 << 16),
+    ] {
+        plain.write_control(reg, value);
+    }
+    plain.write_control(26, 200);
+    plain.write_data(0, 80 << 16 | (-100_i16 as u16 as u32));
+    plain.write_data(1, 200);
+    let mut wide = plain;
+    let (exact, _) = wide.precise(SF, 49152);
+    assert_eq!(plain.execute(SF), wide.execute_squeezed(SF, 49152));
+    let screen = |gte: &Gte| {
+        let xy = gte.read_data(14);
+        (i32::from(xy as i16), xy >> 16)
+    };
+    assert_eq!(screen(&plain), (60, 200));
+    assert_eq!(screen(&wide), (85, 200));
+    assert!((exact[0].x - 85.).abs() < 0.01 && (exact[0].y - 200.).abs() < 0.01);
+    for reg in (0..32).filter(|reg| !matches!(reg, 14 | 15)) {
+        assert_eq!(plain.read_data(reg), wide.read_data(reg), "{reg}");
     }
 }

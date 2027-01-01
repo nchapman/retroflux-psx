@@ -172,6 +172,21 @@ patch does, not by game.
 Beetle has the same patches on in the `shared-psx` and `fast-io-*` acceptance
 suites, so those compare them.
 
+### Widescreen
+
+The console draws as many pixels as ever, and the frontend shows them wider.
+The GTE projects vertices closer to the middle by as much (`Gte::project`), so
+more fits at the sides. That changes what a game reads back, so unlike the
+enhanced pictures this can change how a game runs.
+
+- A game's patch keeps a word that says whether the picture is one to widen.
+  The GTE looks at it for each projection. The patch also narrows the game's 2D,
+  in drawing lists of its own.
+- Those lists are in the memory of patches. The GPU's DMA follows them there and
+  takes no time for it, nor does the GPU for drawing them.
+- Without a patch, the GTE always projects that way, if the player asks for it.
+- The scale is a setting, not part of a state, so states move between shapes.
+
 ## Design for branching from day one
 
 Use a versioned, content- and configuration-bound state layout. Each device

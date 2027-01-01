@@ -63,7 +63,7 @@ impl Cpu {
                     + if B::TRACKS_VERTICES {
                         self.project_tracked(bus, word)
                     } else {
-                        self.registers.gte.execute(word)
+                        self.registers.gte.execute_squeezed(word, bus.squeeze())
                     };
                 Ok(Flow::Next)
             }
@@ -77,8 +77,9 @@ impl Cpu {
     #[inline(never)]
     fn project_tracked(&mut self, bus: &mut impl Bus, word: u32) -> u64 {
         // Compute from the inputs that the command is about to overwrite.
-        let (vertices, count) = self.registers.gte.precise(word);
-        let cycles = self.registers.gte.execute(word);
+        let squeeze = bus.squeeze();
+        let (vertices, count) = self.registers.gte.precise(word, squeeze);
+        let cycles = self.registers.gte.execute_squeezed(word, squeeze);
         for (i, vertex) in vertices.into_iter().take(count).enumerate() {
             let packed = self.registers.gte.read_data(15 - count + i);
             bus.project_vertex(Tag::new(packed, vertex));

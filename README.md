@@ -78,6 +78,26 @@ Set
 `retroflux_psx_fast_io` to `disabled` for the drive's own speed.
 [How patches work](PLAN.md#game-patches).
 
+## Widescreen (playtesting only)
+
+**Widescreen** shows more at the sides at 16:9, 16:10, 21:9 or 32:9. It is off
+by default, needs a reload, and works with the enhanced graphics above. Set the
+frontend's aspect ratio to the one the core provides.
+
+These US games have a patch, from Beetle PSX, that also keeps their 2D in shape
+and moves it to the edges. Their menus stay 4:3.
+
+- Burning Road
+- Ridge Racer
+- Ridge Racer Revolution
+- Wipeout
+
+**Widescreen in all other games too** is a second option. It widens only what a
+game draws in 3D. Menus, text and backgrounds are stretched, and some games
+leave gaps at the sides, where they expect nothing to be seen. Spyro the
+Dragon looks right in the scene we checked; Crash Bandicoot has gaps.
+[How it works](PLAN.md#widescreen).
+
 ## Multi-disc games (playtesting only)
 
 On macOS and Linux, launch the `.m3u` playlist, not an individual

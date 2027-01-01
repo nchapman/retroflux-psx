@@ -208,7 +208,8 @@ impl<B: Compiled> Machine for Session<'_, B> {
         match Task::decode(id) {
             Task::Command(word) => {
                 wait(self.cpu.gte_done);
-                self.cpu.gte_done = clock.now() + geometry.execute(word);
+                let cycles = geometry.execute_squeezed(word, self.bus.squeeze());
+                self.cpu.gte_done = clock.now() + cycles;
                 0
             }
             Task::WaitGeometry => {

@@ -9,7 +9,7 @@ pub(crate) fn mounted() -> Core {
         cpu_notice: None,
         told: None,
         system,
-        av: mode(320, 240, 2560, true),
+        av: mode(320, 240, 2560, true, None),
     }
 }
 

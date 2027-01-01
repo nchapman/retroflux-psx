@@ -5,7 +5,7 @@ use crate::{bus::MemoryState, cd::Drive, frontio::SerialState, gpu::Gpu, mdec::M
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const PROFILE: &[u8; 8] = b"PSX-US01";
-const VERSION: u16 = 13;
+const VERSION: u16 = 14;
 // Old open trays always retained a selection. Only the new open, empty
 // state needs a spare bit in the eight-slot index.
 const OPEN_EMPTY: u8 = 0x80;
@@ -217,7 +217,7 @@ mod tests {
                 cpu_notice: None,
                 told: None,
                 system,
-                av: mode(320, 240, 2560, true),
+                av: mode(320, 240, 2560, true, None),
             };
             let id = core.disc_id();
             core.reset().unwrap();
@@ -247,7 +247,7 @@ mod tests {
                 cpu_notice: None,
                 told: None,
                 system,
-                av: mode(320, 240, 2560, true),
+                av: mode(320, 240, 2560, true, None),
             }
         };
         let pad = (PAD2, "enabled");

@@ -50,7 +50,7 @@ impl Emulator for Visitor {
 
 fn size(width: usize, height: usize) -> AvInfo {
     let [width, height] = [width, height].map(|v| v as u32);
-    crate::mode(width, height, 2560, true)
+    crate::mode(width, height, 2560, true, None)
 }
 
 /// The last frame, as [`presented`] has it.
