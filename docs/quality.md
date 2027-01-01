@@ -248,7 +248,9 @@ cycle count closely.
 `mise run verify` sets `retroflux_psx_cpu=interpreter`, though the recompiler is
 the default. The recompiler's timing differs, so its frames are not expected
 to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
-release builds are fast in either.
+release builds are fast in either. That writes the shared profile, which ARM64
+uses. x86-64 and 32-bit ARM have [their own](https://github.com/nchapman/retroflux-sdk/blob/17ca5fbc016beb65b20338e726b80c7dd137989b/docs/pgo.md#how-it-works),
+recorded in an emulator. Record all three again when one is out of date.
 
 ### How accurate is accurate enough
 

@@ -20,10 +20,9 @@ permissions:
 jobs:
   release:
     if: ${{ !github.event.deleted }}
-    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@4d6f7d9666a8cc42d4ab1b8b3b85bb77ae41108e
+    uses: nchapman/retroflux-sdk/.github/workflows/package-release.yml@17ca5fbc016beb65b20338e726b80c7dd137989b
     with:
       tag: ${{ inputs.tag || github.ref_name }}
       publish: ${{ github.event_name == 'push' || inputs.publish }}
-      # The existing profiles predate the new GPU and disc paths.
-      pgo: false
-      recipe: '4d6f7d9666a8cc42d4ab1b8b3b85bb77ae41108e'
+      pgo: true
+      recipe: '17ca5fbc016beb65b20338e726b80c7dd137989b'
