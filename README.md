@@ -104,10 +104,10 @@ Dragon looks right in the scene we checked; Crash Bandicoot has gaps.
 above. It is off by default, needs a reload, and works with widescreen. It
 also comes from Beetle PSX.
 
-It takes more work, mostly on every other frame. On our handheld test board,
-Ridge Racer averages 11 to 16 ms a frame in races, within the 16.7 ms that
-there is, but single frames take 20 ms or more. Wipeout averages up to 20 ms
-early in a race, so it slows down there.
+It takes more work, mostly on every other frame. On our ARM test board, Ridge
+Racer and Wipeout average up to 13 ms a frame over ten seconds of a race,
+within the 16.7 ms that there is. About one frame in five takes longer than
+that, often 20 ms or more, so slow handhelds may stutter.
 
 ## Multi-disc games (playtesting only)
 
@@ -197,7 +197,7 @@ required BIOS. Metadata generation is not a conformance test.
 follow the [gameplay guide](suites/gameplay/README.md). Review every path in
 your untracked `retroflux.local.toml` against the [example](retroflux.local.example.toml)
 before authorizing native code. After `build:export`, `mise run doctor` checks
-local readiness; `mise run verify` rebuilds and replays all 60 routes, including
+local readiness; `mise run verify` rebuilds and replays all 64 routes, including
 40 in [shared-psx](suites/gameplay/README.md#shared-gameplay-acceptance).
 Only a full comparison on every required channel can establish gameplay parity.
 

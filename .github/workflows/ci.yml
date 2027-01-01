@@ -71,6 +71,7 @@ jobs:
           cache: false
 
       - run: mise run check
+      - run: mise exec cargo-deny@0.22.3 -- mise run audit
       - name: Report native coverage
         run: |
           mise exec -- rustup component add llvm-tools-preview
