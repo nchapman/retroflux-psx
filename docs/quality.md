@@ -263,7 +263,7 @@ than an interpreter with a tiny timing error**:
    [drift.json](../suites/gameplay/drift.json).
 2. Over all routes, about as many pass as with a 1% error in CPU cost, and no
    more get stuck. The task does not check this. Compare the scores that
-   `tools/drift.py --output` writes.
+   `tools/drift.py --full --output` writes.
 3. Players see no crash, hang, broken picture or bad sound that the interpreter
    does not have too. This matters most and is tested least: `verify:drift`
    ignores sound, and a stuck replay may only be a press at the wrong moment.
@@ -451,9 +451,12 @@ A run **passes** if all of these hold:
 We chose these limits after seeing the first results. They sort routes and are
 not a measure of accuracy. Sound is not compared.
 
-Each route also runs on the interpreter without changes (which has to match
-itself on every frame), with four small timing errors, and without any presses.
-That gives four groups:
+To save time, the task replays each route on the interpreter and the recompiler
+only. A route that newly drifts runs again on the interpreter: without changes
+(which has to match itself on every frame), with four small timing errors, and
+without any presses. `--full` does that for every route. Use it after adding
+routes, as only it finds those that pass without their presses. That gives four
+groups:
 
 | Group | Meaning |
 | --- | --- |
@@ -462,7 +465,7 @@ That gives four groups:
 | Fragile | A timing error makes the interpreter drift too. The recompiler may still have a bug, but this route cannot tell. |
 | No evidence | No timing error changes a picture, or the route passes without its presses. |
 
-The 60 routes take about 16 minutes on an M-series Mac. It prints each route as
+The 60 routes take about four minutes on a 16-core M-series Mac. It prints each route as
 it finishes, and exits 1 if one drifts that
 [drift.json](../suites/gameplay/drift.json) does not list, or 2 if one could
 not run. Being listed does not make a drift right, and a listed route can get
@@ -470,7 +473,7 @@ worse without failing. For one game, use the player that the task built:
 
 ```sh
 python3 -B tools/drift.py --player target/controls/release/examples/aligned \
-  --route ntsc/devildice --logs .retroflux/drift
+  --route ntsc/devildice --full --logs .retroflux/drift
 ```
 
 The logs have a line for each frame: the reference frame that it belongs to,

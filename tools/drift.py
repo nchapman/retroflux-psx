@@ -2,10 +2,10 @@
 """Find the games that play differently on the recompiler.
 
 Replays the frozen NTSC routes with each press on the frame where the game is
-ready for it, and compares the pictures with the interpreter's. Slightly wrong
-interpreters show which routes any change of timing would upset. Fails if a
-route drifts that suites/gameplay/drift.json does not list. See
-docs/quality.md."""
+ready for it, and compares the pictures with the interpreter's. Fails if a route
+drifts that suites/gameplay/drift.json does not list. Only those, or all with
+--full, are replayed by slightly wrong interpreters too, which show whether any
+change of timing would upset them. See docs/quality.md."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -31,6 +31,7 @@ GROUPS = {
     'clean': 'plays the same',
     'suspect': 'only the recompiler drifts',
     'fragile': 'a slightly wrong interpreter drifts too, so this cannot tell',
+    'drifts': 'as listed, and not replayed with timing errors',
     'no evidence': 'no nudge changes anything, or the route passes without its presses',
 }
 
@@ -52,6 +53,12 @@ def group(scores):
     if not nudges:
         return 'no evidence'
     return 'suspect' if all(map(passes, nudges)) else 'fragile'
+
+
+def verdict(scores):
+    if 'mute' in scores:
+        return group(scores)
+    return 'clean' if passes(scores['recompiler']) else 'drifts'
 
 
 def judge(groups, known):
@@ -102,6 +109,12 @@ def routes(suites):
     return found
 
 
+def quick(command):
+    """Only what decides whether a route drifts: the interpreter and the recompiler."""
+    first = command.index('--run')
+    return [*command[:first + 2], '--controls', 'off']
+
+
 def take_over(command, frames):
     """The same runs, but each from the interpreter's state after each frame."""
     first = command.index('--run')
@@ -131,12 +144,12 @@ def play(player, route, command, logs, running, expected=RUNS):
     return scores
 
 
-def play_all(player, found, logs, jobs):
+def play_all(player, found, logs, jobs, expected=RUNS):
     """Print each route as it finishes. A run takes a while."""
     results, running, start = {}, set(), time.monotonic()
     print(f'{len(found)} routes, {jobs} at a time', flush=True)
     with ThreadPoolExecutor(jobs) as pool:
-        waiting = {pool.submit(play, player, route, command, logs, running): route
+        waiting = {pool.submit(play, player, route, command, logs, running, expected): route
                    for route, command in found.items()}
         try:
             for count, future in enumerate(as_completed(waiting), 1):
@@ -147,7 +160,7 @@ def play_all(player, found, logs, jobs):
                 # The first few to finish say little about the rest.
                 guess = f', about {left / 60:.0f} left' if count >= 2 * jobs else ''
                 print(f'[{count}/{len(found)}, {spent / 60:.1f} min{guess}] '
-                      f"{route}: {group(scores)} ({describe(scores['recompiler'])})", flush=True)
+                      f"{route}: {verdict(scores)} ({describe(scores['recompiler'])})", flush=True)
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             for process in list(running):
@@ -182,7 +195,9 @@ def main():
                         help='for one route: start from the interpreter after each of these '
                              'frames (comma-separated), to find where a drift begins')
     parser.add_argument('--output', type=Path, help='write all scores as JSON')
-    parser.add_argument('--jobs', type=int, default=6)
+    parser.add_argument('--full', action='store_true',
+                        help='replay every route with the timing errors too')
+    parser.add_argument('--jobs', type=int, default=8)
     args = parser.parse_args()
     if args.takeover and (len(args.route or ()) != 1 or args.output):
         parser.error('--takeover needs exactly one --route, and no --output')
@@ -199,14 +214,23 @@ def main():
         if args.takeover:
             trace(player, args.route[0], found[args.route[0]], logs, args.takeover)
             return 0
-        results = play_all(player, found, logs, args.jobs)
+        if args.full:
+            results = play_all(player, found, logs, args.jobs)
+        else:
+            results = play_all(player, {route: quick(command) for route, command in found.items()},
+                               logs, args.jobs, ['recompiler'])
+            drifting = {route: verdict(scores) for route, scores in results.items()}
+            new, _ = judge(drifting, known['known'])
+            if new:
+                print('\nNew drifts, now with the timing errors:')
+                results |= play_all(player, {route: found[route] for route in new}, logs, args.jobs)
         if args.output:
             args.output.write_text(json.dumps(results, indent=1) + '\n')
     except (OSError, KeyError, TypeError, ValueError, RuntimeError,
             subprocess.TimeoutExpired) as error:
         print(f'blocked: {error}', file=sys.stderr)
         return 2
-    groups = {route: group(scores) for route, scores in results.items()}
+    groups = {route: verdict(scores) for route, scores in results.items()}
     for name, meaning in GROUPS.items():
         members = [route for route, g in groups.items() if g == name]
         print(f'\n{name}: {len(members)} ({meaning})')

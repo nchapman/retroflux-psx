@@ -28,7 +28,7 @@ struct Arguments {
 
 impl Arguments {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, CoreError> {
-        const FLAGS: [&str; 8] = [
+        const FLAGS: [&str; 9] = [
             "--disc",
             "--bios",
             "--recording",
@@ -37,6 +37,7 @@ impl Arguments {
             "--reference",
             "--log",
             "--pictures",
+            "--controls",
         ];
         let (mut flags, mut runs) = (BTreeMap::new(), Vec::new());
         while let Some(flag) = args.next() {
@@ -265,14 +266,20 @@ fn main() -> Result<(), CoreError> {
         println!("{}", json!({"run": name, "score": score}));
         Ok(score)
     };
-    if !run("self", exact, Input::Follow)?.perfect() {
+    // Whether to also show that the reference repeats and needs its presses.
+    let controls = match args.flags.get("--controls").map(String::as_str) {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err("--controls is on or off".into()),
+    };
+    if controls && !run("self", exact, Input::Follow)?.perfect() {
         return Err("the reference does not match itself".into());
     }
     for (name, choices) in &args.runs {
         run(name, choices, Input::Follow)?;
     }
     // Runs that take over only look for the start of a known difference.
-    if starts.keys().all(|&frame| frame == 0) {
+    if controls && starts.keys().all(|&frame| frame == 0) {
         run("mute", exact, Input::Mute)?;
     }
     Ok(())

@@ -45,7 +45,7 @@ run = "sh tools/lab.sh --local retroflux.local.toml doctor --group acceptance"
 [tasks.verify]
 description = "Build the release candidate and replay all acceptance suites with trusted local cores"
 depends = ["build:export"]
-run = "sh tools/lab.sh --local retroflux.local.toml verify"
+run = "sh tools/lab.sh --local retroflux.local.toml verify --jobs 8"
 
 [tasks."verify:fast"]
 description = "Fail if the recompiler strays further from the interpreter than agreed (all NTSC routes)"

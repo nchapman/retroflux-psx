@@ -50,6 +50,17 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(drift.group(scores(mute=score())), 'no evidence')
 
 
+class QuickTests(unittest.TestCase):
+    def test_only_the_recompiler_is_replayed(self):
+        command = ['--disc', 'd', '--run', 'recompiler:cpu=r', '--run', 'issue99:cpu=i']
+        self.assertEqual(drift.quick(command),
+                         ['--disc', 'd', '--run', 'recompiler:cpu=r', '--controls', 'off'])
+
+    def test_its_score_alone_decides(self):
+        self.assertEqual(drift.verdict(dict(recompiler=score())), 'clean')
+        self.assertEqual(drift.verdict(dict(recompiler=BAD)), 'drifts')
+
+
 class JudgeTests(unittest.TestCase):
     def test_only_new_drifts_fail_and_clean_known_ones_are_reported(self):
         groups = dict(a='clean', b='suspect', c='fragile', d='clean')

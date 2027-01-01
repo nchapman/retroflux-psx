@@ -46,11 +46,25 @@ as an interpreter with a tiny timing error. Before chasing a recompiler drift,
 read [when to fix a difference](docs/quality.md#when-to-fix-a-difference): fix
 what has a clear cause and is worth it, and don't add complexity for the rest.
 
+## Which checks to run
+
+The replay checks are slow. Don't run all of them for every change:
+
+| When | Run |
+| --- | --- |
+| While working | `mise run check` and the one or two cases affected |
+| Before committing emulator changes | also `mise run verify` |
+| Before committing recompiler or timing changes | also `mise run verify:fast` and `mise run verify:drift` |
+| Docs, tools and options that leave emulation alone | `mise run check` only |
+
+Run them once, on the final code. Replay cases in parallel (`--jobs 8`): Lab
+runs one at a time by default. Don't time anything while they run.
+
 ## Done for the declared scope
 
 - `mise run check` passes. Check native/export parity and required reset,
   state and save behavior separately.
-- `mise run verify` matches **every** frozen
+- For emulator changes, `mise run verify` matches **every** frozen
   acceptance case on every agreed channel through the final frame. A fast
   subset or reference self-match is not candidate parity.
 - Report revision, lock digest and matched/differing/blocked counts. Give the
