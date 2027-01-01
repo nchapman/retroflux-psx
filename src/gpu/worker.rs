@@ -121,18 +121,19 @@ impl Worker {
         cost
     }
 
-    /// Record one more word of an upload. A long one spans several batches.
+    /// Record more words of an upload. A long one spans several batches.
     ///
     /// Every upload starts with an [`Op::ForgetTexture`], so an operation that
     /// is still the last one belongs to this upload.
-    pub fn upload(&mut self, cursor: Cursor, mask: Mask, word: u32) {
-        self.batch.words.push(word);
+    pub fn upload(&mut self, cursor: Cursor, mask: Mask, more: &[u32]) {
+        let start = self.batch.words.len();
+        self.batch.words.extend_from_slice(more);
         let end = self.batch.words.len();
         if let Some(Op::Upload(_, _, words)) = self.batch.ops.last_mut() {
             words.end = end;
-            self.count(2);
+            self.count(2 * more.len());
         } else {
-            self.push(Op::Upload(cursor, mask, end - 1..end), 2);
+            self.push(Op::Upload(cursor, mask, start..end), 2 * more.len());
         }
     }
 

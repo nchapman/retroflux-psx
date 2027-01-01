@@ -107,6 +107,15 @@ impl DmaBus for Devices {
     fn mdec_read(&mut self) -> (u32, u32) {
         self.mdec.dma_read()
     }
+    fn mdec_read_run(&mut self, address: u32, count: u32) -> u32 {
+        let mut words = [(0, 0); 32];
+        let count = words.len().min(count as usize);
+        let moved = self.mdec.dma_read_run(&mut words[..count]);
+        for (at, &(word, offset)) in (address..).step_by(4).zip(&words[..moved]) {
+            self.ram_write(at.wrapping_add(offset << 2) & 0x1f_fffc, word);
+        }
+        moved as u32
+    }
     fn gpu_can_write(&self) -> bool {
         self.gpu.dma_ready()
     }

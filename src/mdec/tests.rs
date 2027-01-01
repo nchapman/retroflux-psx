@@ -137,6 +137,41 @@ fn table_upload_transform_packing_and_scatter_match_beetle() {
     }
 }
 
+#[test]
+fn a_run_of_words_reads_the_same_as_one_at_a_time() {
+    let mut single = Mdec::default();
+    load_tables(&mut single);
+    let mut runs = 0;
+    for mode in [0, 4, 8, 12] {
+        single.write(STATUS, RESET_DMA);
+        single.write(DATA, 0x2000_0030 | mode << 25);
+        single.advance(128);
+        let mut run = single.clone();
+        for i in 0..400u32 {
+            if i % 3 != 0 && single.input.len() < 8 {
+                for m in [&mut single, &mut run] {
+                    m.dma_write(0x0bf8_1007 + i * 2);
+                    m.dma_write(0xfe00_0004 + i % 64);
+                }
+            }
+            for m in [&mut single, &mut run] {
+                m.advance(i * 37 % 129);
+            }
+            if i % 5 == 0 {
+                assert_eq!(single.read(DATA), run.read(DATA));
+            }
+            let mut words = [(0, 0); 32];
+            let moved = run.dma_read_run(&mut words[..(i * 7 % 33) as usize]);
+            for &word in &words[..moved] {
+                assert_eq!(single.dma_read(), word);
+            }
+            assert!(single == run, "mode {mode}, step {i}");
+            runs += usize::from(moved > 1);
+        }
+    }
+    assert!(runs > 50, "only {runs} runs");
+}
+
 fn snapshot(m: &Mdec) -> Vec<u8> {
     use retroflux_state::State;
     let mut bytes = vec![0xff; Mdec::SIZE];

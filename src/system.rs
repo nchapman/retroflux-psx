@@ -841,14 +841,25 @@ impl<const TRACKED: bool> Bus for CpuPort<'_, TRACKED> {
 
     // Which bank of the drive's registers to look at changes nothing else.
     // Programs select one before each look while they wait for an answer.
+    // Neither does part of a command for the GPU, and some programs send all of
+    // them this way. A transfer to the GPU would see that it waits.
     #[inline]
     fn write_quietly(&mut self, cycle: u64, address: u32, value: u32) -> bool {
         let cycle = self.bus.patch_run.clock.unwrap_or(cycle);
-        let quiet = address == 0x1f80_1800 && self.is_passive(cycle);
-        if quiet {
-            self.bus.devices.cd.write(address, value as u8);
+        if !self.is_passive(cycle) {
+            return false;
         }
-        quiet
+        match address {
+            0x1f80_1800 => self.bus.devices.cd.write(address, value as u8),
+            0x1f80_1810 if !self.bus.dma.gpu_busy() && self.bus.devices.gpu.would_queue(value) => {
+                if TRACKED && let Some(tag) = self.vertex.take() {
+                    self.bus.devices.gpu.tag(tag);
+                }
+                self.bus.devices.gpu.write(address, value);
+            }
+            _ => return false,
+        }
+        true
     }
 
     #[inline(never)]
@@ -1238,6 +1249,57 @@ mod tests {
         assert_eq!(loose.0, exact.0);
         assert!(loose.1.abs_diff(exact.1) < 1000, "{loose:?}, not {exact:?}");
         assert!(loose.2 < 40, "stopped {} times", loose.2);
+    }
+
+    #[test]
+    fn a_loose_program_can_queue_a_command_without_stopping() {
+        // Fill 16 by 1 pixels with a color that counts down, 64 times.
+        let program = [
+            0x3c08_1f80, // lui  t0,0x1f80
+            0x3409_0040, // ori  t1,zero,64
+            0x3c0b_0200, // lui  t3,0x200
+            0x3c0c_0001, // lui  t4,1
+            0x358c_0010, // ori  t4,t4,16
+            0x0169_5025, // draw: or t2,t3,t1
+            // A block ends with each word, as in a program that calls for it.
+            0x1000_0001, // b    .+8
+            0xad0a_1810, // sw   t2,0x1810(t0)
+            0x1000_0001, // b    .+8
+            0xad00_1810, // sw   zero,0x1810(t0)
+            0x1000_0001, // b    .+8
+            0xad0c_1810, // sw   t4,0x1810(t0)
+            0x2529_ffff, // addiu t1,t1,-1
+            0x1520_fff7, // bne  t1,zero,draw
+            0x0000_0000,
+            0xac0c_0100, // sw   t4,0x100(zero)
+            0xad00_1074, // sw   zero,0x1074(t0)   stop here
+            0x1000_ffff, // b    .
+            0x0000_0000,
+        ];
+        let draw = |loose: bool| {
+            let mut machine = System::from_memory(Memory::with_program(&program));
+            if loose && !machine.recompile(true) {
+                return None;
+            }
+            let mut runs = 0;
+            while machine.ram()[0x100] == 0 {
+                machine.execute(true).unwrap();
+                runs += 1;
+                assert!(machine.cpu.cycles() < 1_000_000, "never done");
+            }
+            let gpu = &mut machine.bus.devices.gpu;
+            gpu.write(0x1f80_1810, 0xc000_0000);
+            gpu.write(0x1f80_1810, 0);
+            gpu.write(0x1f80_1810, 0x0001_0002);
+            gpu.advance(10_000);
+            Some((gpu.read(0x1f80_1810), machine.cpu.cycles(), runs))
+        };
+        let exact = draw(false).unwrap();
+        let Some(loose) = draw(true) else { return };
+        assert_eq!(loose.0, exact.0);
+        assert!(loose.1.abs_diff(exact.1) < 1000, "{loose:?}, not {exact:?}");
+        // Once for each command, not for each word.
+        assert!(loose.2 < 64 * 2, "stopped {} times", loose.2);
     }
 
     // Counts at 0x100 how often it went around, from the instruction cache.

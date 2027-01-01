@@ -19,6 +19,8 @@ struct Bus {
     gpu_busy: u32,
     /// Longest run of words that the GPU takes at once.
     gpu_run: u32,
+    /// The same for the decoder's words.
+    mdec_run: u32,
 }
 
 impl DmaBus for Bus {
@@ -39,6 +41,15 @@ impl DmaBus for Bus {
     }
     fn mdec_read(&mut self) -> (u32, u32) {
         (self.mdec.pop().unwrap(), u32::MAX)
+    }
+    fn mdec_read_run(&mut self, address: u32, count: u32) -> u32 {
+        let count = count.min(self.mdec_run).min(self.mdec.len() as u32);
+        for i in 0..count {
+            let (word, offset) = self.mdec_read();
+            let at = (address + 4 * i).wrapping_add(offset << 2);
+            self.ram_write(at & RAM_MASK & !3, word);
+        }
+        count
     }
     fn gpu_can_write(&self) -> bool {
         self.gpu.len() < self.gpu_capacity
@@ -424,6 +435,36 @@ fn runs_of_words_leave_a_loose_transfer_where_single_words_do() {
         let words = send(0, mode, block);
         for run in [1, 7, 64] {
             assert_eq!(send(run, mode, block), words, "{mode:x} by {run}");
+        }
+    }
+}
+
+#[test]
+fn runs_of_decoded_words_leave_a_transfer_where_single_words_do() {
+    // The last one goes past the end of RAM, into its mirror.
+    for (loose, base) in [(false, 0x100), (true, 0x100), (false, 0x1f_ffe0)] {
+        let receive = |mdec_run| {
+            let mut dma = Dma::default();
+            let mut bus = Bus {
+                mdec_run,
+                loose,
+                mdec: (0..96).collect(),
+                ..Bus::default()
+            };
+            dma.write(DPCR, 0x80);
+            dma.write(DICR, MASTER_IRQ | 1 << 17);
+            start(&mut dma, &mut bus, MDEC_OUT, base, 0x3_0020, BLOCK);
+            let mut steps = Vec::new();
+            for _ in 0..12 {
+                dma.advance(7, &mut bus);
+                steps.push((dma.clone(), bus.ram.clone(), dma.irq()));
+            }
+            assert!(dma.irq());
+            steps
+        };
+        let words = receive(0);
+        for run in [1, 7, 32] {
+            assert!(receive(run) == words, "loose {loose} at {base:x} by {run}");
         }
     }
 }

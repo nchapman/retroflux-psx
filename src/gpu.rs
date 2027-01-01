@@ -129,6 +129,13 @@ impl Gpu {
         }
     }
 
+    /// Whether one more GP0 word would only wait for the rest of its command.
+    pub(crate) fn would_queue(&self, word: u32) -> bool {
+        let waits = !matches!(self.pending, Pending::Upload(_) | Pending::Download(_));
+        let first = self.fifo.front().copied().unwrap_or(word);
+        waits && self.fifo.len() + 1 < self.next_command(first).1
+    }
+
     /// See [`Self::loose`]. Not while the canvas is lent.
     pub(crate) fn set_loose(&mut self, on: bool) {
         self.loose = on;
@@ -348,7 +355,7 @@ impl Gpu {
             Pending::Upload(cursor) => {
                 self.popped(1);
                 self.fifo.pop_front();
-                self.upload(cursor, first);
+                self.upload(cursor, &[first]);
                 return;
             }
             _ => self.next_command(first),
@@ -391,8 +398,8 @@ impl Gpu {
                 match self.pending {
                     Pending::Download(_) => {}
                     Pending::Upload(cursor) => {
-                        self.upload(cursor, first);
-                        words = rest;
+                        let sent = self.upload(cursor, words);
+                        words = &words[sent..];
                         continue;
                     }
                     _ => {

@@ -55,6 +55,11 @@ pub trait DmaBus {
     fn mdec_write(&mut self, value: u32);
     /// Return decoded data and its wrapping destination offset **in words**.
     fn mdec_read(&mut self) -> (u32, u32);
+    /// Move up to `count` decoded words to RAM from `address` upwards, just as
+    /// one at a time. Returns how many that was.
+    fn mdec_read_run(&mut self, _address: u32, _count: u32) -> u32 {
+        0
+    }
     /// Whether the GPU can accept another block or list node.
     fn gpu_can_write(&self) -> bool;
     /// Whether to move many words at once and account for the time after.
@@ -518,7 +523,9 @@ impl Transfer {
                 self.remaining = (word >> 24) as u16;
                 self.base = word & ADDRESS;
                 self.clocks -= if self.remaining == 0 { 10 } else { 15 };
-            } else if !(loose && index == GPU && self.send_run(bus)) {
+            } else if !(loose && index == GPU && self.send_run(bus))
+                && !(index == MDEC_OUT && self.receive_run(bus))
+            {
                 self.payload(index, bus);
             }
             if self.control & CHOP != 0 {
@@ -566,6 +573,23 @@ impl Transfer {
         self.cursor = (self.cursor + 4 * sent) & ADDRESS;
         self.remaining -= sent as u16;
         sent != 0
+    }
+
+    // Move decoded words to RAM, as many as there is time for.
+    fn receive_run(&mut self, bus: &mut impl DmaBus) -> bool {
+        // Up to where the address wraps or becomes invalid.
+        let space = (0x80_0000 - (self.cursor & 0x7f_ffff)) / 4;
+        if self.control & (FROM_RAM | CHOP | 2) != 0 || self.clocks <= 0 {
+            return false;
+        }
+        let count = i64::from(self.remaining).min(self.clocks) as u32;
+        let moved = bus.mdec_read_run(self.cursor, count.min(space));
+        #[cfg(feature = "profile")]
+        crate::profile::add(crate::profile::Counter::DmaMdecOutWords, moved.into());
+        self.clocks -= i64::from(moved);
+        self.cursor = (self.cursor + 4 * moved) & ADDRESS;
+        self.remaining -= moved as u16;
+        moved != 0
     }
 
     fn payload(&mut self, index: usize, bus: &mut impl DmaBus) {

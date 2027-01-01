@@ -37,12 +37,16 @@ impl Cursor {
         index
     }
 
-    /// Go past a word of an upload, whose last one may hold a pixel too many.
-    fn skip_word(&mut self) {
-        self.next();
-        if !self.finished() {
-            self.next();
-        }
+    /// Go past up to `count` words of an upload, whose last one may hold a pixel
+    /// too many. Returns how many there were.
+    fn skip_words(&mut self, count: usize) -> usize {
+        let left = self.rows * self.width - self.x;
+        let words = (left.div_ceil(2) as usize).min(count);
+        let done = self.x + left.min(2 * words as u32);
+        self.x = done % self.width;
+        self.y += done / self.width;
+        self.rows -= done / self.width;
+        words
     }
 }
 
@@ -82,19 +86,23 @@ impl Gpu {
         };
     }
 
-    pub(super) fn upload(&mut self, mut cursor: Cursor, word: u32) {
+    /// Returns how many of the words belonged to the upload.
+    pub(super) fn upload(&mut self, mut cursor: Cursor, words: &[u32]) -> usize {
+        let from = cursor;
+        let count = cursor.skip_words(words.len());
+        let words = &words[..count];
         let mask = Mask::new(&self.drawing);
         if self.worker.away() {
-            self.worker.upload(cursor, mask, word);
+            self.worker.upload(from, mask, words);
         } else {
-            self.canvas.upload(cursor, mask, &[word]);
+            self.canvas.upload(from, mask, words);
         }
-        cursor.skip_word();
         self.pending = if cursor.finished() {
             Pending::Command
         } else {
             Pending::Upload(cursor)
         };
+        count
     }
 
     pub(super) fn read_data(&mut self) -> u32 {

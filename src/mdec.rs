@@ -118,18 +118,39 @@ impl Mdec {
         let Some(value) = self.output.pop_front() else {
             return (0, 0);
         };
-        let mut offset = i32::from(self.row & 7);
-        if self.row & 8 != 0 {
-            offset -= 7;
-        }
-        offset *= i32::from(self.row_words);
+        let offset = scatter(self.row, self.row_words);
         self.row_left = self.row_left.wrapping_sub(1);
         if self.row_left == 0 {
             self.row_left = self.row_words;
             self.row = self.row.wrapping_add(1);
         }
         self.advance(0);
-        (value, offset as u32)
+        (value, offset)
+    }
+
+    /// Do the same as [`Mdec::dma_read`] for each of `words`, all at once.
+    /// Returns how many it filled, which is none where that would differ.
+    pub fn dma_read_run(&mut self, words: &mut [(u32, u32)]) -> usize {
+        let ready = match self.phase {
+            // Each word that leaves makes room for one of these.
+            Phase::Drain if self.output.len() == FIFO_WORDS => self.pixels.len(),
+            Phase::Idle | Phase::Parameter if self.input.is_empty() => FIFO_WORDS,
+            Phase::Start | Phase::Transform if self.clocks <= 0 => FIFO_WORDS,
+            _ => 0,
+        };
+        let count = words.len().min(ready).min(self.output.len());
+        for (slot, value) in words.iter_mut().zip(self.output.drain(..count)) {
+            *slot = (value, scatter(self.row, self.row_words));
+            self.row_left = self.row_left.wrapping_sub(1);
+            if self.row_left == 0 {
+                self.row_left = self.row_words;
+                self.row = self.row.wrapping_add(1);
+            }
+        }
+        if count != 0 {
+            self.advance(0);
+        }
+        count
     }
 
     /// Add elapsed CPU clocks at a DMA service point. Like Beetle, credit is
@@ -215,4 +236,13 @@ impl Mdec {
             Phase::Parameter
         };
     }
+}
+
+/// How far from the cursor a row's words go, in words.
+fn scatter(row: u8, row_words: u8) -> u32 {
+    let mut offset = i32::from(row & 7);
+    if row & 8 != 0 {
+        offset -= 7;
+    }
+    (offset * i32::from(row_words)) as u32
 }
