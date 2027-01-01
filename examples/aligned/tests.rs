@@ -170,3 +170,90 @@ fn arguments_are_checked() {
         assert!(parse(bad).is_err(), "{bad}");
     }
 }
+
+/// Counts presses, and keeps something that its states may forget.
+#[derive(Clone, Default)]
+struct Counter {
+    presses: u32,
+    hidden: u32,
+    saves_hidden: bool,
+    writes_all: bool,
+}
+
+impl rollback::Console for Counter {
+    type Output = u32;
+
+    fn step(&mut self, pad: Frame) -> Result<u32, CoreError> {
+        self.presses += u32::from(pad.0[0]);
+        self.hidden += u32::from(pad.0[0] == 0xff);
+        // Only shows after many loads.
+        if self.hidden > 100 {
+            self.presses += self.hidden;
+        }
+        Ok(self.presses)
+    }
+
+    fn save(&mut self, fill: u8) -> Result<Vec<u8>, CoreError> {
+        let hidden = if self.saves_hidden { self.hidden } else { 0 };
+        let padding = if self.writes_all { 0 } else { fill };
+        let mut bytes = [self.presses, hidden].map(u32::to_le_bytes).concat();
+        bytes.push(padding);
+        Ok(bytes)
+    }
+
+    fn load(&mut self, state: &[u8]) -> Result<(), CoreError> {
+        let word = |at: usize| u32::from_le_bytes(state[at..at + 4].try_into().expect("a word"));
+        self.presses = word(0);
+        if self.saves_hidden {
+            self.hidden = word(4);
+        }
+        Ok(())
+    }
+}
+
+fn load_often(game: &Counter, frames: usize) -> Result<rollback::Loads, CoreError> {
+    let mut script = vec![Frame::default(); frames];
+    for pad in script.iter_mut().step_by(7) {
+        pad.0[0] = 1;
+    }
+    rollback::check(&mut game.clone(), &mut game.clone(), &script)
+}
+
+#[test]
+fn a_complete_state_goes_on_exactly() {
+    let game = Counter {
+        saves_hidden: true,
+        writes_all: true,
+        ..Counter::default()
+    };
+    let result = load_often(&game, 600).unwrap();
+    assert_eq!((result.loads, result.bad), (9, 0));
+    assert_eq!(result.first, None);
+}
+
+#[test]
+fn a_state_that_forgets_something_is_noticed() {
+    let game = Counter {
+        writes_all: true,
+        ..Counter::default()
+    };
+    let result = load_often(&game, 6000).unwrap();
+    assert!(result.bad > 0);
+    assert!(result.first.unwrap().what.contains("picture or sound"));
+}
+
+#[test]
+fn bytes_that_a_state_leaves_alone_are_noticed() {
+    let game = Counter {
+        saves_hidden: true,
+        ..Counter::default()
+    };
+    let first = load_often(&game, 600).unwrap().first.unwrap();
+    assert_eq!((first.loaded, first.noticed), (60, 61));
+    assert_eq!(first.what, "state: 1 bytes from 8");
+}
+
+#[test]
+fn a_recording_without_time_for_a_load_proves_nothing() {
+    assert!(load_often(&Counter::default(), 67).is_err());
+}

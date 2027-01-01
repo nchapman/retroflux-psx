@@ -492,6 +492,31 @@ starts the next transfer as one ends loaded faster, and Metal Slug X drifted.
 This does not replace `verify`, which holds the interpreter to Beetle on every
 frame.
 
+### Checking that games go on exactly after loading a state
+
+Rewinding, run-ahead and netplay load a state many times a minute, and each time
+the game has to go on as if nothing had happened. `mise run verify:rollback`
+checks that on all 64 acceptance routes, in both CPU modes. Each route plays on
+two machines. Every 60 frames, one of them plays 8 frames with other buttons,
+loads the state of the other and plays those frames again as recorded. From then
+on, every picture and all sound have to be equal. So do the states and memory
+cards, after each of the 8 frames and just before the next load.
+
+The exit status is 1 if a route differs, or 2 if one could not run. For one game,
+use the player that the task built:
+
+```sh
+python3 -B tools/rollback.py --player target/controls/release/examples/aligned \
+  --route ntsc/einhander
+```
+
+If only the recompiler differs, look for something that a state does not hold but
+that changes how long things take. What has been compiled must never do that.
+Both bugs that this check first found were of that kind: the GPU forgot which
+palette it had, and blocks took a cycle less if they ran on without a stop.
+
+It does not show that two different computers agree, as netplay needs.
+
 ## Checking CPU code generation
 
 Run `cargo rustc --offline --locked --release --lib -- --emit=asm` and inspect

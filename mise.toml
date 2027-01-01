@@ -65,6 +65,14 @@ cargo build --release --locked --features timing-controls --example aligned --ta
 python3 -B tools/drift.py --player target/controls/release/examples/aligned
 """
 
+[tasks."verify:rollback"]
+description = "Fail if a game goes on differently after loading a state, in either CPU mode (64 routes)"
+depends = ["lock"]
+run = """
+cargo build --release --locked --features timing-controls --example aligned --target-dir target/controls
+python3 -B tools/rollback.py --player target/controls/release/examples/aligned
+"""
+
 [tasks.test]
 description = "Run workspace tests with all features, excluding opt-in BIOS tests"
 depends = ["lock"]

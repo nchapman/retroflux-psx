@@ -55,6 +55,7 @@ The replay checks are slow. Don't run all of them for every change:
 | While working | `mise run check` and the one or two cases affected |
 | Before committing emulator changes | also `mise run verify` |
 | Before committing recompiler or timing changes | also `mise run verify:fast` and `mise run verify:drift` |
+| Before committing recompiler or save state changes | also `mise run verify:rollback` |
 | Docs, tools and options that leave emulation alone | `mise run check` only |
 
 Run them once, on the final code. Replay cases in parallel (`--jobs 8`): Lab

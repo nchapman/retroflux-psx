@@ -1,7 +1,9 @@
 //! Replays a recording with the exact CPU, then with others, each press on the
 //! frame where the game is ready for it. Prints a line of JSON for each run.
 //! A run named NAME@FRAME takes over from the exact CPU after that frame, which
-//! shows where a difference starts. `tools/drift.py` runs this; see docs/quality.md.
+//! shows where a difference starts. With `--rollback on` it checks instead that
+//! each run goes on exactly after loading a state. `tools/drift.py` and
+//! `tools/rollback.py` run this; see docs/quality.md.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -9,14 +11,16 @@ use std::path::{Path, PathBuf};
 
 use native_retroflux_psx::Core;
 use retroflux_recording::{Frame, Replay};
-use retroflux_sdk::host::{AvSink, VideoFrame, VideoSink};
-use retroflux_sdk::{AvInfo, CoreError, Load, NativeSession, PathContent, Step};
-use retroflux_test_host::{AudioCount, TestHost};
+use retroflux_sdk::host::{AudioSink, AvSink, VideoFrame, VideoSink};
+use retroflux_sdk::{AvInfo, CoreError, Load, NativeSession, PathContent, Step, StereoSample};
+use retroflux_test_host::TestHost;
 use serde_json::json;
 
 #[path = "aligned/align.rs"]
 mod align;
 use align::{Input, Picture, Score, replay};
+#[path = "aligned/rollback.rs"]
+mod rollback;
 
 const BIOS: &str = "scph5501.bin";
 
@@ -28,7 +32,7 @@ struct Arguments {
 
 impl Arguments {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, CoreError> {
-        const FLAGS: [&str; 9] = [
+        const FLAGS: [&str; 10] = [
             "--disc",
             "--bios",
             "--recording",
@@ -38,6 +42,7 @@ impl Arguments {
             "--log",
             "--pictures",
             "--controls",
+            "--rollback",
         ];
         let (mut flags, mut runs) = (BTreeMap::new(), Vec::new());
         while let Some(flag) = args.next() {
@@ -55,6 +60,15 @@ impl Arguments {
     fn get(&self, flag: &str) -> Result<&str, CoreError> {
         let value = self.flags.get(flag).map(String::as_str);
         value.ok_or_else(|| format!("missing {flag}").into())
+    }
+
+    fn switch(&self, flag: &str, default: bool) -> Result<bool, CoreError> {
+        match self.flags.get(flag).map(String::as_str) {
+            None => Ok(default),
+            Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            Some(_) => Err(format!("{flag} is on or off").into()),
+        }
     }
 }
 
@@ -97,6 +111,17 @@ impl VideoSink for Screen {
     }
 }
 
+/// The sound of the last frame.
+#[derive(Default)]
+struct Sound(Vec<StereoSample>);
+
+impl AudioSink for Sound {
+    fn write_samples(&mut self, samples: &[StereoSample]) -> usize {
+        self.0.extend_from_slice(samples);
+        samples.len()
+    }
+}
+
 /// Frames to write as pictures, and the directory for them.
 struct Shots<'a> {
     folder: Option<&'a Path>,
@@ -131,7 +156,7 @@ impl AvSink for Notices {
 
 type Snapshot = (Vec<u8>, Vec<u8>);
 
-struct Machine(TestHost<Core, Screen, AudioCount, Notices>);
+struct Machine(TestHost<Core, Screen, Sound, Notices>);
 
 impl Machine {
     fn boot(load: Load<'_>, choices: &str, shots: &Shots<'_>) -> Result<Self, CoreError> {
@@ -143,12 +168,13 @@ impl Machine {
         Ok(Self(TestHost::from_session(
             session,
             screen,
-            AudioCount::default(),
+            Sound::default(),
             Notices::default(),
         )))
     }
 
     fn step(&mut self, mut pad: Frame) -> Result<Picture, CoreError> {
+        self.0.audio.0.clear();
         let (session, mut host) = self.0.parts_with_input(&mut pad);
         if session.step(&mut host)? != Step::Continue {
             return Err("unexpected shutdown".into());
@@ -167,6 +193,29 @@ impl Machine {
     fn restore(&mut self, (state, card): &Snapshot) -> Result<(), CoreError> {
         self.0.restore_save_ram(card)?;
         self.0.restore_state(state)
+    }
+}
+
+impl rollback::Console for Machine {
+    type Output = (Picture, Vec<StereoSample>);
+
+    fn step(&mut self, pad: Frame) -> Result<Self::Output, CoreError> {
+        let picture = self.step(pad)?;
+        Ok((picture, self.0.audio.0.clone()))
+    }
+
+    fn save(&mut self, fill: u8) -> Result<Vec<u8>, CoreError> {
+        let mut bytes = self.0.save_ram()?;
+        let card = bytes.len();
+        bytes.resize(card + self.0.session().state_bytes(), fill);
+        self.0.session().serialize(&mut bytes[card..])?;
+        Ok(bytes)
+    }
+
+    fn load(&mut self, state: &[u8]) -> Result<(), CoreError> {
+        let card = self.0.save_ram()?.len();
+        self.0.restore_save_ram(&state[..card])?;
+        self.0.restore_state(&state[card..])
     }
 }
 
@@ -197,6 +246,20 @@ fn main() -> Result<(), CoreError> {
     let firmware = [(BIOS, bios.as_slice())];
     let load = Load::path(&disc).firmware(&firmware);
     let script = script(&args, &disc)?;
+
+    if args.switch("--rollback", false)? {
+        let shots = Shots {
+            folder: None,
+            frames: Vec::new(),
+        };
+        for (name, choices) in &args.runs {
+            let mut steady = Machine::boot(load, choices, &shots)?;
+            let mut loaded = Machine::boot(load, choices, &shots)?;
+            let score = rollback::check(&mut steady, &mut loaded, &script)?;
+            println!("{}", json!({"run": name, "score": score}));
+        }
+        return Ok(());
+    }
 
     let mut starts = BTreeMap::new();
     for (name, _) in &args.runs {
@@ -267,11 +330,7 @@ fn main() -> Result<(), CoreError> {
         Ok(score)
     };
     // Whether to also show that the reference repeats and needs its presses.
-    let controls = match args.flags.get("--controls").map(String::as_str) {
-        None | Some("on") => true,
-        Some("off") => false,
-        Some(_) => return Err("--controls is on or off".into()),
-    };
+    let controls = args.switch("--controls", true)?;
     if controls && !run("self", exact, Input::Follow)?.perfect() {
         return Err("the reference does not match itself".into());
     }

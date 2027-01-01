@@ -144,7 +144,11 @@ def play(player, route, command, logs, running, expected=RUNS):
     return scores
 
 
-def play_all(player, found, logs, jobs, expected=RUNS):
+def report(scores):
+    return f"{verdict(scores)} ({describe(scores['recompiler'])})"
+
+
+def play_all(player, found, logs, jobs, expected=RUNS, report=report):
     """Print each route as it finishes. A run takes a while."""
     results, running, start = {}, set(), time.monotonic()
     print(f'{len(found)} routes, {jobs} at a time', flush=True)
@@ -160,7 +164,7 @@ def play_all(player, found, logs, jobs, expected=RUNS):
                 # The first few to finish say little about the rest.
                 guess = f', about {left / 60:.0f} left' if count >= 2 * jobs else ''
                 print(f'[{count}/{len(found)}, {spent / 60:.1f} min{guess}] '
-                      f"{route}: {verdict(scores)} ({describe(scores['recompiler'])})", flush=True)
+                      f'{route}: {report(scores)}', flush=True)
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             for process in list(running):
