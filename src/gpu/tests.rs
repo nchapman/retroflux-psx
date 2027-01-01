@@ -1396,6 +1396,25 @@ fn loose_palette_and_setup_charges_match_exact_per_command() {
 }
 
 #[test]
+fn a_restored_loose_machine_does_not_pay_for_its_palette_again() {
+    for depth in [0, 1] {
+        let mut gpu = Gpu::default();
+        gpu.set_loose(true);
+        let sprite = [0x6d00_0000, 64, 3 << 16];
+        send(&mut gpu, &[0xe100_0400 | depth << 7]);
+        send(&mut gpu, &sprite);
+        let mut branch = Gpu::default();
+        branch.set_loose(true);
+        branch.adopt(restored(&gpu));
+        for g in [&mut gpu, &mut branch] {
+            g.credit = 0;
+            send(g, &sprite);
+            assert_eq!(-g.credit, 2 + 16, "depth {depth}");
+        }
+    }
+}
+
+#[test]
 fn what_a_patch_draws_takes_no_time_even_after_a_restore() {
     let tile = [0x6000_00ff, 0, 0x0010_0010];
     let mut free = ready();

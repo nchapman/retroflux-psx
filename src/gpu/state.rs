@@ -162,6 +162,7 @@ impl State for Gpu {
         let latch = r.read()?;
         let drawing = r.read()?;
         let cache = Cache::decode(r, &drawing)?;
+        let palette = cache.keys.latched();
         let display = r.read()?;
         let (scan, pixels, published) = Scan::decode(r)?;
         let vram = r
@@ -193,7 +194,7 @@ impl State for Gpu {
             loose: false,
             #[cfg(feature = "timing-controls")]
             draw_cost: Default::default(),
-            palette: None,
+            palette,
         })
     }
 }

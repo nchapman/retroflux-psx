@@ -174,8 +174,12 @@ impl Clut {
         let depth = drawing.depth();
         (depth != 2).then_some(Self {
             key: (clut & 0x7fff) | (depth << 16),
-            count: if depth == 0 { 16 } else { 256 },
+            count: Self::entries(depth),
         })
+    }
+
+    fn entries(depth: u32) -> usize {
+        if depth == 0 { 16 } else { 256 }
     }
 }
 
@@ -254,6 +258,13 @@ impl Keys {
     fn forget(&mut self) {
         self.forget_texture();
         self.palette = u32::MAX;
+    }
+
+    pub(super) fn latched(&self) -> Option<Clut> {
+        (self.palette != u32::MAX).then_some(Clut {
+            key: self.palette,
+            count: Clut::entries(self.palette >> 16),
+        })
     }
 
     /// Whether the palette has to be read.

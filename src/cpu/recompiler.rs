@@ -372,7 +372,10 @@ impl Recompiler {
         cpu.pc = left.pc;
         cpu.next = left.pc.wrapping_add(4);
         cpu.cycles = left.now.max(devices);
-        cpu.stop_overlap();
+        // All of it, or the time would depend on how often blocks stop. What was
+        // compiled before decides that, and a loaded state comes without it.
+        cpu.overlap.fill(0);
+        cpu.active = 0;
         left.next == Next::Run
     }
 }

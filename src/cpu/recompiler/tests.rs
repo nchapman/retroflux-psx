@@ -701,6 +701,48 @@ fn a_new_recompiler_goes_on_exactly_as_the_old_one() {
     }
 }
 
+// How often generated code stops depends on what was compiled before, which a
+// loaded state does not know.
+#[test]
+fn stopping_between_blocks_takes_no_time() {
+    let program = [
+        0x1000_0001, // b    the next block
+        0,
+        0x1000_0001, // b    the next block
+        0,
+        0,
+        0x4080_1800, // mtc0 r0,bpc         for the interpreter
+        0,
+        LOOP[0],
+        LOOP[1],
+    ];
+    // Time that two loads may still hide, one of them canceled.
+    let mut start = cached(&[]);
+    start.overlap[0] = 3;
+    start.overlap[5] = 3;
+    start.active = 5;
+    let Some(mut recompiler) = eager() else {
+        return;
+    };
+    let mut board = Board::new();
+    board.place(PROGRAM, &program);
+    let end = end(&program, &start);
+    let mut run = |stride: u64| {
+        let mut cpu = start.clone();
+        while cpu.pc != end {
+            let deadline = cpu.cycles + stride;
+            recompiler.run(&mut cpu, &mut board, deadline);
+        }
+        cpu.cycles
+    };
+
+    let stopping = run(1);
+    // Long enough for all blocks, but not for the loop at the end.
+    let going_on = run(stopping - start.cycles);
+
+    assert_eq!(going_on, stopping);
+}
+
 #[test]
 fn misaligned_accesses_trap() {
     let i = |op: u32, rs: u32, rt: u32, imm: u32| op << 26 | rs << 21 | rt << 16 | imm;
