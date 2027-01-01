@@ -97,12 +97,16 @@ impl Memory {
         self.code.as_deref_mut()
     }
 
-    /// RAM, the scratchpad and what is compiled, all at once.
+    /// RAM, the scratchpad and the memory of patches, which is empty without
+    /// any. Then what is compiled.
     #[inline(always)]
-    pub(crate) fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+    pub(crate) fn parts(&mut self) -> ([&mut [u8]; 3], Option<&mut CodeMap>) {
         (
-            self.ram.as_mut_slice(),
-            &mut self.scratch,
+            [
+                self.ram.as_mut_slice(),
+                &mut self.scratch,
+                self.patches.as_deref_mut().unwrap_or_default(),
+            ],
             self.code.as_deref_mut(),
         )
     }

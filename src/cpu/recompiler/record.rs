@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Records blocks of instructions, with the pipeline that they meet.
 
-use super::{ALL_SLOTS, GEOMETRY, GEOMETRY_CONTROL, RAM, SCRATCH, Task, note};
+use super::{ALL_SLOTS, GEOMETRY, GEOMETRY_CONTROL, PATCHES, RAM, SCRATCH, Task, note};
+use crate::bus::is_patch;
 use crate::cpu::memory::{Access as Lane, Mem, Place, physical};
 use crate::cpu::toolkit::{Pipeline, alu::Duration, execute};
 use crate::cpu::{Exception, HI, LO};
@@ -18,6 +19,8 @@ const LOAD: u32 = 5;
 const LOAD_COP: u32 = 4;
 // What a load costs more that does not follow another.
 const FIRST: u32 = 2;
+// What a load costs less from the memory of patches, where no bus waits.
+const RAM_WAIT: i8 = 3;
 
 #[derive(Clone, Copy)]
 struct Pending<'b> {
@@ -93,6 +96,8 @@ pub(super) struct Recorder<'b, F> {
     live: [u32; ALL_SLOTS],
     fetch: F,
     geometry: bool,
+    // Whether patches have memory.
+    has_patches: bool,
     // Where the block starts, and where it is.
     start: u32,
     pc: u32,
@@ -113,13 +118,14 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         builder: &'b Builder,
         live: [u32; ALL_SLOTS],
         fetch: F,
-        geometry: bool,
+        (geometry, has_patches): (bool, bool),
     ) -> Self {
         Self {
             builder,
             live,
             fetch,
             geometry,
+            has_patches,
             start: 0,
             pc: 0,
             retry: None,
@@ -419,6 +425,15 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             .is_some_and(|(reg, _)| self.issue_word(pc).is_none_or(|word| may_read(word, reg)))
     }
 
+    fn region(&self, place: u32) -> Option<u8> {
+        match place {
+            0..0x80_0000 => Some(RAM),
+            _ if place & !0x3ff == IN_SCRATCH => Some(SCRATCH),
+            _ if self.has_patches && is_patch(place) => Some(PATCHES),
+            _ => None,
+        }
+    }
+
     // `None` if generated code cannot do this access. `partial` ones transfer
     // part of the word that they are in, which devices can tell from the whole.
     fn target(&self, mem: Mem, width: Width, partial: bool) -> Option<Target<'b>> {
@@ -427,20 +442,15 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
             // One that was computed in this block is most likely an index
             // into RAM.
             let live = self.live[mem.rs].wrapping_add(mem.offset);
-            let scratch =
-                self.builder.is_untouched(mem.rs) && physical(live) & !0x3ff == IN_SCRATCH;
+            let likely = self.builder.is_untouched(mem.rs).then_some(physical(live));
             return Some(Target {
                 address,
-                region: Some(if scratch { SCRATCH } else { RAM }),
+                region: likely.and_then(|place| self.region(place)).or(Some(RAM)),
                 known: false,
             });
         };
         let place = physical(known);
-        let region = match place {
-            0..0x80_0000 => Some(RAM),
-            _ if place & !0x3ff == IN_SCRATCH => Some(SCRATCH),
-            _ => None,
-        };
+        let region = self.region(place);
         let possible = if partial {
             region.is_some()
         } else {
@@ -489,7 +499,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         let access = Access {
             width,
             region: target.region,
-            extra: Some([0, less]),
+            extra: Some([0, less, -RAM_WAIT]),
             clock: self.state.cost,
             note: note(expected, consecutive, coprocessor),
             retry,
@@ -509,7 +519,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Recorder<'b, F> {
         let access = Access {
             width,
             region: target.region,
-            extra: Some([0; 2]),
+            extra: Some([0; 3]),
             clock: self.state.cost,
             note: 0,
             retry,
@@ -795,7 +805,7 @@ impl<'b, F: FnMut(u32) -> Option<u32>> Pipeline for Recorder<'b, F> {
             let access = Access {
                 width,
                 region: target.region,
-                extra: Some([0; 2]),
+                extra: Some([0; 3]),
                 clock: self.state.cost,
                 note: 0,
                 retry: Some(retry),

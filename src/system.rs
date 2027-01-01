@@ -142,7 +142,7 @@ impl System {
             self.cpu.recall_cache(|address| memory.read(address, 4));
         }
         self.recompiler = (on && !self.follows_vertices())
-            .then(Recompiler::new)
+            .then(|| Recompiler::new(self.bus.devices.memory.has_patches()))
             .flatten();
         let on = self.recompiler.is_some();
         self.bus.devices.memory.follow_code(on);
@@ -745,7 +745,7 @@ impl<const TRACKED: bool> crate::cpu::BatchBus for CpuPort<'_, TRACKED> {
 
 impl<const TRACKED: bool> Compiled for CpuPort<'_, TRACKED> {
     #[inline(always)]
-    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
+    fn parts(&mut self) -> ([&mut [u8]; 3], Option<&mut CodeMap>) {
         self.bus.devices.memory.parts()
     }
 

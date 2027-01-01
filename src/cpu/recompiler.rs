@@ -51,6 +51,7 @@ use super::memory::{LoadTarget, Place, physical};
 use super::patch::is_patch;
 use super::toolkit::alu::Duration;
 use super::{BatchBus, Cpu, LINES, Registers, SLOTS, SR};
+use crate::bus::{PATCH_BASE, PATCH_BYTES};
 use record::Recorder;
 use retroflux_recompiler::{
     At, Clock, CodeMap, Compiler, Layout, Machine, Next, Parts, Region, Stats,
@@ -58,6 +59,7 @@ use retroflux_recompiler::{
 
 const RAM: u8 = 0;
 const SCRATCH: u8 = 1;
+const PATCHES: u8 = 2;
 const COP2_ENABLE: u32 = 1 << 30;
 
 // The slots of generated code are `Registers`, one word each.
@@ -67,9 +69,9 @@ const ALL_SLOTS: usize = size_of::<Registers>() / 4 - LINES;
 
 /// Memory that generated code may reach without the bus.
 pub(crate) trait Compiled: BatchBus {
-    /// RAM, the scratchpad, and what is compiled, which is there while
-    /// recompiling.
-    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>);
+    /// RAM, the scratchpad and the memory of patches, if any. Then what is
+    /// compiled, which is there while recompiling.
+    fn parts(&mut self) -> ([&mut [u8]; 3], Option<&mut CodeMap>);
 
     /// The cycle that the devices are at. A block takes every load to hide as
     /// much as one from RAM. After a fast device that is too much, and would put
@@ -151,30 +153,20 @@ impl<B: Compiled> Session<'_, B> {
     fn has_to_stop(&self) -> bool {
         self.code == Code::Game && self.bus.accessed()
     }
-
-    // Whether a patch uses its own memory, where nothing has to be timed.
-    #[inline(always)]
-    fn is_own(&self, address: u32) -> bool {
-        self.code != Code::Game && is_patch(address)
-    }
 }
 
 impl<B: Compiled> Machine for Session<'_, B> {
     #[inline(always)]
     fn parts(&mut self) -> Parts<'_> {
-        let (ram, scratch, code_map) = self.bus.parts();
+        let (regions, code_map) = self.bus.parts();
         Parts {
             registers: self.cpu.registers.words(),
-            regions: [ram, scratch],
+            regions,
             code_map: code_map.expect("follows code while recompiling"),
         }
     }
 
     fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> Option<u32> {
-        if self.is_own(address) {
-            let address = physical(address & !(width - 1));
-            return Some(self.bus.read(address, width));
-        }
         let now = clock.now();
         // See `Compiled::now`. Whatever this adds is charged below.
         self.cpu.cycles = now.max(self.bus.now());
@@ -197,10 +189,6 @@ impl<B: Compiled> Machine for Session<'_, B> {
 
     fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) -> Option<()> {
         let address = address & !(width - 1);
-        if self.is_own(address) {
-            self.bus.write(physical(address), width, value);
-            return Some(());
-        }
         if controls_transfers(address) {
             return None;
         }
@@ -260,8 +248,36 @@ pub(crate) struct Recompiler {
 }
 
 impl Recompiler {
-    /// `None` if this host cannot run generated code.
-    pub(crate) fn new() -> Option<Self> {
+    /// `None` if this host cannot run generated code. `patches` says whether
+    /// there is memory for them, and has to stay true.
+    pub(crate) fn new(patches: bool) -> Option<Self> {
+        let mut regions = vec![
+            // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
+            // but no one mask selects just these three. It is the rarest,
+            // and goes through the bus.
+            Region {
+                mask: 0x7f80_0000,
+                value: 0,
+                size: 2 << 20,
+                holds_code: true,
+            },
+            Region {
+                mask: 0x7fff_fc00,
+                value: 0x1f80_0000,
+                size: 1024,
+                holds_code: false,
+            },
+        ];
+        if patches {
+            let size = PATCH_BYTES as u32;
+            regions.push(Region {
+                mask: 0x7fff_ffff & !(size - 1),
+                value: PATCH_BASE,
+                size,
+                // That changes only when everything is discarded.
+                holds_code: false,
+            });
+        }
         let compiler = Compiler::new(Layout {
             slots: ALL_SLOTS,
             lines: LINES,
@@ -269,23 +285,7 @@ impl Recompiler {
             // Events can be late by the rest of a block.
             exact: false,
             burst: None,
-            regions: vec![
-                // KUSEG and KSEG0 reach RAM, four times over. So does KSEG1,
-                // but no one mask selects just these three. It is the rarest,
-                // and goes through the bus.
-                Region {
-                    mask: 0x7f80_0000,
-                    value: 0,
-                    size: 2 << 20,
-                    holds_code: true,
-                },
-                Region {
-                    mask: 0x7fff_fc00,
-                    value: 0x1f80_0000,
-                    size: 1024,
-                    holds_code: false,
-                },
-            ],
+            regions,
         })?;
         Some(Self { compiler })
     }
@@ -355,6 +355,7 @@ impl Recompiler {
                 let registers = session.cpu.registers.words()[..ALL_SLOTS]
                     .try_into()
                     .expect("that many");
+                let has_patches = !session.bus.parts().0[usize::from(PATCHES)].is_empty();
                 let fetch = |pc| {
                     let word = match code {
                         Code::Game | Code::Section => fetch(session.bus, pc),
@@ -362,7 +363,7 @@ impl Recompiler {
                     };
                     word.filter(|_| cached || pc >= 0xa000_0000)
                 };
-                Recorder::new(builder, registers, fetch, geometry).record(pc);
+                Recorder::new(builder, registers, fetch, (geometry, has_patches)).record(pc);
             });
         if (left.pc, left.now) == (pc, now) {
             return false;

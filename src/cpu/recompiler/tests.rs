@@ -13,6 +13,7 @@ const TRANSFER: u32 = 0x1f80_10b8;
 struct Board {
     ram: Vec<u8>,
     scratch: Vec<u8>,
+    patches: Vec<u8>,
     map: CodeMap,
     // Device reads and writes, in order.
     device: Vec<(u32, u32, u32)>,
@@ -23,6 +24,7 @@ impl Board {
         Self {
             ram: vec![0; 2 << 20],
             scratch: vec![0; 1024],
+            patches: vec![0; PATCH_BYTES],
             map: CodeMap::new(2 << 20),
             device: Vec::new(),
         }
@@ -33,6 +35,7 @@ impl Board {
         Self {
             ram: self.ram.clone(),
             scratch: self.scratch.clone(),
+            patches: self.patches.clone(),
             device: self.device.clone(),
             ..Self::new()
         }
@@ -64,6 +67,7 @@ impl Board {
         match address {
             0..0x80_0000 => Some(&mut self.ram[address as usize & 0x1f_ffff..]),
             0x1f80_0000..0x1f80_0400 => Some(&mut self.scratch[address as usize & 1023..]),
+            _ if is_patch(address) => Some(&mut self.patches[(address - PATCH_BASE) as usize..]),
             _ => None,
         }
     }
@@ -104,8 +108,9 @@ impl BatchBus for Board {
 }
 
 impl Compiled for Board {
-    fn parts(&mut self) -> (&mut [u8], &mut [u8], Option<&mut CodeMap>) {
-        (&mut self.ram, &mut self.scratch, Some(&mut self.map))
+    fn parts(&mut self) -> ([&mut [u8]; 3], Option<&mut CodeMap>) {
+        let regions: [&mut [u8]; 3] = [&mut self.ram, &mut self.scratch, &mut self.patches];
+        (regions, Some(&mut self.map))
     }
 
     fn now(&self) -> u64 {
@@ -169,12 +174,13 @@ fn recompile(program: &[u32], start: &Cpu) -> Option<Outcome> {
     assert!(registers(&direct).lines == registers(&generated).lines);
     assert!(direct.board.ram == generated.board.ram);
     assert!(direct.board.scratch == generated.board.scratch);
+    assert!(direct.board.patches == generated.board.patches);
     Some(generated)
 }
 
 /// Generates code for blocks that ran so many times.
 fn patient(runs: u32) -> Option<Recompiler> {
-    let mut recompiler = Recompiler::new()?;
+    let mut recompiler = Recompiler::new(true)?;
     recompiler.compiler.set_patience(Patience {
         least: runs,
         most: runs,
@@ -237,6 +243,11 @@ fn compare(program: &[u32], start: &Cpu, name: &str) {
     assert!(
         actual.board.scratch == expected.board.scratch,
         "scratchpad in {}",
+        listing()
+    );
+    assert!(
+        actual.board.patches == expected.board.patches,
+        "memory of patches in {}",
         listing()
     );
     assert_eq!(actual.board.device, expected.board.device, "{}", listing());
@@ -580,10 +591,14 @@ fn only_the_segments_with_memory_reach_memory() {
         0x0369_4021, // addu r8,r27,r9
         0xad0a_0000, // sw r10,0(r8)
         0x8d0c_0000, // lw r12,0(r8)
+        0x0389_4021, // addu r8,r28,r9
+        0xad0a_0000, // sw r10,0(r8)
+        0x8d0d_0000, // lw r13,0(r8)
     ];
     for segment in 0..8 {
         let mut start = bases().to_vec();
         start[0].1 = DATA;
+        start[2].1 = PATCH_BASE + 0x8_0000;
         start.extend([(9, segment << 29), (10, 0x1234_5678)]);
         compare(&program, &cpu(&start), &format!("segment {segment}"));
     }
@@ -785,6 +800,21 @@ fn the_scratchpad_takes_as_long_wherever_its_address_came_from() {
     for base in [0x0360_4021, 0x3c08_1f80] {
         let program = [base, 0x8d09_0000, 0, 0x2529_0001, 0x2529_0001, 0x2529_0001];
         assert_takes_as_long(&program, "scratchpad");
+    }
+}
+
+#[test]
+fn the_memory_of_patches_is_reached_directly_and_takes_as_long() {
+    let at = 0x8000_0000 | PATCH_BASE;
+    // Known from the start, computed, and constant.
+    for base in [0, 0x0380_4021, 0x3c08_8080] {
+        let from = if base == 0 { 28 } else { 8 };
+        let store = 0xac0a_0010 | from << 21; // sw r10,16(from)
+        let load = 0x8c09_0010 | from << 21; // lw r9,16(from)
+        let program = [base, store, load, 0, 0, 0, 0, 0, 0];
+        let start = cpu(&[(28, at), (10, 0x1234_5678)]);
+        compare(&program, &start, "patch memory");
+        assert_takes_as_long_from(&program, &start, "patch memory");
     }
 }
 

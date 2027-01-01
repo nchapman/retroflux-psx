@@ -39,7 +39,12 @@ impl System {
     fn mount_patches(&mut self) {
         self.bus.fast_io = self.patches.does(Feature::FastIo);
         self.bus.squeeze = self.patches.squeeze();
+        let had = self.bus.devices.memory.has_patches();
         self.patches.mount(&mut self.bus.devices.memory);
+        // Generated code reaches this memory directly, if there is any.
+        if self.recompiler.is_some() && self.bus.devices.memory.has_patches() != had {
+            self.recompile(true);
+        }
     }
 }
 
