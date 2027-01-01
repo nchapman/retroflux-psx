@@ -40,7 +40,11 @@ change the reference pins to make an enhancement pass.
 ## Everyday usability
 
 - [ ] Offer fast boot with validated firmware, preserving full boot by default.
-- [ ] Add aspect, overscan, dithering and deinterlacing controls.
+- [x] Go on exactly after loading a state, in both CPU modes.
+- [ ] Turn on rewind, run-ahead and netplay, once tested in RetroArch.
+- [ ] Keep save states working from one release to the next.
+- [ ] Add aspect, overscan and dithering controls, and deinterlacing without
+  other enhancements.
 - [ ] Support GameShark codes and additional media formats including PBP.
 - [ ] Implement multitap routing and verify more than two players.
 

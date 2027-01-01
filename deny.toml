@@ -12,8 +12,8 @@ exceptions = [
     { crate = "ppmd-rust", allow = ["MIT-0"] },
 ]
 
-# No distribution license chosen. This also skips unpublished SDK crates;
-# review both before distribution. Do not treat this check as clearance.
+# This skips our own packages and the unpublished SDK crates. Review both before
+# distribution. Do not treat this check as clearance.
 [licenses.private]
 ignore = true
 

@@ -22,8 +22,13 @@ path; it can't launch from bytes or without content. Native SDK hosts supply
 firmware separately.
 
 The core also offers a [second digital pad](#controllers-and-second-card-playtesting-only)
-and a [second card](#second-memory-card). Version 0.3.0 adds DualShock,
-rumble and [multi-disc playlists](#multi-disc-games-playtesting-only).
+and a [second card](#second-memory-card), DualShock with rumble and
+[multi-disc playlists](#multi-disc-games-playtesting-only).
+
+This page describes `main`. These came after v0.3.0, so for now you have to
+[build them](#build-and-test): [game patches](#game-patches-playtesting-only),
+[widescreen](#widescreen-playtesting-only), [longer draw distance](#draw-distance-playtesting-only)
+and disc changes through the frontend's disk controls.
 
 ## Controllers and second card (playtesting only)
 
@@ -36,7 +41,8 @@ for both ports, analog switching and startup options.
 **Back up your save and use a separate save directory before enabling slot 2.**
 Two cards double the raw save size from 128 to 256 KiB. Follow the
 [card migration instructions](docs/playtesting.md#second-memory-card) to preserve slot 1.
-Snapshots exclude card data. Snapshots from v0.2.1 are incompatible with v0.3.0.
+Save states exclude card data. They may not load in another version: those from
+v0.3.0 and earlier don't load in current builds. Save in the game before you update.
 
 ## Enhanced graphics (playtesting only)
 
@@ -46,7 +52,8 @@ of the console.
 
 - **Internal resolution** draws at 2× or 4×, on up to five extra threads.
 - **Geometry correction** steadies wobbling polygons (`vertices`) and also
-  straightens warped textures (`textures`). It works at 1× too.
+  straightens warped textures (`textures`). It works at 1× too, but needs the
+  much slower interpreter.
 - **Deinterlacing** is on for enhanced pictures. It shows 480i games as whole
   frames, without combing on moving objects, except in 24-bit video.
 - **Renderer** is `auto` by default: the GPU draws enhanced pictures, up to
@@ -143,7 +150,8 @@ mise run build:export
 `check` verifies formatting, runs Clippy, builds docs and code, and runs
 the public tests. `build:export` writes the library to `target/release/`.
 Releases after v0.3.0 are also optimized with [play profiles](docs/quality.md#cpu-recompiler)
-of ARM64, x86-64 and 32-bit ARM. Set `RETROFLUX_PGO=1` to do so here.
+of ARM64, x86-64 and 32-bit ARM. Set `RETROFLUX_PGO=1` to do so here, which
+needs Python 3.12+.
 The native [SDK adapter](src/lib.rs) and [libretro export](libretro/) run the
 same [PlayStation machine](src/system.rs).
 
@@ -179,11 +187,11 @@ throughput without a BIOS or disc.
 
 ## Verification
 
-The export matched the pinned Beetle PSX software reference on the original 20
-[frozen gameplay routes](suites/gameplay/README.md#frozen-coverage): 114,720
-frames of video, audio, AV metadata, system RAM (2 MiB) and save RAM. This
-covers those single-disc US CHDs and recorded inputs, not every game or
-configuration. The [stock profile](ROADMAP.md#frozen-configuration) uses the
+On the interpreter, the export matches the pinned Beetle PSX software reference
+on every frame of all 64 [frozen gameplay routes](suites/gameplay/README.md#frozen-coverage).
+All compare video, audio and AV metadata. The original 20 and the 4 for fast
+loading also compare system RAM (2 MiB) and save RAM. This covers those US CHDs
+and recorded inputs, not every game or configuration. The [stock profile](ROADMAP.md#frozen-configuration) uses the
 interpreter, stock clocks and disc speed, 1× software rendering, a digital
 pad on port 1, port 2 disconnected and one card. See [architecture](PLAN.md)
 and [acceptance requirements](ROADMAP.md#stock-acceptance-contract).

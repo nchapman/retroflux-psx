@@ -5,8 +5,8 @@ below run from the repository root after [installing the build tools](../README.
 
 ## Controllers and second card (playtesting only)
 
-On v0.2.1, only `retroflux_psx_pad2` and `retroflux_psx_card2` are available,
-each with `disabled` or `enabled`. The table shows all startup options on `main`.
+The table shows all startup options on `main`. v0.3.0 lacks fast loading,
+widescreen and draw distance.
 Set them in the frontend or pass `Load::path(&disc).options(&choices).firmware(&files)`
 to `NativeSession::<Core>::load`. Use an absolute disc path, key/value pairs
 for `choices` and `[("scph5501.bin", bios.as_slice())]` for `files`.
@@ -15,7 +15,14 @@ for `choices` and `[("scph5501.bin", bios.as_slice())]` for `files`.
 | Startup key | Default | Other values |
 | --- | --- | --- |
 | `retroflux_psx_cpu` | `recompiler` | `interpreter` (exact timing, much slower) |
+| `retroflux_psx_internal_resolution` | `1x` | `2x`, `4x`, `8x` (only with a GPU) |
+| `retroflux_psx_renderer` | `auto` | `software`. Only on macOS and 64-bit Linux |
+| `retroflux_psx_geometry_correction` | `disabled` | `vertices`, `textures` (includes vertices). Both use the interpreter |
+| `retroflux_psx_deinterlacing` | `enabled` | `disabled`. Only affects enhanced pictures |
 | `retroflux_psx_fast_io` | `enabled` | `disabled` (load at the drive's speed) |
+| `retroflux_psx_widescreen` | `disabled` | `16:9`, `16:10`, `21:9`, `32:9` |
+| `retroflux_psx_widescreen_any_game` | `disabled` | `enabled` (also games without a patch) |
+| `retroflux_psx_draw_distance` | `disabled` | `enabled` |
 | `retroflux_psx_pad1` | `digital` | `dualshock` |
 | `retroflux_psx_pad2` | `disabled` | `enabled` (digital), `dualshock` |
 | `retroflux_psx_card2` | `disabled` | `enabled` |
@@ -23,7 +30,7 @@ for `choices` and `[("scph5501.bin", bios.as_slice())]` for `files`.
 | `retroflux_psx_analog_toggle_combo` | `l1+r1+select` | `l1+l2+r1+r2+start+select`, `l1+r1+start`, `l1+r1+l3`, `l1+r1+r3`, `l2+r2+select`, `l2+r2+start`, `l2+r2+l3`, `l2+r2+r3`, `l3+r3` |
 | `retroflux_psx_analog_toggle_hold` | `1` | `0`–`5` seconds |
 
-Map each connected player to a joypad. On `main`, DualShock starts in analog
+Map each connected player to a joypad. DualShock starts in analog
 mode with both sticks and L3/R3, and manual switching is disabled. To enable
 switching while keeping analog startup, select `enabled-analog`. After loading,
 hold **L1 + R1 + Select** alone for one second (or your chosen combination
@@ -61,8 +68,8 @@ file and may truncate, pad or overwrite it. Before changing the card option:
    original save directory. Changes made in the new profile stay there.
 
 Snapshots on `main` use version 14 and require matching pad types, active
-analog toggle settings and card layout. Earlier snapshots, including version 6
-from v0.2.0 and v0.2.1, are incompatible.
+analog toggle settings and card layout. Earlier snapshots, including version 9
+from v0.3.0, are incompatible.
 
 The serial routing follows Beetle PSX [frontio.c](https://github.com/libretro/beetle-psx-libretro/blob/0e58788ab10521f18a96c5b0a956589044a7c6c1/mednafen/psx/frontio.c#L896-L915):
 with DTR asserted, control bit `0x2000` selects the second socket. Switching
@@ -74,7 +81,7 @@ weak and strong motor commands. It does not test a second memory card.
 
 ## Multi-disc games (playtesting only)
 
-On `main` (macOS and Linux), open the **playlist**, not an individual disc. Use a
+On macOS and Linux, open the **playlist**, not an individual disc. Use a
 UTF-8 `.m3u` (≤128 KiB) listing 1–8 images in order, one per line:
 
 ```text
@@ -87,7 +94,8 @@ or its subdirectories. A single leading `/` means the playlist directory,
 not the filesystem root. No `..`, links, URLs or nested playlists. All images
 must load before boot. For multi-track BINs, list the CUE, not track 1.
 
-Use the frontend's **disk controls** for playlists and single images:
+Use the frontend's **disk controls** for playlists and single images. v0.3.0
+lacks them: use the **Disc command** option below instead.
 
 1. Eject and resume so the game sees the open tray.
 2. Select the next image (or no disc, to close empty). Opening alone keeps

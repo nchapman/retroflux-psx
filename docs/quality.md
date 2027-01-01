@@ -136,8 +136,8 @@ window and at the first event that must stop it.
   `mise exec -- rustup component add llvm-tools-preview`. Inline tests
   contribute to the total. Look for missed branches in image validation,
   restore and device scheduling, not a target percentage.
-- `mise run audit` needs `cargo-deny` (tested with 0.22.3) and current
-  RustSec data. It checks advisories, licenses, duplicate versions and
+- `mise run audit` installs `cargo-deny` and needs current RustSec data. CI
+  runs it too. It checks advisories, licenses, duplicate versions and
   sources, including development dependencies. Inspect warnings and review
   [the policy](../deny.toml) on lockfile changes. The license check excludes
   unpublished packages, including this workspace and the pinned SDK. Review
@@ -250,7 +250,9 @@ the default. The recompiler's timing differs, so its frames are not expected
 to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
 release builds are fast in either. That writes the shared profile, which ARM64
 uses. x86-64 and 32-bit ARM have [their own](https://github.com/nchapman/retroflux-sdk/blob/dac36eb1984e3bc59bbdd3cd0f0f2e92914b0a3b/docs/pgo.md#how-it-works),
-recorded in an emulator. Record all three again when one is out of date.
+recorded in an emulator. Record all three again when one is out of date: a
+release stops if less than 90% of a profile matches the source. CI only reports
+the match on x86-64 Linux, so read its `pgo:check` step before tagging.
 
 ### How accurate is accurate enough
 
@@ -467,7 +469,7 @@ groups:
 | Fragile | A timing error makes the interpreter drift too. The recompiler may still have a bug, but this route cannot tell. |
 | No evidence | No timing error changes a picture, or the route passes without its presses. |
 
-The 60 routes take about four minutes on a 16-core M-series Mac. It prints each route as
+The 60 routes, all but those for fast loading, take about four minutes on a 16-core M-series Mac. It prints each route as
 it finishes, and exits 1 if one drifts that
 [drift.json](../suites/gameplay/drift.json) does not list, or 2 if one could
 not run. Being listed does not make a drift right, and a listed route can get
