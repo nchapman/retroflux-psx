@@ -135,6 +135,8 @@ fn note(expected: u32, consecutive: bool, coprocessor: bool) -> u8 {
 enum Code {
     Game,
     Patch,
+    /// The game's, called by a patch that has it take no time either.
+    Section,
 }
 
 struct Session<'a, B> {
@@ -148,6 +150,12 @@ impl<B: Compiled> Session<'_, B> {
     // time.
     fn has_to_stop(&self) -> bool {
         self.code == Code::Game && self.bus.accessed()
+    }
+
+    // Whether a patch uses its own memory, where nothing has to be timed.
+    #[inline(always)]
+    fn is_own(&self, address: u32) -> bool {
+        self.code != Code::Game && is_patch(address)
     }
 }
 
@@ -163,6 +171,10 @@ impl<B: Compiled> Machine for Session<'_, B> {
     }
 
     fn load(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, note: u8) -> Option<u32> {
+        if self.is_own(address) {
+            let address = physical(address & !(width - 1));
+            return Some(self.bus.read(address, width));
+        }
         let now = clock.now();
         // See `Compiled::now`. Whatever this adds is charged below.
         self.cpu.cycles = now.max(self.bus.now());
@@ -185,6 +197,10 @@ impl<B: Compiled> Machine for Session<'_, B> {
 
     fn store(&mut self, clock: &mut Clock<'_>, address: u32, width: u32, value: u32) -> Option<()> {
         let address = address & !(width - 1);
+        if self.is_own(address) {
+            self.bus.write(physical(address), width, value);
+            return Some(());
+        }
         if controls_transfers(address) {
             return None;
         }
@@ -303,8 +319,13 @@ impl Recompiler {
         let lines = cpu.registers.lines;
         cpu.run_patch_with(bus, |cpu, bus, deadline| {
             let before = (cpu.pc, cpu.cycles);
-            if is_patch(cpu.pc) && cpu.at_rest() {
-                self.enter(cpu, bus, deadline, Code::Patch);
+            if cpu.at_rest() {
+                let code = if is_patch(cpu.pc) {
+                    Code::Patch
+                } else {
+                    Code::Section
+                };
+                self.enter(cpu, bus, deadline, code);
             }
             (cpu.pc, cpu.cycles) != before
         });
@@ -325,8 +346,7 @@ impl Recompiler {
         // where it would be used, so uncached code cannot go straight to one.
         let cached = cpu.cache_enabled();
         // Blocks of a patch never go on to the game's, or the other way around.
-        let in_patch = code == Code::Patch;
-        let context = u32::from(geometry) | u32::from(cached) << 1 | u32::from(in_patch) << 2;
+        let context = u32::from(geometry) | u32::from(cached) << 1 | (code as u32) << 2;
         let start = At { pc, context };
         let mut session = Session { cpu, bus, code };
         let left = self
@@ -337,7 +357,7 @@ impl Recompiler {
                     .expect("that many");
                 let fetch = |pc| {
                     let word = match code {
-                        Code::Game => fetch(session.bus, pc),
+                        Code::Game | Code::Section => fetch(session.bus, pc),
                         Code::Patch => fetch_patch(session.bus, pc),
                     };
                     word.filter(|_| cached || pc >= 0xa000_0000)

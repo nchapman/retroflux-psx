@@ -173,7 +173,7 @@ mod tests {
     use super::*;
     use crate::bus::Memory;
     use crate::media::SECTOR_BYTES;
-    use crate::patch::{Data, Patch, Patches, Word};
+    use crate::patch::{Data, NOTHING, Needs, Patch, Patches, Word};
 
     const CODE: u32 = 0x8080_0020;
     const COUNT: u32 = 0x8080_0000;
@@ -202,6 +202,7 @@ mod tests {
         Patch {
             feature: Feature::FastIo,
             settles: false,
+            needs: NOTHING,
             words: WORDS,
             data: &[Data {
                 at: COUNT,
@@ -286,6 +287,47 @@ mod tests {
         let short = recorded(const { &[patch(RETURN)] });
         if let Some((long, short)) = long.zip(short) {
             assert!(long > short, "{long} blocks, {short} without the loop");
+        }
+    }
+
+    #[test]
+    fn waits_for_a_product_do_not_add_up_while_the_clock_stands_still() {
+        // Once, goes back and forth between its own code and the game's.
+        const MULTIPLY: &[u32] = &[
+            0x03e0_8821, // move  s1,ra
+            0x8c0b_0100, // lw    t3,0x100(zero)
+            0,
+            0x1560_000c, // bnez  t3,12
+            0x2409_0001, // li    t1,1
+            0x3c08_1f80, // lui   t0,0x1f80
+            0xad09_2068, // sw    t1,0x2068(t0)
+            0xac09_0100, // sw    t1,0x100(zero)
+            0x240a_2000, // li    t2,0x2000
+            0x0000_5812, // mflo  t3
+            0,
+            0x0129_0018, // mult  t1,t1
+            0x0c00_0c00, // jal   0x3000
+            0x254a_ffff, // addiu t2,t2,-1
+            0x1540_fffa, // bnez  t2,-6
+            0,
+            0x3c08_1f80, // lui   t0,0x1f80
+            0xad00_2068, // sw    zero,0x2068(t0)
+            0x0220_0008, // jr    s1
+            0,
+        ];
+        for recompile in [false, true] {
+            let run = |patches| {
+                let mut system = game(patches, true);
+                system.bus.devices.memory.write(0x3000, 4, RETURN[0]);
+                if recompile && !system.recompile(true) {
+                    return None;
+                }
+                system.run_frame(0).unwrap();
+                Some((system.cpu.cycles(), system.cpu.reg(16)))
+            };
+            let long = run(const { &[patch(MULTIPLY)] });
+            let short = run(const { &[patch(RETURN)] });
+            assert_eq!(long, short, "recompile: {recompile}");
         }
     }
 
@@ -587,6 +629,7 @@ mod tests {
     fn a_patch_waits_for_the_game_to_finish_loading() {
         const GAME: &[Patch] = &[Patch {
             settles: true,
+            needs: NOTHING,
             words: &[
                 Word::call(CALL, 0x8000_2000, CODE),
                 Word::new(0x1010, 0x00a5_3021, 0x00a5_3021 | 1 << 6),
@@ -674,6 +717,24 @@ mod tests {
         off.bus.devices.memory.write(0x80_0000, 4, 1);
         assert_eq!((off.wide_aspect(), squeeze(&off)), (None, 65536));
         assert_eq!(off.bus.devices.memory.read(CALL, 4), 0x0c00_0800);
+    }
+
+    #[test]
+    fn a_patch_gets_its_setting_and_a_faster_gpu_only_while_it_is_on() {
+        const FAR: &[Patch] = &[Patch {
+            needs: Needs {
+                setting: Some((COUNT, 4)),
+                gpu_shift: 3,
+            },
+            ..patch(RETURN)
+        }];
+        for (on, setting, shift) in [(true, 4, 3), (false, 0, 0)] {
+            let mut system = game(FAR, on);
+            system.run_frame(0).unwrap();
+            let memory = &system.bus.devices.memory;
+            assert_eq!(memory.read(0x80_0000, 4), setting);
+            assert_eq!(system.patches.gpu_shift(memory), shift);
+        }
     }
 
     fn numbered(count: u8) -> Vec<[u8; SECTOR_BYTES]> {

@@ -1,6 +1,8 @@
 //! Fixed-width continuation records. The enclosing machine versions the layout.
 use super::canvas::Cache;
-use super::{Canvas, Display, Drawing, Gpu, MAX_COST, Pending, Scan, Vertex, Worker};
+use super::{
+    Canvas, Display, Drawing, Gpu, MAX_COST, MAX_SPEED_SHIFT, PACE, Pending, Scan, Vertex, Worker,
+};
 use retroflux_state::{Error, Kind, Reader, Result, State, Writer};
 
 const FIFO_WORDS: usize = 16 + 3;
@@ -149,7 +151,7 @@ impl State for Gpu {
         let offset = r.position();
         let credit = r.read()?;
         let dma = r.read()?;
-        if !(-MAX_COST..=256).contains(&credit) || dma > 3 {
+        if !(-MAX_COST..=Gpu::most_credit(PACE << MAX_SPEED_SHIFT)).contains(&credit) || dma > 3 {
             return Err(Error::new(
                 offset,
                 Kind::Invariant("invalid GPU credit or DMA mode"),
@@ -176,6 +178,8 @@ impl State for Gpu {
             fifo,
             free,
             credit,
+            // The patches say before the next frame.
+            pace: PACE,
             dma,
             irq,
             data,

@@ -3,7 +3,7 @@
 //! `patch_manager/ff7` at the revision in NOTICE-Beetle. Its source is in
 //! `patches/final-fantasy-vii`.
 
-use super::{Data, Feature, Game, Patch, Word, jump};
+use super::{Data, Feature, Game, NOTHING, Patch, Word, jump};
 
 /// Read and unpack files at once, and cut the way into a battle short when the
 /// battle is there. The code can also keep files in the RAM of a console with
@@ -11,6 +11,7 @@ use super::{Data, Feature, Game, Patch, Word, jump};
 const FAST_IO: Patch = Patch {
     feature: Feature::FastIo,
     settles: false,
+    needs: NOTHING,
     words: &[
         Word::new(0x8003_3e34, 0x27bd_ffe0, jump(CODE)), // read a file
         Word::new(0x8001_5ca0, 0x27bd_ffd8, jump(CODE + 8)), // unpack it
@@ -36,6 +37,7 @@ const FAST_IO: Patch = Patch {
 /// A battle, which comes and goes, says when it has all its files.
 const BATTLE: Patch = Patch {
     settles: true,
+    needs: NOTHING,
     words: &[Word::call(0x800b_3188, 0x800b_7fdc, CODE + 0x28)],
     data: &[],
     code: &[],

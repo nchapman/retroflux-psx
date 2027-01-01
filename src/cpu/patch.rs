@@ -68,6 +68,9 @@ impl Cpu {
                 let took = self.cycles - now;
                 left = left.saturating_sub(took.div_ceil(CYCLES).max(1));
                 self.cycles = now;
+                // Or the next one would wait for all the time that this one took.
+                self.gte_done = self.gte_done.min(now);
+                self.muldiv_done = self.muldiv_done.min(now);
                 continue;
             }
             let word = bus.read(physical(self.pc), 4);

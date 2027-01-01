@@ -62,6 +62,8 @@ pub(crate) enum Feature {
     FastIo,
     /// Races are shown wider, with their 2D in its right shape and place.
     Widescreen,
+    /// Races are drawn farther, and in detail farther.
+    DrawDistance,
 }
 
 struct Game {
@@ -74,6 +76,7 @@ pub(crate) struct Patch {
     /// Whether the game loads this code over other code. It may then still be
     /// copying it, so the patch waits until two looks in a row find the same.
     pub settles: bool,
+    pub needs: Needs,
     pub words: &'static [Word],
     /// All memory that the code writes. States keep it.
     pub data: &'static [Data],
@@ -243,6 +246,25 @@ impl Patches {
             let state = physical(patch.data[0].at);
             memory.write(state + WIDE_SCALE, 4, wide.squeeze);
         }
+        let settings: Vec<_> = self
+            .at_work(memory)
+            .filter_map(|patch| patch.needs.setting)
+            .collect();
+        for (at, setting) in settings {
+            memory.write(physical(at), 4, setting);
+        }
+    }
+
+    /// How much faster the GPU has to draw now, as a power of two.
+    pub fn gpu_shift(&self, memory: &Memory) -> u32 {
+        let shifts = self.at_work(memory).map(|patch| patch.needs.gpu_shift);
+        shifts.max().unwrap_or(0)
+    }
+
+    /// Patches that are on and in the game.
+    fn at_work(&self, memory: &Memory) -> impl Iterator<Item = &'static Patch> {
+        let patches = self.patches.iter();
+        patches.filter(|patch| self.is_on(patch.feature) && patch.is_in(memory))
     }
 
     fn data(&self) -> impl Iterator<Item = &'static Data> + use<> {
@@ -299,6 +321,20 @@ pub(crate) struct Kept<'a> {
     marks: Vec<u32>,
     data: Vec<&'a [u8]>,
 }
+
+/// What a patch has to have besides its memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Needs {
+    /// A word that its code reads how it is set from, and that word.
+    pub setting: Option<(u32, u32)>,
+    /// How much faster the GPU has to draw, as a power of two.
+    pub gpu_shift: u32,
+}
+
+pub(crate) const NOTHING: Needs = Needs {
+    setting: None,
+    gpu_shift: 0,
+};
 
 impl Patch {
     fn is_in(&self, memory: &Memory) -> bool {
@@ -358,7 +394,9 @@ mod tests {
                             && call.patched >> 26 == 3
                             && call.original == word.patched
                     });
-                    let fits = leads || moved || word.patched == NOP;
+                    // Or the same instruction with another number.
+                    let number = (word.original ^ word.patched) >> 16 == 0;
+                    let fits = leads || moved || number || word.patched == NOP;
                     assert!(fits, "{:?} {:x}", game.serials, word.at);
                     assert_ne!(word.original, word.patched);
                     sites.push(word.at);

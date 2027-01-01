@@ -19,7 +19,8 @@ and patches/) are from or follow patch_manager/. Machine code in src/patch/ and
 the source files in patches/ are copied from patch_manager/{rr,rrr,wipeout,
 burning_road,ff7}/ unchanged. src/patch/unpack.rs follows
 patch_manager/patch_manager_unpack.c. Widescreen (src/widescreen.rs and its
-hooks) also follows gte.c, rhi_intf.c, libretro.c and dma.c.
+hooks) also follows gte.c, rhi_intf.c, libretro.c and dma.c. Faster drawing for
+patches (src/gpu.rs) follows mednafen/psx/gpu.c.
 Credit to the Mednafen Team and Beetle PSX/libretro contributors.
 The emulator port is distributed under the GNU General Public License,
 version 2 or (at your option) any later version. See COPYING. There is

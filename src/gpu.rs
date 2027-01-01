@@ -48,6 +48,8 @@ pub struct Gpu {
     free: u32,
     pending: Pending,
     credit: i32,
+    /// Credit for each clock. A patch may need the GPU to draw faster.
+    pace: i32,
     #[cfg(feature = "timing-controls")]
     pub(crate) draw_cost: crate::timing::Cost,
     drawing: Drawing,
@@ -69,6 +71,9 @@ pub struct Gpu {
     palette: Option<Clut>,
 }
 
+/// Credit that the console's GPU gets for each clock.
+const PACE: i32 = 2;
+const MAX_SPEED_SHIFT: u32 = 3;
 /// The most that drawing can owe: at most one primitive issues on positive
 /// credit, for two clocks per pixel plus a four-clock texture miss and
 /// setup/palette costs.
@@ -89,6 +94,7 @@ impl Default for Gpu {
             free: 0,
             pending: Pending::Command,
             credit: 0,
+            pace: PACE,
             drawing: Drawing::default(),
             display: Display::default(),
             scan: Scan::default(),
@@ -308,6 +314,16 @@ impl Gpu {
         }
     }
 
+    /// Draw faster than the console, by a power of two. Scanout stays as it is.
+    pub(crate) fn speed_up(&mut self, shift: u32) {
+        self.pace = PACE << shift.min(MAX_SPEED_SHIFT);
+    }
+
+    /// The most credit that can be saved up.
+    const fn most_credit(pace: i32) -> i32 {
+        128 * pace
+    }
+
     fn needs_credit(op: u8) -> bool {
         matches!(op, 1 | 2 | 0x1f..=0xdf | 0xe1 | 0xe2 | 0xe6)
     }
@@ -330,13 +346,13 @@ impl Gpu {
         if self.credit >= 0 || !Self::needs_credit(op) {
             return 0;
         }
-        let unpaid = (self.credit.unsigned_abs() - 1) / 2;
+        let unpaid = (self.credit.unsigned_abs() - 1) / self.pace as u32;
         unpaid.saturating_sub(self.elapsed_draw())
     }
 
     /// Clocks until the drawing so far would be done.
     pub(crate) fn busy_clocks(&self) -> u32 {
-        let owed = self.credit.min(0).unsigned_abs().div_ceil(2);
+        let owed = self.credit.min(0).unsigned_abs().div_ceil(self.pace as u32);
         owed.saturating_sub(self.elapsed_draw())
     }
 

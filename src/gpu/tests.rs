@@ -14,6 +14,22 @@ fn idle_status_observes_serviced_credit_not_elapsed_scan_clocks() {
 }
 
 #[test]
+fn a_faster_gpu_is_done_sooner_and_saves_up_more() {
+    for (shift, busy, saved) in [(0, 1000, 256), (3, 125, 2048)] {
+        let mut gpu = Gpu {
+            credit: -2000,
+            ..Default::default()
+        };
+        gpu.speed_up(shift);
+        assert_eq!(gpu.busy_clocks(), busy);
+        for _ in 0..40 {
+            gpu.advance(128);
+        }
+        assert_eq!((gpu.busy_clocks(), gpu.credit), (0, saved));
+    }
+}
+
+#[test]
 fn quiet_grid_preserves_draw_credit_and_dot_phase_through_the_first_issue() {
     for mode in 0..4 {
         let mut batch = Gpu {

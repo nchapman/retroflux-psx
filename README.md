@@ -98,6 +98,17 @@ leave gaps at the sides, where they expect nothing to be seen. Spyro the
 Dragon looks right in the scene we checked; Crash Bandicoot has gaps.
 [How it works](PLAN.md#widescreen).
 
+## Draw distance (playtesting only)
+
+**Longer draw distance** shows scenery sooner in the same four US games as
+above. It is off by default, needs a reload, and works with widescreen. It
+also comes from Beetle PSX.
+
+It takes more work, mostly on every other frame. On our handheld test board,
+Ridge Racer averages 11 to 16 ms a frame in races, within the 16.7 ms that
+there is, but single frames take 20 ms or more. Wipeout averages up to 20 ms
+early in a race, so it slows down there.
+
 ## Multi-disc games (playtesting only)
 
 On macOS and Linux, launch the `.m3u` playlist, not an individual

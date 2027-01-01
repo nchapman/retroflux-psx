@@ -406,7 +406,8 @@ impl Gpu {
     pub(crate) fn service_draw(&mut self) {
         let elapsed = std::mem::take(&mut self.scan.draw_elapsed);
         if elapsed != 0 {
-            self.credit = (self.credit + 2 * elapsed as i32).min(256);
+            self.credit =
+                (self.credit + self.pace * elapsed as i32).min(Self::most_credit(self.pace));
             if !self.fifo.is_empty() {
                 self.issue_ready();
             }

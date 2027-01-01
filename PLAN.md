@@ -187,6 +187,16 @@ enhanced pictures this can change how a game runs.
 - Without a patch, the GTE always projects that way, if the player asks for it.
 - The scale is a setting, not part of a state, so states move between shapes.
 
+### Draw distance
+
+A patch draws what the game leaves out for being far, from lists in the memory
+of patches. Like all patches it takes no time, so games keep their pace.
+
+- Wipeout's far scenery goes through the GPU as the game's own does, so there
+  the GPU draws eight times as fast (`Needs::gpu_shift`).
+- States keep those lists whether the patch is on or not. That adds about
+  200 KiB to both Ridge Racers' and 520 KiB to Wipeout's and Burning Road's.
+
 ## Design for branching from day one
 
 Use a versioned, content- and configuration-bound state layout. Each device

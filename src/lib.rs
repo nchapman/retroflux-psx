@@ -277,6 +277,7 @@ const RENDERER: &str = "retroflux_psx_renderer";
 const CPU: &str = "retroflux_psx_cpu";
 const DISC: &str = "retroflux_psx_disc";
 const FAST_IO: &str = "retroflux_psx_fast_io";
+const DRAW_DISTANCE: &str = "retroflux_psx_draw_distance";
 
 fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
     frontio::Socket2 {
@@ -286,7 +287,11 @@ fn socket2(options: &[(&str, &str)]) -> frontio::Socket2 {
 }
 
 fn features(options: &[(&str, &str)]) -> Vec<patch::Feature> {
-    [(FAST_IO, patch::Feature::FastIo)]
+    let features = [
+        (FAST_IO, patch::Feature::FastIo),
+        (DRAW_DISTANCE, patch::Feature::DrawDistance),
+    ];
+    features
         .into_iter()
         .filter(|(key, _)| options.contains(&(key, "enabled")))
         .map(|(_, feature)| feature)
@@ -413,6 +418,14 @@ impl Emulator for Core {
             &["enabled", "disabled"],
         )
         .labels(&["Enabled", "Disabled"])
+        .startup_only(),
+        CoreOption::new(
+            DRAW_DISTANCE,
+            "Longer draw distance in supported games (reload required)",
+            "disabled",
+            &["disabled", "enabled"],
+        )
+        .labels(&["Disabled", "Enabled"])
         .startup_only(),
         widescreen::OPTIONS[0],
         widescreen::OPTIONS[1],

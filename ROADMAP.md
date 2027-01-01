@@ -65,7 +65,10 @@ Port these from Beetle PSX's Patch Manager. [How they work](PLAN.md#game-patches
   Fantasy VII and Burning Road.
 - [x] Widescreen in Ridge Racer, Ridge Racer Revolution, Wipeout and Burning
   Road, and without a patch in any other game.
-- [ ] Longer drawing distances.
+- [x] Longer drawing distances in the same four games.
+- [ ] Let generated code reach the memory of patches directly. The SDK's
+  recompiler takes two regions, which RAM and the scratchpad use. The slow way
+  is about half of what draw distance costs in Wipeout.
 - [ ] Higher frame rates.
 
 ## Stock acceptance contract

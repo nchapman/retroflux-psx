@@ -285,6 +285,9 @@ impl System {
     pub(crate) fn run_pads(&mut self, buttons: [u16; 2]) -> io::Result<()> {
         self.patches
             .sync(&mut self.bus.devices.memory, &mut self.cpu);
+        let devices = &mut self.bus.devices;
+        let shift = self.patches.gpu_shift(&devices.memory);
+        devices.gpu.speed_up(shift);
         // The frontend and save states expect the canvas in its place.
         self.bus.devices.gpu.lend();
         let result = self.run_frame_events(buttons);
