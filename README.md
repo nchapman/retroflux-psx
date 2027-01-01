@@ -130,7 +130,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux-sdk/commit/17ca5fbc016beb65b20338e726b80c7dd137989b).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux-sdk/commit/dac36eb1984e3bc59bbdd3cd0f0f2e92914b0a3b).
 These steps need no BIOS, disc or reference core:
 
 ```sh
