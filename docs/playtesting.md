@@ -5,7 +5,7 @@ below run from the repository root after [installing the build tools](../README.
 
 ## Controllers and second card (playtesting only)
 
-The table shows all startup options on `main`. v0.3.0 lacks fast loading,
+The table shows all startup options in v0.4.0. v0.3.0 lacks fast loading,
 widescreen and draw distance.
 Set them in the frontend or pass `Load::path(&disc).options(&choices).firmware(&files)`
 to `NativeSession::<Core>::load`. Use an absolute disc path, key/value pairs
@@ -67,7 +67,7 @@ file and may truncate, pad or overwrite it. Before changing the card option:
 3. To switch back, close the frontend, disable slot 2 and reselect the
    original save directory. Changes made in the new profile stay there.
 
-Snapshots on `main` use version 14 and require matching pad types, active
+Snapshots in v0.4.0 use version 14 and require matching pad types, active
 analog toggle settings and card layout. Earlier snapshots, including version 9
 from v0.3.0, are incompatible.
 

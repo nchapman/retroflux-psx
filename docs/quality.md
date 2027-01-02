@@ -249,7 +249,7 @@ cycle count closely.
 the default. The recompiler's timing differs, so its frames are not expected
 to match the frozen ones. `mise run pgo:record` replays the suites in both modes, so
 release builds are fast in either. That writes the shared profile, which ARM64
-uses. x86-64 and 32-bit ARM have [their own](https://github.com/nchapman/retroflux-sdk/blob/dac36eb1984e3bc59bbdd3cd0f0f2e92914b0a3b/docs/pgo.md#how-it-works),
+uses. x86-64 and 32-bit ARM have [their own](https://github.com/nchapman/retroflux-sdk/blob/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80/docs/pgo.md#how-it-works),
 recorded in an emulator. Record all three again when one is out of date: a
 release stops if less than 90% of a profile matches the source. CI only reports
 the match on x86-64 Linux, so read its `pgo:check` step before tagging.
