@@ -6,7 +6,9 @@ A Sony PlayStation emulator for Retroflux and libretro, ported from Beetle PSX t
 
 ## Quick start
 
-1. Download the [v0.3.0 ZIP](https://github.com/nchapman/retroflux-psx/releases/tag/v0.3.0) for your frontend's OS and CPU.
+1. Download the [v0.4.0 ZIP](https://github.com/nchapman/retroflux-psx/releases/tag/v0.4.0) for your frontend's OS and CPU.
+   Choose Windows x86-64, macOS ARM64, Linux x86-64, Linux ARM64 (glibc 2.28+),
+   Linux ARMv7 (hard-float) or Android ARM64.
    Verify it against `SHA256SUMS`. In RetroArch, extract the library to **Cores** and `retroflux_psx_libretro.info`
    to **Core Info**.
 2. Put your US BIOS `scph5501.bin` directly in the frontend's **System**
@@ -25,8 +27,7 @@ The core also offers a [second digital pad](#controllers-and-second-card-playtes
 and a [second card](#second-memory-card), DualShock with rumble and
 [multi-disc playlists](#multi-disc-games-playtesting-only).
 
-This page describes `main`. These came after v0.3.0, so for now you have to
-[build them](#build-and-test): [game patches](#game-patches-playtesting-only),
+New in v0.4.0: [game patches](#game-patches-playtesting-only),
 [widescreen](#widescreen-playtesting-only), [longer draw distance](#draw-distance-playtesting-only)
 and disc changes through the frontend's disk controls.
 
@@ -42,7 +43,7 @@ for both ports, analog switching and startup options.
 Two cards double the raw save size from 128 to 256 KiB. Follow the
 [card migration instructions](docs/playtesting.md#second-memory-card) to preserve slot 1.
 Save states exclude card data. They may not load in another version: those from
-v0.3.0 and earlier don't load in current builds. Save in the game before you update.
+v0.3.0 and earlier don't load in v0.4.0. Save in the game before you update.
 
 ## Enhanced graphics (playtesting only)
 
@@ -137,7 +138,7 @@ without running a frame.
 From a Git checkout, use mise, Python 3.11+ and a C compiler/linker. On
 Ubuntu, also install `pkg-config`, `libasound2-dev` and `libudev-dev`.
 Review [mise.toml](mise.toml) before trusting it. Mise installs Rust and
-Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux-sdk/commit/dac36eb1984e3bc59bbdd3cd0f0f2e92914b0a3b).
+Cargo fetches the pinned [SDK](https://github.com/nchapman/retroflux-sdk/commit/d8d51d9d1b6ef8e4c197e51a0093dd13b701de80).
 These steps need no BIOS, disc or reference core:
 
 ```sh
@@ -149,9 +150,9 @@ mise run build:export
 
 `check` verifies formatting, runs Clippy, builds docs and code, and runs
 the public tests. `build:export` writes the library to `target/release/`.
-Releases after v0.3.0 are also optimized with [play profiles](docs/quality.md#cpu-recompiler)
-of ARM64, x86-64 and 32-bit ARM. Set `RETROFLUX_PGO=1` to do so here, which
-needs Python 3.12+.
+Unlike v0.3.0, v0.4.0 uses [play profiles](docs/quality.md#cpu-recompiler)
+for ARM64, x86-64 and 32-bit ARM. To use them locally, run
+`RETROFLUX_PGO=1 mise run build:export` with Python 3.12+.
 The native [SDK adapter](src/lib.rs) and [libretro export](libretro/) run the
 same [PlayStation machine](src/system.rs).
 
